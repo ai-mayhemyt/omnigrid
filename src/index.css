@@ -1,0 +1,79 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@layer base {
+  :root {
+    --og-bg: #0A0D14;
+    --og-sidebar: #07090F;
+    --og-surface: #111622;
+    --og-surface-elevated: #161D2D;
+    --og-border: #1E293B;
+    --og-text: #F1F5F9;
+    --og-text-muted: #94A3B8;
+    --og-accent-cinema: #2563EB;
+    --og-accent-music: #06B6D4;
+    --og-accent-radio: #F59E0B;
+    --og-accent-books: #8B5CF6;
+  }
+
+  html {
+    background-color: #0A0D14;
+    color: #F1F5F9;
+    font-family: "DM Sans", -apple-system, BlinkMacSystemFont, sans-serif;
+    color-scheme: dark;
+  }
+
+  h1, h2, h3, h4, .font-display {
+    font-family: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, sans-serif;
+  }
+
+  .font-serif-reader {
+    font-family: "Lora", Georgia, serif;
+  }
+
+  .font-mono-data {
+    font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+    font-variant-numeric: tabular-nums;
+  }
+
+  *:focus-visible {
+    outline: 2px solid #2563EB;
+    outline-offset: 2px;
+  }
+}
+
+/* Hide scrollbars cleanly for horizontal streaming swimlanes */
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
+/* Custom sleek dark scrollbar */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #1E293B;
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #334155;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}

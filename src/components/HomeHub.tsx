@@ -1,0 +1,900 @@
+import React, { useMemo, useState } from 'react';
+import {
+  BookOpen,
+  Cast,
+  Film,
+  FolderOpen,
+  Headphones,
+  Layers,
+  Music2,
+  Play,
+  Radio,
+  Server,
+  Tv,
+  Youtube,
+} from 'lucide-react';
+import {
+  BridgeVerifyResponse,
+  LiveTvChannel,
+  LiveTvProgram,
+  MediaItem,
+  PillarId,
+  PlaybackProgress,
+  RadioStation,
+  YouTubeChannel,
+} from '../types/omnigrid';
+import {
+  formatBytes,
+  formatDuration,
+  groupYouTubeFolderByChannel,
+  splitBooksAndComics,
+  splitCinemaCategories,
+} from '../utils/format';
+import { MediaArtwork } from './MediaArtwork';
+import { StreamingRail } from './StreamingRail';
+
+interface HomeHubProps {
+  connectedServer: BridgeVerifyResponse | null;
+  cinemaItems: MediaItem[];
+  musicItems: MediaItem[];
+  audiobookItems: MediaItem[];
+  bookItems: MediaItem[];
+  radioStations: RadioStation[];
+  youtubeChannels: YouTubeChannel[];
+  youtubeFolderHint: string;
+  liveTvChannels: LiveTvChannel[];
+  liveTvPrograms: LiveTvProgram[];
+  progressList: PlaybackProgress[];
+  onNavigate: (pillar: PillarId) => void;
+  onPlayCinema: (item: MediaItem) => void;
+  onPlayMusic: (item: MediaItem) => void;
+  onPlayAudiobook: (item: MediaItem) => void;
+  onPlayRadio: (station: RadioStation) => void;
+  onPlayLiveTv: (channel: LiveTvChannel) => void;
+  onOpenBook: (item: MediaItem) => void;
+  onOpenLocalFiles: () => void;
+}
+
+export const HomeHub: React.FC<HomeHubProps> = ({
+  connectedServer,
+  cinemaItems,
+  musicItems,
+  audiobookItems,
+  bookItems,
+  radioStations,
+  youtubeChannels,
+  youtubeFolderHint,
+  liveTvChannels,
+  liveTvPrograms,
+  progressList,
+  onNavigate,
+  onPlayCinema,
+  onPlayMusic,
+  onPlayAudiobook,
+  onPlayRadio,
+  onPlayLiveTv,
+  onOpenBook,
+  onOpenLocalFiles,
+}) => {
+  const { movies, tvShows, youtubeVideos } = useMemo(
+    () => splitCinemaCategories(cinemaItems, youtubeFolderHint),
+    [cinemaItems, youtubeFolderHint]
+  );
+  const youtubeFolderGroups = useMemo(
+    () => groupYouTubeFolderByChannel(youtubeVideos, youtubeFolderHint),
+    [youtubeVideos, youtubeFolderHint]
+  );
+  const { comics, ebooks } = useMemo(() => splitBooksAndComics(bookItems), [bookItems]);
+  const booksAndAudio = useMemo(
+    () => [...ebooks, ...audiobookItems],
+    [ebooks, audiobookItems]
+  );
+
+  const spotlightCandidates = useMemo(() => {
+    const list: Array<
+      | { type: 'movie'; item: MediaItem }
+      | { type: 'tv'; item: MediaItem }
+      | { type: 'music'; item: MediaItem }
+      | { type: 'book'; item: MediaItem }
+    > = [];
+    movies.slice(0, 2).forEach((item) => list.push({ type: 'movie', item }));
+    tvShows.slice(0, 2).forEach((item) => list.push({ type: 'tv', item }));
+    if (list.length === 0 && musicItems.length > 0) {
+      musicItems.slice(0, 2).forEach((item) => list.push({ type: 'music', item }));
+    }
+    if (list.length === 0 && booksAndAudio.length > 0) {
+      booksAndAudio.slice(0, 1).forEach((item) => list.push({ type: 'book', item }));
+    }
+    return list;
+  }, [movies, tvShows, musicItems, booksAndAudio]);
+
+  const [spotlightIdx, setSpotlightIdx] = useState(0);
+  const currentSpotlight =
+    spotlightCandidates[spotlightIdx % Math.max(1, spotlightCandidates.length)] || null;
+
+  const allPlayableMap = useMemo(() => {
+    const map = new Map<string, MediaItem>();
+    [...cinemaItems, ...musicItems, ...audiobookItems, ...bookItems].forEach((item) => {
+      map.set(item.id, item);
+    });
+    return map;
+  }, [cinemaItems, musicItems, audiobookItems, bookItems]);
+
+  const resumableItems = useMemo(
+    () =>
+      progressList
+        .filter((p) => p.positionSec > 5 && allPlayableMap.has(p.itemId))
+        .sort((a, b) => b.updatedAt - a.updatedAt)
+        .slice(0, 12),
+    [progressList, allPlayableMap]
+  );
+
+  const currentProgramsByChannel = useMemo(() => {
+    const map = new Map<string, LiveTvProgram>();
+    if (liveTvPrograms.length === 0) return map;
+    const now = Date.now();
+    for (const ch of liveTvChannels) {
+      const tvg = (ch.tvgId || '').trim().toLowerCase();
+      const name = ch.name.trim().toLowerCase();
+      const hit = liveTvPrograms.find((p) => {
+        if (p.startMs > now || p.stopMs <= now) return false;
+        const pid = p.channelId.trim().toLowerCase();
+        return (tvg && pid === tvg) || pid === name || pid.includes(name);
+      });
+      if (hit) map.set(ch.id, hit);
+    }
+    return map;
+  }, [liveTvChannels, liveTvPrograms]);
+
+  const handleResume = (prog: PlaybackProgress) => {
+    const item = allPlayableMap.get(prog.itemId);
+    if (!item) return;
+    if (item.kind === 'cinema') onPlayCinema(item);
+    else if (item.kind === 'music') onPlayMusic(item);
+    else if (item.kind === 'audiobook') onPlayAudiobook(item);
+    else onOpenBook(item);
+  };
+
+  const heroImage =
+    currentSpotlight?.item.artworkUrl ||
+    '/src/assets/images/cinema_backdrop_obsidian_1796330621296.jpg';
+
+  const heroKicker =
+    currentSpotlight?.type === 'movie'
+      ? `Movie · ${currentSpotlight.item.extension.replace('.', '').toUpperCase()} · ${formatBytes(currentSpotlight.item.sizeBytes)}`
+      : currentSpotlight?.type === 'tv'
+      ? `TV Series · ${currentSpotlight.item.relativePath}`
+      : currentSpotlight?.type === 'music'
+      ? `Music · ${currentSpotlight.item.artist || 'Lossless Audio'}`
+      : currentSpotlight?.type === 'book'
+      ? `Library · ${currentSpotlight.item.extension.replace('.', '').toUpperCase()}`
+      : connectedServer
+      ? `${connectedServer.engine} ${connectedServer.version} · Self-Hosted Media Server`
+      : 'Self-Hosted Streaming · Cinema · Live TV · YouTube · Music · Comics · Books';
+
+  const heroTitle =
+    currentSpotlight?.item.title ||
+    'Stream your movies, TV shows, Live TV, YouTube, music, comics, books, and radio in one place.';
+
+  const heroDescription =
+    currentSpotlight?.item.description ||
+    (currentSpotlight
+      ? `Streaming directly from ${currentSpotlight.item.relativePath} on your MediaGrabber library.`
+      : 'Link your MediaGrabber companion server to populate your personal Jellyfin-style libraries, tune M3U Live TV + EPG, browse YouTube folder channels, or open local media directly.');
+
+  const myMediaLibraries: Array<{
+    id: PillarId;
+    label: string;
+    count: number;
+    unit: string;
+    accent: string;
+    icon: React.ReactNode;
+    gradient: string;
+  }> = [
+    {
+      id: 'movies',
+      label: 'Movies',
+      count: movies.length,
+      unit: movies.length === 1 ? 'film' : 'films',
+      accent: '#2563EB',
+      icon: <Film size={20} />,
+      gradient: 'from-[#1E3A8A]/60 via-[#111622] to-[#0A0D14]',
+    },
+    {
+      id: 'tv',
+      label: 'TV Shows',
+      count: tvShows.length,
+      unit: tvShows.length === 1 ? 'episode' : 'episodes',
+      accent: '#3B82F6',
+      icon: <Tv size={20} />,
+      gradient: 'from-[#1D4ED8]/50 via-[#111622] to-[#0A0D14]',
+    },
+    {
+      id: 'livetv',
+      label: 'Live TV',
+      count: liveTvChannels.length,
+      unit: liveTvChannels.length === 1 ? 'channel' : 'channels',
+      accent: '#38BDF8',
+      icon: <Cast size={20} />,
+      gradient: 'from-[#0369A1]/55 via-[#111622] to-[#0A0D14]',
+    },
+    {
+      id: 'youtube',
+      label: 'YouTube',
+      count: youtubeVideos.length || youtubeChannels.length,
+      unit: youtubeVideos.length > 0 ? 'folder vids' : 'channels',
+      accent: '#EF4444',
+      icon: <Youtube size={20} />,
+      gradient: 'from-[#991B1B]/55 via-[#111622] to-[#0A0D14]',
+    },
+    {
+      id: 'music',
+      label: 'Music',
+      count: musicItems.length,
+      unit: musicItems.length === 1 ? 'track' : 'tracks',
+      accent: '#06B6D4',
+      icon: <Music2 size={20} />,
+      gradient: 'from-[#0E7490]/55 via-[#111622] to-[#0A0D14]',
+    },
+    {
+      id: 'comics',
+      label: 'Comics',
+      count: comics.length,
+      unit: comics.length === 1 ? 'issue' : 'issues',
+      accent: '#A855F7',
+      icon: <Layers size={20} />,
+      gradient: 'from-[#6B21A8]/55 via-[#111622] to-[#0A0D14]',
+    },
+    {
+      id: 'books',
+      label: 'Books & Audio',
+      count: booksAndAudio.length,
+      unit: booksAndAudio.length === 1 ? 'title' : 'titles',
+      accent: '#8B5CF6',
+      icon: <BookOpen size={20} />,
+      gradient: 'from-[#4C1D95]/55 via-[#111622] to-[#0A0D14]',
+    },
+    {
+      id: 'radio',
+      label: 'Live Radio',
+      count: radioStations.length,
+      unit: radioStations.length === 1 ? 'station' : 'stations',
+      accent: '#F59E0B',
+      icon: <Radio size={20} />,
+      gradient: 'from-[#78350F]/55 via-[#111622] to-[#0A0D14]',
+    },
+  ];
+
+  const renderEmptyShelf = (
+    formats: string,
+    description: string,
+    pillar: PillarId,
+    accent: string
+  ) => (
+    <div className="flex w-full flex-col justify-between gap-4 rounded-xl border border-dashed border-[#1E293B] bg-[#111622]/60 p-5 sm:flex-row sm:items-center">
+      <div className="space-y-1">
+        <p className="text-sm font-medium text-[#F1F5F9]">{description}</p>
+        <p className="font-mono-data text-xs text-[#94A3B8]">Supported: {formats}</p>
+      </div>
+      <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+        {!connectedServer && (
+          <button
+            type="button"
+            onClick={() => onNavigate('settings')}
+            className="rounded-lg border border-[#1E293B] bg-[#0A0D14] px-3.5 py-2 text-xs font-medium text-[#F1F5F9] hover:bg-[#161D2D] whitespace-nowrap shrink-0"
+          >
+            Connect MediaGrabber
+          </button>
+        )}
+        <button
+          type="button"
+          onClick={onOpenLocalFiles}
+          className="rounded-lg px-3.5 py-2 text-xs font-semibold text-white whitespace-nowrap shrink-0"
+          style={{ backgroundColor: accent }}
+        >
+          Add Local Files
+        </button>
+        <button
+          type="button"
+          onClick={() => onNavigate(pillar)}
+          className="rounded-lg border border-[#1E293B] bg-[#111622] px-3.5 py-2 text-xs font-medium text-[#94A3B8] hover:text-white whitespace-nowrap shrink-0"
+        >
+          Open View
+        </button>
+      </div>
+    </div>
+  );
+
+  return (
+    <div className="space-y-10 pb-10">
+      {/* Full-Bleed Theatrical Spotlight Banner */}
+      <section className="relative overflow-hidden rounded-2xl border border-[#1E293B] bg-[#07090F]">
+        <div className="relative min-h-[320px] md:min-h-[370px]">
+          <img
+            src={heroImage}
+            alt={heroTitle}
+            referrerPolicy="no-referrer"
+            className="absolute inset-0 h-full w-full object-cover opacity-50 transition-opacity duration-500"
+          />
+          <div className="absolute inset-0 bg-gradient-to-r from-[#0A0D14] via-[#0A0D14]/82 to-transparent" />
+          <div className="absolute inset-0 bg-gradient-to-t from-[#0A0D14] via-transparent to-[#0A0D14]/40" />
+
+          <div className="relative z-10 flex min-h-[320px] flex-col justify-end p-6 md:min-h-[370px] md:p-10 lg:max-w-3xl">
+            <p className="text-xs font-medium tracking-wide text-[#94A3B8]">{heroKicker}</p>
+            <h1
+              className="font-display mt-2 text-3xl font-extrabold tracking-tight text-white md:text-5xl"
+              style={{ textWrap: 'balance' }}
+            >
+              {heroTitle}
+            </h1>
+            <p className="mt-3 max-w-xl text-sm leading-relaxed text-[#CBD5E1] md:text-base">
+              {heroDescription}
+            </p>
+
+            <div className="mt-6 flex flex-wrap items-center gap-3">
+              {currentSpotlight && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (currentSpotlight.type === 'movie' || currentSpotlight.type === 'tv') {
+                      onPlayCinema(currentSpotlight.item);
+                    } else if (currentSpotlight.type === 'music') {
+                      onPlayMusic(currentSpotlight.item);
+                    } else {
+                      onOpenBook(currentSpotlight.item);
+                    }
+                  }}
+                  className="inline-flex items-center gap-2 rounded-lg bg-white px-5 py-2.5 text-sm font-semibold text-[#0A0D14] transition-transform hover:scale-[1.02] hover:bg-[#F1F5F9] whitespace-nowrap shrink-0"
+                >
+                  <Play size={16} fill="currentColor" />
+                  Play Now
+                </button>
+              )}
+
+              {!connectedServer && (
+                <button
+                  type="button"
+                  onClick={() => onNavigate('settings')}
+                  className="inline-flex items-center gap-2 rounded-lg bg-[#2563EB] px-5 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-[#1D4ED8] whitespace-nowrap shrink-0"
+                >
+                  <Server size={16} />
+                  Connect MediaGrabber Server
+                </button>
+              )}
+
+              <button
+                type="button"
+                onClick={onOpenLocalFiles}
+                className="inline-flex items-center gap-2 rounded-lg border border-white/15 bg-black/45 px-4 py-2.5 text-sm font-medium text-[#F1F5F9] backdrop-blur-md transition-colors hover:bg-white/10 whitespace-nowrap shrink-0"
+              >
+                <FolderOpen size={16} />
+                Open Local Media
+              </button>
+            </div>
+
+            {spotlightCandidates.length > 1 && (
+              <div className="mt-6 flex items-center gap-2">
+                {spotlightCandidates.map((_, idx) => (
+                  <button
+                    key={idx}
+                    type="button"
+                    aria-label={`Spotlight ${idx + 1}`}
+                    onClick={() => setSpotlightIdx(idx)}
+                    className={`h-1.5 rounded-full transition-all ${
+                      idx === spotlightIdx % spotlightCandidates.length
+                        ? 'w-7 bg-white'
+                        : 'w-2 bg-white/30 hover:bg-white/60'
+                    }`}
+                  />
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      </section>
+
+      {/* Jellyfin-Style "My Media" Libraries Row */}
+      <section className="space-y-3">
+        <h2 className="font-display text-lg font-semibold tracking-tight text-[#F1F5F9] md:text-xl">
+          My Media
+        </h2>
+        <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+          {myMediaLibraries.map((lib) => (
+            <button
+              key={lib.id}
+              type="button"
+              onClick={() => onNavigate(lib.id)}
+              className={`group relative overflow-hidden rounded-xl border border-[#1E293B] bg-gradient-to-br ${lib.gradient} p-4 text-left transition-all hover:-translate-y-0.5 hover:border-[#334155]`}
+            >
+              <div
+                className="flex h-10 w-10 items-center justify-center rounded-lg bg-black/40"
+                style={{ color: lib.accent }}
+              >
+                {lib.icon}
+              </div>
+              <div className="mt-4">
+                <p className="font-display text-sm font-semibold text-[#F1F5F9]">{lib.label}</p>
+                <p className="font-mono-data mt-0.5 text-xs text-[#94A3B8]">
+                  {lib.count} {lib.unit}
+                </p>
+              </div>
+            </button>
+          ))}
+        </div>
+      </section>
+
+      {/* Continue Watching & Listening Swimlane */}
+      {resumableItems.length > 0 && (
+        <StreamingRail title="Continue Watching & Listening">
+          {resumableItems.map((prog) => {
+            const pct =
+              prog.durationSec > 0
+                ? Math.min(100, Math.round((prog.positionSec / prog.durationSec) * 100))
+                : 0;
+            return (
+              <button
+                key={prog.itemId}
+                type="button"
+                onClick={() => handleResume(prog)}
+                className="group w-64 shrink-0 text-left"
+              >
+                <div className="relative overflow-hidden rounded-xl border border-[#1E293B] bg-[#111622]">
+                  <MediaArtwork
+                    src={prog.artworkUrl}
+                    alt={prog.title}
+                    kind={prog.kind}
+                    aspectClass="aspect-video"
+                    className="transition-transform duration-300 group-hover:scale-105"
+                  />
+                  <div className="absolute inset-0 flex items-center justify-center bg-black/0 transition-colors group-hover:bg-black/40">
+                    <div className="flex h-11 w-11 scale-90 items-center justify-center rounded-full bg-white text-[#0A0D14] opacity-0 shadow-xl transition-all group-hover:scale-100 group-hover:opacity-100">
+                      <Play size={18} fill="currentColor" />
+                    </div>
+                  </div>
+                  <div className="absolute right-0 bottom-0 left-0 h-1 bg-black/60">
+                    <div className="h-full bg-[#2563EB]" style={{ width: `${pct}%` }} />
+                  </div>
+                </div>
+                <p className="mt-2 truncate text-sm font-medium text-[#F1F5F9] group-hover:text-white">
+                  {prog.title}
+                </p>
+                <p className="font-mono-data truncate text-xs text-[#94A3B8]">
+                  {formatDuration(prog.positionSec)} / {formatDuration(prog.durationSec)}
+                </p>
+              </button>
+            );
+          })}
+        </StreamingRail>
+      )}
+
+      {/* 1. Movies Rail */}
+      <StreamingRail
+        title="Movies"
+        actionLabel="All Movies"
+        onAction={() => onNavigate('movies')}
+      >
+        {movies.length > 0
+          ? movies.slice(0, 14).map((item) => (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => onPlayCinema(item)}
+                className="group w-44 shrink-0 text-left"
+              >
+                <div className="relative overflow-hidden rounded-xl border border-[#1E293B] bg-[#111622]">
+                  <MediaArtwork
+                    src={item.artworkUrl}
+                    alt={item.title}
+                    kind="cinema"
+                    aspectClass="aspect-[2/3]"
+                    className="transition-transform duration-300 group-hover:scale-105"
+                  />
+                  <div className="absolute inset-0 flex items-center justify-center bg-black/0 transition-colors group-hover:bg-black/45">
+                    <div className="flex h-11 w-11 scale-90 items-center justify-center rounded-full bg-[#2563EB] text-white opacity-0 shadow-xl transition-all group-hover:scale-100 group-hover:opacity-100">
+                      <Play size={18} fill="currentColor" />
+                    </div>
+                  </div>
+                </div>
+                <p className="mt-2 truncate text-sm font-medium text-[#F1F5F9] group-hover:text-white">
+                  {item.title}
+                </p>
+                <p className="font-mono-data truncate text-xs text-[#94A3B8]">
+                  {item.extension.replace('.', '').toUpperCase()} · {formatBytes(item.sizeBytes)}
+                </p>
+              </button>
+            ))
+          : renderEmptyShelf(
+              '.mp4, .mkv, .webm, .mov, .m4v',
+              'No movies indexed yet. Sync your MediaGrabber video library or load local films.',
+              'movies',
+              '#2563EB'
+            )}
+      </StreamingRail>
+
+      {/* 2. TV Shows Rail */}
+      <StreamingRail
+        title="TV Shows"
+        actionLabel="All TV Shows"
+        onAction={() => onNavigate('tv')}
+      >
+        {tvShows.length > 0
+          ? tvShows.slice(0, 14).map((item) => (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => onPlayCinema(item)}
+                className="group w-64 shrink-0 text-left"
+              >
+                <div className="relative overflow-hidden rounded-xl border border-[#1E293B] bg-[#111622]">
+                  <MediaArtwork
+                    src={item.artworkUrl}
+                    alt={item.title}
+                    kind="cinema"
+                    aspectClass="aspect-video"
+                    className="transition-transform duration-300 group-hover:scale-105"
+                  />
+                  <div className="absolute inset-0 flex items-center justify-center bg-black/0 transition-colors group-hover:bg-black/45">
+                    <div className="flex h-11 w-11 scale-90 items-center justify-center rounded-full bg-[#3B82F6] text-white opacity-0 shadow-xl transition-all group-hover:scale-100 group-hover:opacity-100">
+                      <Play size={18} fill="currentColor" />
+                    </div>
+                  </div>
+                </div>
+                <p className="mt-2 truncate text-sm font-medium text-[#F1F5F9] group-hover:text-white">
+                  {item.title}
+                </p>
+                <p className="font-mono-data truncate text-xs text-[#94A3B8]">
+                  {item.relativePath}
+                </p>
+              </button>
+            ))
+          : renderEmptyShelf(
+              'Series folders & S01E01 episodes (.mp4, .mkv, .webm)',
+              'No TV series or episodes indexed yet. Series folders auto-group into season rails.',
+              'tv',
+              '#3B82F6'
+            )}
+      </StreamingRail>
+
+      {/* 3. Live TV & EPG Rail */}
+      <StreamingRail
+        title="Live TV & On Now"
+        subtitle="M3U IPTV tuners, XMLTV EPG guide & HLS streaming"
+        actionLabel="Open Guide"
+        onAction={() => onNavigate('livetv')}
+      >
+        {liveTvChannels.length > 0 ? (
+          liveTvChannels.slice(0, 14).map((ch) => {
+            const prog = currentProgramsByChannel.get(ch.id);
+            return (
+              <button
+                key={ch.id}
+                type="button"
+                onClick={() => onPlayLiveTv(ch)}
+                className="group w-60 shrink-0 rounded-xl border border-[#1E293B] bg-[#111622] p-4 text-left transition-colors hover:border-[#38BDF8]/60"
+              >
+                <div className="flex items-center justify-between gap-3">
+                  <div className="flex h-11 w-11 shrink-0 items-center justify-center overflow-hidden rounded-lg border border-[#1E293B] bg-[#07090F]">
+                    {ch.logo ? (
+                      <img
+                        src={ch.logo}
+                        alt={ch.name}
+                        referrerPolicy="no-referrer"
+                        className="h-full w-full object-contain p-1"
+                      />
+                    ) : (
+                      <Cast size={18} className="text-[#38BDF8]" />
+                    )}
+                  </div>
+                  <div className="flex h-8 w-8 items-center justify-center rounded-full bg-[#2563EB]/20 text-[#38BDF8] group-hover:bg-[#2563EB] group-hover:text-white">
+                    <Play size={14} fill="currentColor" />
+                  </div>
+                </div>
+                <p className="mt-3 truncate text-sm font-semibold text-[#F1F5F9]">
+                  {ch.number ? `${ch.number} · ` : ''}
+                  {ch.name}
+                </p>
+                <p className="truncate text-xs text-[#94A3B8]">
+                  {prog ? prog.title : ch.group || 'Live HLS Broadcast'}
+                </p>
+              </button>
+            );
+          })
+        ) : (
+          <div className="flex w-full flex-col justify-between gap-4 rounded-xl border border-dashed border-[#1E293B] bg-[#111622]/60 p-5 sm:flex-row sm:items-center">
+            <div className="space-y-1">
+              <p className="text-sm font-medium text-[#F1F5F9]">
+                Watch Live TV channels with M3U playlists, XMLTV program guide, and HLS stream playback.
+              </p>
+              <p className="font-mono-data text-xs text-[#94A3B8]">
+                Supports .m3u / .m3u8 tuners, XMLTV EPG schedules, and DVR grab
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => onNavigate('livetv')}
+              className="rounded-lg bg-[#2563EB] px-4 py-2 text-xs font-semibold text-white hover:bg-[#1D4ED8] whitespace-nowrap shrink-0"
+            >
+              Setup Live TV
+            </button>
+          </div>
+        )}
+      </StreamingRail>
+
+      {/* 4. YouTube Channels & Folder Rail */}
+      <StreamingRail
+        title="YouTube Channels & Live"
+        subtitle={`Sourced from "${youtubeFolderHint}" folder & enriched with live YouTube profiles`}
+        actionLabel="Open YouTube"
+        onAction={() => onNavigate('youtube')}
+      >
+        {youtubeChannels.length > 0 || youtubeVideos.length > 0 ? (
+          <>
+            {youtubeChannels.map((ch) => (
+              <button
+                key={ch.channelId}
+                type="button"
+                onClick={() => onNavigate('youtube')}
+                className="group w-60 shrink-0 overflow-hidden rounded-xl border border-[#1E293B] bg-[#111622] text-left transition-colors hover:border-[#EF4444]/60"
+              >
+                <div className="relative h-24 w-full overflow-hidden bg-[#07090F]">
+                  {ch.bannerUrl ? (
+                    <img
+                      src={ch.bannerUrl}
+                      alt={ch.title}
+                      referrerPolicy="no-referrer"
+                      className="h-full w-full object-cover opacity-80 transition-transform duration-300 group-hover:scale-105"
+                    />
+                  ) : (
+                    <div className="h-full w-full bg-gradient-to-r from-[#450A0A]/60 to-[#0A0D14]" />
+                  )}
+                  {ch.isLive && (
+                    <span className="absolute top-2 right-2 rounded bg-[#EF4444] px-1.5 py-0.5 text-[10px] font-bold text-white">
+                      LIVE
+                    </span>
+                  )}
+                </div>
+                <div className="flex items-center gap-3 p-3">
+                  <img
+                    src={ch.avatarUrl}
+                    alt={ch.title}
+                    referrerPolicy="no-referrer"
+                    className="h-10 w-10 shrink-0 rounded-full object-cover"
+                  />
+                  <div className="min-w-0">
+                    <p className="truncate text-sm font-semibold text-[#F1F5F9]">{ch.title}</p>
+                    <p className="font-mono-data truncate text-xs text-[#94A3B8]">
+                      {ch.subscriberText || ch.handle}
+                    </p>
+                  </div>
+                </div>
+              </button>
+            ))}
+            {youtubeFolderGroups.length > 0 &&
+              youtubeChannels.length === 0 &&
+              youtubeFolderGroups.map((grp) => (
+                <button
+                  key={grp.channelName}
+                  type="button"
+                  onClick={() => onNavigate('youtube')}
+                  className="group w-56 shrink-0 rounded-xl border border-[#1E293B] bg-[#111622] p-4 text-left hover:border-[#EF4444]/60"
+                >
+                  <p className="truncate font-display text-sm font-semibold text-[#F1F5F9]">
+                    {grp.channelName}
+                  </p>
+                  <p className="font-mono-data mt-1 text-xs text-[#94A3B8]">
+                    {grp.videos.length} folder videos
+                  </p>
+                </button>
+              ))}
+            {youtubeVideos.slice(0, 10).map((item) => (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => onPlayCinema(item)}
+                className="group w-64 shrink-0 text-left"
+              >
+                <div className="relative overflow-hidden rounded-xl border border-[#1E293B] bg-[#111622]">
+                  <MediaArtwork
+                    src={item.artworkUrl}
+                    alt={item.title}
+                    kind="cinema"
+                    aspectClass="aspect-video"
+                    className="transition-transform duration-300 group-hover:scale-105"
+                  />
+                  <div className="absolute inset-0 flex items-center justify-center bg-black/0 transition-colors group-hover:bg-black/45">
+                    <div className="flex h-11 w-11 items-center justify-center rounded-full bg-[#EF4444] text-white opacity-0 shadow-xl transition-opacity group-hover:opacity-100">
+                      <Play size={18} fill="currentColor" />
+                    </div>
+                  </div>
+                </div>
+                <p className="mt-2 truncate text-sm font-medium text-[#F1F5F9]">{item.title}</p>
+                <p className="font-mono-data truncate text-xs text-[#94A3B8]">
+                  YouTube Folder · {formatBytes(item.sizeBytes)}
+                </p>
+              </button>
+            ))}
+          </>
+        ) : (
+          <div className="flex w-full flex-col justify-between gap-4 rounded-xl border border-dashed border-[#1E293B] bg-[#111622]/60 p-5 sm:flex-row sm:items-center">
+            <div className="space-y-1">
+              <p className="text-sm font-medium text-[#F1F5F9]">
+                Auto-group channel folders from your YouTube folder and enrich them with real
+                YouTube banners, avatars, subscribers, and live streams.
+              </p>
+              <p className="font-mono-data text-xs text-[#94A3B8]">
+                Configured folder: {youtubeFolderHint}
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => onNavigate('youtube')}
+              className="rounded-lg bg-[#EF4444] px-4 py-2 text-xs font-semibold text-white hover:bg-[#DC2626] whitespace-nowrap shrink-0"
+            >
+              Open YouTube
+            </button>
+          </div>
+        )}
+      </StreamingRail>
+
+      {/* 5. Music Rail */}
+      <StreamingRail
+        title="Music"
+        actionLabel="Open Music"
+        onAction={() => onNavigate('music')}
+      >
+        {musicItems.length > 0
+          ? musicItems.slice(0, 14).map((track) => (
+              <button
+                key={track.id}
+                type="button"
+                onClick={() => onPlayMusic(track)}
+                className="group w-44 shrink-0 text-left"
+              >
+                <div className="relative overflow-hidden rounded-xl border border-[#1E293B] bg-[#111622]">
+                  <MediaArtwork
+                    src={
+                      track.artworkUrl || '/src/assets/images/studio_vinyl_deck_1796330623023.jpg'
+                    }
+                    alt={track.title}
+                    kind="music"
+                    aspectClass="aspect-square"
+                    className="transition-transform duration-300 group-hover:scale-105"
+                  />
+                  <div className="absolute right-2.5 bottom-2.5 flex h-10 w-10 translate-y-2 items-center justify-center rounded-full bg-[#06B6D4] text-[#07090F] opacity-0 shadow-xl transition-all group-hover:translate-y-0 group-hover:opacity-100">
+                    <Play size={16} fill="currentColor" />
+                  </div>
+                </div>
+                <p className="mt-2 truncate text-sm font-medium text-[#F1F5F9]">{track.title}</p>
+                <p className="truncate text-xs text-[#94A3B8]">
+                  {track.artist || track.album || 'Studio Audio'}
+                </p>
+              </button>
+            ))
+          : renderEmptyShelf(
+              '.flac, .mp3, .m4a, .opus, .ogg, .wav, .lrc',
+              'No music tracks indexed yet. Supports lossless FLAC, album art, and synced .lrc lyrics.',
+              'music',
+              '#06B6D4'
+            )}
+      </StreamingRail>
+
+      {/* 6. Comics Rail */}
+      <StreamingRail
+        title="Comics"
+        actionLabel="All Comics"
+        onAction={() => onNavigate('comics')}
+      >
+        {comics.length > 0
+          ? comics.slice(0, 14).map((item) => (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => onOpenBook(item)}
+                className="group w-40 shrink-0 text-left"
+              >
+                <div className="relative overflow-hidden rounded-xl border border-[#1E293B] bg-[#111622] transition-transform duration-200 group-hover:-translate-y-1">
+                  <MediaArtwork
+                    src={item.artworkUrl}
+                    alt={item.title}
+                    kind="book"
+                    aspectClass="aspect-[2/3]"
+                  />
+                  <div className="absolute right-2 bottom-2 flex h-9 w-9 items-center justify-center rounded-full bg-[#A855F7] text-white opacity-0 shadow-lg transition-opacity group-hover:opacity-100">
+                    <Layers size={15} />
+                  </div>
+                </div>
+                <p className="mt-2 line-clamp-1 text-sm font-medium text-[#F1F5F9]">
+                  {item.title}
+                </p>
+                <p className="font-mono-data truncate text-xs text-[#94A3B8]">
+                  {item.extension.replace('.', '').toUpperCase()} · {formatBytes(item.sizeBytes)}
+                </p>
+              </button>
+            ))
+          : renderEmptyShelf(
+              '.cbz, .cbr comic archives',
+              'No comics loaded yet. Open local .cbz archives or sync your MediaGrabber Books folder.',
+              'comics',
+              '#A855F7'
+            )}
+      </StreamingRail>
+
+      {/* 7. Books & Audiobooks Rail */}
+      <StreamingRail
+        title="Books & Audiobooks"
+        actionLabel="All Books"
+        onAction={() => onNavigate('books')}
+      >
+        {booksAndAudio.length > 0
+          ? booksAndAudio.slice(0, 14).map((item) => {
+              const isAudio =
+                item.kind === 'audiobook' || item.extension.toLowerCase() === '.m4b';
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => (isAudio ? onPlayAudiobook(item) : onOpenBook(item))}
+                  className="group w-40 shrink-0 text-left"
+                >
+                  <div className="relative overflow-hidden rounded-xl border border-[#1E293B] bg-[#111622] transition-transform duration-200 group-hover:-translate-y-1">
+                    <MediaArtwork
+                      src={item.artworkUrl}
+                      alt={item.title}
+                      kind={isAudio ? 'audiobook' : 'book'}
+                      aspectClass={isAudio ? 'aspect-square' : 'aspect-[2/3]'}
+                    />
+                    <div className="absolute right-2 bottom-2 flex h-9 w-9 items-center justify-center rounded-full bg-[#8B5CF6] text-white opacity-0 shadow-lg transition-opacity group-hover:opacity-100">
+                      {isAudio ? <Headphones size={15} /> : <BookOpen size={15} />}
+                    </div>
+                  </div>
+                  <p className="mt-2 line-clamp-1 text-sm font-medium text-[#F1F5F9]">
+                    {item.title}
+                  </p>
+                  <p className="font-mono-data truncate text-xs text-[#94A3B8]">
+                    {item.extension.replace('.', '').toUpperCase()} · {formatBytes(item.sizeBytes)}
+                  </p>
+                </button>
+              );
+            })
+          : renderEmptyShelf(
+              '.epub, .pdf, .mobi, .azw3, .m4b audiobooks',
+              'No e-books or audiobooks loaded yet. Includes built-in EPUB reader, PDF viewer, and M4B audio.',
+              'books',
+              '#8B5CF6'
+            )}
+      </StreamingRail>
+
+      {/* 8. Live Radio Rail */}
+      <StreamingRail
+        title="Live Radio"
+        subtitle="Dynamic ICY track art & CarPlay MediaSession sync"
+        actionLabel="Open Radio"
+        onAction={() => onNavigate('radio')}
+      >
+        {radioStations.map((station) => (
+          <button
+            key={station.id}
+            type="button"
+            onClick={() => onPlayRadio(station)}
+            className="group w-44 shrink-0 text-left"
+          >
+            <div className="relative overflow-hidden rounded-xl border border-[#1E293B] bg-[#111622]">
+              <MediaArtwork
+                src={station.favicon}
+                alt={station.name}
+                kind="radio"
+                aspectClass="aspect-square"
+                className="transition-transform duration-300 group-hover:scale-105"
+              />
+              <div className="absolute right-2.5 bottom-2.5 flex h-10 w-10 translate-y-2 items-center justify-center rounded-full bg-[#F59E0B] text-[#07090F] opacity-0 shadow-xl transition-all group-hover:translate-y-0 group-hover:opacity-100">
+                <Play size={16} fill="currentColor" />
+              </div>
+            </div>
+            <p className="mt-2 truncate text-sm font-medium text-[#F1F5F9]">{station.name}</p>
+            <p className="truncate text-xs text-[#94A3B8]">{station.tags || 'Live Radio'}</p>
+          </button>
+        ))}
+      </StreamingRail>
+    </div>
+  );
+};

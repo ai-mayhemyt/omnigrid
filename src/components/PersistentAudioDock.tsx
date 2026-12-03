@@ -1,0 +1,278 @@
+import React from 'react';
+import {
+  FileText,
+  Pause,
+  Play,
+  Repeat,
+  RotateCcw,
+  RotateCw,
+  Shuffle,
+  SkipBack,
+  SkipForward,
+  Volume2,
+  VolumeX,
+  X,
+} from 'lucide-react';
+import { ActiveAudioSession, RadioNowPlaying } from '../types/omnigrid';
+import { formatDuration } from '../utils/format';
+import { MediaArtwork } from './MediaArtwork';
+
+interface PersistentAudioDockProps {
+  session: ActiveAudioSession | null;
+  nowPlaying: RadioNowPlaying | null;
+  isPlaying: boolean;
+  currentTime: number;
+  duration: number;
+  volume: number;
+  muted: boolean;
+  shuffle: boolean;
+  repeatMode: 'off' | 'all' | 'one';
+  playbackRate: number;
+  onTogglePlay: () => void;
+  onNext: () => void;
+  onPrev: () => void;
+  onSeek: (time: number) => void;
+  onSkipDelta: (delta: number) => void;
+  onVolumeChange: (val: number) => void;
+  onToggleMute: () => void;
+  onToggleShuffle: () => void;
+  onCycleRepeat: () => void;
+  onPlaybackRateChange: (rate: number) => void;
+  onOpenLyricsOrDeck: () => void;
+  onClose: () => void;
+}
+
+export const PersistentAudioDock: React.FC<PersistentAudioDockProps> = ({
+  session,
+  nowPlaying,
+  isPlaying,
+  currentTime,
+  duration,
+  volume,
+  muted,
+  shuffle,
+  repeatMode,
+  playbackRate,
+  onTogglePlay,
+  onNext,
+  onPrev,
+  onSeek,
+  onSkipDelta,
+  onVolumeChange,
+  onToggleMute,
+  onToggleShuffle,
+  onCycleRepeat,
+  onPlaybackRateChange,
+  onOpenLyricsOrDeck,
+  onClose,
+}) => {
+  if (!session) return null;
+
+  const isRadio = session.mode === 'radio';
+  const isAudiobook = session.mode === 'audiobook';
+
+  const title = isRadio
+    ? nowPlaying?.trackTitle || nowPlaying?.streamTitle || session.station?.name || 'Live Radio'
+    : session.item?.title || 'Audio';
+
+  const subtitle = isRadio
+    ? [nowPlaying?.artist, nowPlaying?.stationName || session.station?.name]
+        .filter(Boolean)
+        .join(' · ')
+    : session.item?.artist || session.item?.album || 'OmniGrid Audio';
+
+  const artwork = isRadio
+    ? nowPlaying?.artworkUrl || nowPlaying?.stationFavicon || session.station?.favicon
+    : session.item?.artworkUrl;
+
+  const kind = isRadio ? 'radio' : isAudiobook ? 'audiobook' : 'music';
+  const accentColor = isRadio ? '#F59E0B' : isAudiobook ? '#8B5CF6' : '#06B6D4';
+
+  return (
+    <div className="fixed right-0 bottom-0 left-0 z-40 border-t border-[#1E293B] bg-[#07090F]/95 px-4 py-2.5 backdrop-blur-md lg:left-64">
+      <div className="mx-auto flex max-w-7xl items-center justify-between gap-4">
+        {/* Left: Artwork + Title */}
+        <button
+          type="button"
+          onClick={onOpenLyricsOrDeck}
+          className="flex min-w-0 flex-1 items-center gap-3 text-left sm:max-w-xs"
+        >
+          <MediaArtwork
+            src={artwork}
+            alt={title}
+            kind={kind}
+            className="h-11 w-11 shrink-0 rounded-lg border border-[#1E293B]"
+            iconSize={18}
+          />
+          <div className="min-w-0">
+            <p className="truncate text-sm font-medium text-[#F1F5F9]">{title}</p>
+            <p className="truncate text-xs text-[#94A3B8]">{subtitle}</p>
+          </div>
+        </button>
+
+        {/* Center: Transport & Scrubber */}
+        <div className="flex flex-col items-center gap-1.5 sm:flex-1 sm:max-w-lg">
+          <div className="flex items-center gap-3">
+            {!isRadio && !isAudiobook && (
+              <button
+                type="button"
+                onClick={onToggleShuffle}
+                aria-label="Toggle Shuffle"
+                className={`hidden sm:inline-flex p-1.5 rounded-md transition-colors ${
+                  shuffle ? 'text-[#06B6D4]' : 'text-[#94A3B8] hover:text-white'
+                }`}
+              >
+                <Shuffle size={15} />
+              </button>
+            )}
+
+            {isAudiobook ? (
+              <button
+                type="button"
+                onClick={() => onSkipDelta(-15)}
+                aria-label="Back 15 seconds"
+                className="flex h-8 w-8 items-center justify-center rounded-md text-[#94A3B8] hover:text-white"
+              >
+                <RotateCcw size={16} />
+              </button>
+            ) : !isRadio ? (
+              <button
+                type="button"
+                onClick={onPrev}
+                aria-label="Previous Track"
+                className="flex h-8 w-8 items-center justify-center rounded-md text-[#94A3B8] hover:text-white"
+              >
+                <SkipBack size={16} />
+              </button>
+            ) : null}
+
+            <button
+              type="button"
+              onClick={onTogglePlay}
+              aria-label={isPlaying ? 'Pause' : 'Play'}
+              className="flex h-9 w-9 items-center justify-center rounded-full text-[#07090F] transition-transform active:scale-95"
+              style={{ backgroundColor: accentColor }}
+            >
+              {isPlaying ? <Pause size={16} /> : <Play size={16} />}
+            </button>
+
+            {isAudiobook ? (
+              <button
+                type="button"
+                onClick={() => onSkipDelta(30)}
+                aria-label="Forward 30 seconds"
+                className="flex h-8 w-8 items-center justify-center rounded-md text-[#94A3B8] hover:text-white"
+              >
+                <RotateCw size={16} />
+              </button>
+            ) : !isRadio ? (
+              <button
+                type="button"
+                onClick={onNext}
+                aria-label="Next Track"
+                className="flex h-8 w-8 items-center justify-center rounded-md text-[#94A3B8] hover:text-white"
+              >
+                <SkipForward size={16} />
+              </button>
+            ) : null}
+
+            {!isRadio && !isAudiobook && (
+              <button
+                type="button"
+                onClick={onCycleRepeat}
+                aria-label={`Repeat: ${repeatMode}`}
+                className={`hidden sm:inline-flex items-center gap-0.5 p-1.5 rounded-md transition-colors ${
+                  repeatMode !== 'off' ? 'text-[#06B6D4]' : 'text-[#94A3B8] hover:text-white'
+                }`}
+              >
+                <Repeat size={15} />
+                {repeatMode === 'one' && <span className="font-mono-data text-[10px]">1</span>}
+              </button>
+            )}
+          </div>
+
+          {!isRadio && (
+            <div className="hidden w-full items-center gap-2 sm:flex">
+              <span className="font-mono-data w-10 text-right text-[11px] text-[#94A3B8]">
+                {formatDuration(currentTime)}
+              </span>
+              <input
+                type="range"
+                aria-label="Seek Audio"
+                min={0}
+                max={duration > 0 ? duration : 100}
+                value={Math.min(currentTime, duration || 100)}
+                onChange={(e) => onSeek(Number(e.target.value))}
+                className="h-1 flex-1 accent-[#06B6D4]"
+                style={{ accentColor }}
+              />
+              <span className="font-mono-data w-10 text-[11px] text-[#94A3B8]">
+                {formatDuration(duration)}
+              </span>
+            </div>
+          )}
+        </div>
+
+        {/* Right: Speed / Lyrics / Volume / Close */}
+        <div className="flex items-center gap-2 shrink-0">
+          {isAudiobook && (
+            <select
+              aria-label="Audiobook Playback Speed"
+              value={playbackRate}
+              onChange={(e) => onPlaybackRateChange(Number(e.target.value))}
+              className="h-8 rounded-lg border border-[#1E293B] bg-[#111622] px-2 font-mono-data text-xs text-[#F1F5F9]"
+            >
+              <option value={1}>1.0x</option>
+              <option value={1.25}>1.25x</option>
+              <option value={1.5}>1.5x</option>
+              <option value={1.75}>1.75x</option>
+              <option value={2}>2.0x</option>
+            </select>
+          )}
+
+          {session.mode === 'music' && (
+            <button
+              type="button"
+              onClick={onOpenLyricsOrDeck}
+              aria-label="Open Lyrics Studio"
+              className="hidden h-8 items-center gap-1 rounded-lg border border-[#1E293B] bg-[#111622] px-2.5 text-xs text-[#94A3B8] hover:text-white md:inline-flex"
+            >
+              <FileText size={13} />
+              Lyrics
+            </button>
+          )}
+
+          <div className="hidden items-center gap-1.5 md:flex">
+            <button
+              type="button"
+              onClick={onToggleMute}
+              aria-label={muted ? 'Unmute' : 'Mute'}
+              className="p-1 text-[#94A3B8] hover:text-white"
+            >
+              {muted || volume === 0 ? <VolumeX size={16} /> : <Volume2 size={16} />}
+            </button>
+            <input
+              type="range"
+              aria-label="Volume"
+              min={0}
+              max={1}
+              step={0.02}
+              value={muted ? 0 : volume}
+              onChange={(e) => onVolumeChange(Number(e.target.value))}
+              className="h-1 w-20 accent-[#F1F5F9]"
+            />
+          </div>
+
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Stop and Close Audio Bar"
+            className="flex h-8 w-8 items-center justify-center rounded-lg text-[#94A3B8] hover:bg-[#111622] hover:text-white"
+          >
+            <X size={15} />
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+};

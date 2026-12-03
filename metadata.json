@@ -1,0 +1,6 @@
+{
+  "name": "OmniGrid",
+  "description": "Unified self-hosted media streaming platform for Cinema & TV, Studio Music, Live Radio with dynamic ICY artwork, and E-Books, Comics & Audiobooks.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
