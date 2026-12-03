@@ -9,9 +9,25 @@ import { createServer as createViteServer } from 'vite';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-const PORT = Number(process.env.PORT) || 3000;
 const IS_PROD =
   process.env.NODE_ENV === 'production' || process.argv.includes('--prod');
+
+function resolvePort(): number {
+  const portFlagIdx = process.argv.findIndex(
+    (a) => a === '--port' || a.startsWith('--port=')
+  );
+  if (portFlagIdx >= 0) {
+    const arg = process.argv[portFlagIdx];
+    const raw = arg.includes('=') ? arg.split('=')[1] : process.argv[portFlagIdx + 1];
+    const parsed = Number(raw);
+    if (Number.isFinite(parsed) && parsed > 0) return parsed;
+  }
+  const envPort = Number(process.env.PORT);
+  if (Number.isFinite(envPort) && envPort > 0) return envPort;
+  return IS_PROD ? 8080 : 3000;
+}
+
+const PORT = resolvePort();
 
 interface IcyCacheEntry {
   expiresAt: number;
