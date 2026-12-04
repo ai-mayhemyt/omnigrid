@@ -718,7 +718,8 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                 }
                 className="h-10 w-full rounded-lg border border-[#1E293B] bg-[#0A0D14] px-3 text-sm text-[#F1F5F9]"
               >
-                <option value="direct">Auto / Direct Play First</option>
+                <option value="direct">Auto / Direct Play First (Smart Remux/HLS Fallback)</option>
+                <option value="remux">Direct Stream Remux (Copy Video + AAC)</option>
                 <option value="1080p">Transcode 1080p (8 Mbps H.264)</option>
                 <option value="720p">Transcode 720p (4 Mbps H.264)</option>
                 <option value="480p">Transcode 480p (2 Mbps Mobile)</option>
@@ -867,6 +868,17 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                   placeholder="Author"
                   className="h-9 rounded-lg border border-[#1E293B] bg-[#0A0D14] px-3 text-xs text-[#F1F5F9]"
                 />
+                <select
+                  aria-label="Plugin Category"
+                  value={newPlugin.category}
+                  onChange={(e) => setNewPlugin({ ...newPlugin, category: e.target.value })}
+                  className="h-9 rounded-lg border border-[#1E293B] bg-[#0A0D14] px-3 text-xs text-[#F1F5F9]"
+                >
+                  <option value="metadata">Category: Metadata Scraper</option>
+                  <option value="lyrics">Category: Synced Lyrics (LRCLIB / LRC)</option>
+                  <option value="subtitles">Category: Subtitles</option>
+                  <option value="streaming">Category: Streaming Provider</option>
+                </select>
                 <input
                   type="url"
                   value={newPlugin.endpointUrl}
@@ -893,7 +905,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                   value={newPlugin.description}
                   onChange={(e) => setNewPlugin({ ...newPlugin, description: e.target.value })}
                   placeholder="Short description"
-                  className="h-9 rounded-lg border border-[#1E293B] bg-[#0A0D14] px-3 text-xs text-[#F1F5F9]"
+                  className="h-9 rounded-lg border border-[#1E293B] bg-[#0A0D14] px-3 text-xs text-[#F1F5F9] sm:col-span-2"
                 />
               </div>
               <div className="flex justify-end gap-2">
@@ -942,13 +954,14 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                         </p>
                       )}
                       <p className="font-mono-data text-[11px] text-[#64748B]">
-                        Supports: {plugin.supports.join(' · ')}
+                        Category: {plugin.category} · Supports: {plugin.supports.join(' · ')}
                       </p>
                     </div>
 
                     <div className="flex items-center gap-2 shrink-0">
                       {(plugin.id === 'tmdb-movies' ||
                         plugin.id === 'omdb-ratings' ||
+                        plugin.id === 'lrclib-lyrics' ||
                         !plugin.builtIn) && (
                         <button
                           type="button"
@@ -996,19 +1009,21 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
 
                   {isEditing && (
                     <div className="mt-4 flex flex-col gap-3 rounded-lg border border-[#1E293B] bg-[#0A0D14] p-4 sm:flex-row sm:items-end">
-                      <div className="flex-1 space-y-1">
-                        <label className="block text-[11px] font-medium text-[#94A3B8]">
-                          API Key {plugin.hasApiKey ? '(leave blank to keep existing)' : ''}
-                        </label>
-                        <input
-                          type="password"
-                          value={pluginKeyDraft}
-                          onChange={(e) => setPluginKeyDraft(e.target.value)}
-                          placeholder={plugin.hasApiKey ? '••••••••' : 'Paste provider API key'}
-                          className="h-9 w-full rounded-lg border border-[#1E293B] bg-[#07090F] px-3 font-mono-data text-xs text-[#F1F5F9]"
-                        />
-                      </div>
-                      {!plugin.builtIn && (
+                      {plugin.id !== 'lrclib-lyrics' && (
+                        <div className="flex-1 space-y-1">
+                          <label className="block text-[11px] font-medium text-[#94A3B8]">
+                            API Key {plugin.hasApiKey ? '(leave blank to keep existing)' : ''}
+                          </label>
+                          <input
+                            type="password"
+                            value={pluginKeyDraft}
+                            onChange={(e) => setPluginKeyDraft(e.target.value)}
+                            placeholder={plugin.hasApiKey ? '••••••••' : 'Paste provider API key'}
+                            className="h-9 w-full rounded-lg border border-[#1E293B] bg-[#07090F] px-3 font-mono-data text-xs text-[#F1F5F9]"
+                          />
+                        </div>
+                      )}
+                      {(!plugin.builtIn || plugin.id === 'lrclib-lyrics') && (
                         <div className="flex-1 space-y-1">
                           <label className="block text-[11px] font-medium text-[#94A3B8]">
                             Endpoint URL
@@ -1017,7 +1032,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                             type="url"
                             value={pluginEndpointDraft}
                             onChange={(e) => setPluginEndpointDraft(e.target.value)}
-                            placeholder="https://api.example.com"
+                            placeholder="https://lrclib.net/api"
                             className="h-9 w-full rounded-lg border border-[#1E293B] bg-[#07090F] px-3 font-mono-data text-xs text-[#F1F5F9]"
                           />
                         </div>
@@ -1027,7 +1042,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                         onClick={() => handleSavePluginConfig(plugin)}
                         className="h-9 rounded-lg bg-[#2563EB] px-4 text-xs font-medium text-white hover:bg-[#1D4ED8] whitespace-nowrap shrink-0"
                       >
-                        Save Key
+                        Save Config
                       </button>
                     </div>
                   )}

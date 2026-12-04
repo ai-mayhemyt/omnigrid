@@ -12,4 +12,6 @@ omnigrid-config.json.bak
 omnigrid-config.json.tmp*
 metadata-cache.json
 metadata-cache.json.tmp*
+lyrics-cache.json
+lyrics-cache.json.tmp*
 .omnigrid/

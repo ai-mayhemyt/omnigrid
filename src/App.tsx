@@ -226,6 +226,7 @@ export default function App() {
   const [audiobookRate, setAudiobookRate] = useState(1);
 
   const [lyricsCache, setLyricsCache] = useState<Record<string, string>>({});
+  const [isFetchingLyrics, setIsFetchingLyrics] = useState(false);
   const [radioNowPlaying, setRadioNowPlaying] = useState<RadioNowPlaying | null>(null);
   const [isRefreshingRadio, setIsRefreshingRadio] = useState(false);
 
@@ -488,6 +489,7 @@ export default function App() {
   };
 
   const effectiveYoutubeFolderHint =
+    serverConfig.youtubeDirs?.[0]?.trim() ||
     serverConfig.youtubeDir?.trim() ||
     bridgeSettings.youtubeFolderName?.trim() ||
     connectedServer?.libraries?.youtube ||
@@ -763,13 +765,33 @@ export default function App() {
       });
 
       if (track.kind === 'music' && !lyricsCache[track.id]) {
-        const text = await fetchLyricsText(bridgeSettings, track);
-        if (text) {
-          setLyricsCache((prev) => ({ ...prev, [track.id]: text }));
+        setIsFetchingLyrics(true);
+        try {
+          const text = await fetchLyricsText(bridgeSettings, track);
+          if (text) {
+            setLyricsCache((prev) => ({ ...prev, [track.id]: text }));
+          }
+        } finally {
+          setIsFetchingLyrics(false);
         }
       }
     },
     [audiobookRate, bridgeSettings, lyricsCache, progressMap]
+  );
+
+  const handleFetchLyricsForTrack = useCallback(
+    async (track: MediaItem) => {
+      setIsFetchingLyrics(true);
+      try {
+        const text = await fetchLyricsText(bridgeSettings, track);
+        if (text) {
+          setLyricsCache((prev) => ({ ...prev, [track.id]: text }));
+        }
+      } finally {
+        setIsFetchingLyrics(false);
+      }
+    },
+    [bridgeSettings]
   );
 
   const startRadioStation = useCallback((station: RadioStation) => {
@@ -1432,7 +1454,11 @@ export default function App() {
               channels={youtubeChannels}
               downloadedVideos={youtubeDownloadedItems}
               youtubeFolderHint={effectiveYoutubeFolderHint}
-              serverYoutubeDir={serverConfig.youtubeDir}
+              serverYoutubeDir={
+                serverConfig.youtubeDirs && serverConfig.youtubeDirs.length > 0
+                  ? serverConfig.youtubeDirs.join(' · ')
+                  : serverConfig.youtubeDir
+              }
               bridgeSettings={bridgeSettings}
               connectedServer={connectedServer}
               onAddChannel={(channel) =>
@@ -1473,6 +1499,7 @@ export default function App() {
               currentTime={audioSession?.mode === 'music' ? audioCurrentTime : 0}
               lyricsText={activeLyricsText}
               isRefreshingMetadata={isRefreshingMetadata}
+              isFetchingLyrics={isFetchingLyrics}
               requestedAlbumKey={requestedMusicAlbum}
               onClearRequestedAlbum={() => setRequestedMusicAlbum(null)}
               onOpenFullPlayer={() => setShowSpotifyPlayer(true)}
@@ -1482,6 +1509,7 @@ export default function App() {
               onAttachLocalLyrics={(trackId, text) =>
                 setLyricsCache((prev) => ({ ...prev, [trackId]: text }))
               }
+              onFetchLyrics={handleFetchLyricsForTrack}
               onOpenLocalFiles={() => fileInputRef.current?.click()}
               onRefreshMetadata={handleRefreshAllMetadata}
             />
@@ -1652,6 +1680,7 @@ export default function App() {
         shuffle={shuffle}
         repeatMode={repeatMode}
         lyricsText={activeLyricsText}
+        isFetchingLyrics={isFetchingLyrics}
         onClose={() => setShowSpotifyPlayer(false)}
         onTogglePlay={toggleAudioPlay}
         onNext={handleNextTrack}
@@ -1668,6 +1697,7 @@ export default function App() {
         }
         onSelectQueueTrack={(track, queue) => startTrack(track, queue)}
         onGoToAlbum={handleOpenAlbumFromTrack}
+        onFetchLyrics={handleFetchLyricsForTrack}
       />
 
       {/* Persistent Audio Dock */}

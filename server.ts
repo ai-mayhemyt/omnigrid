@@ -1027,7 +1027,7 @@ async function startServer() {
     ffmpegPath: string;
     ffprobePath: string;
     hwAccel: 'none' | 'vaapi' | 'amf' | 'nvenc' | 'qsv' | 'videotoolbox';
-    defaultQuality: 'direct' | 'original' | '1080p' | '720p' | '480p';
+    defaultQuality: 'direct' | 'remux' | 'original' | '1080p' | '720p' | '480p';
     preset: 'ultrafast' | 'superfast' | 'veryfast' | 'fast' | 'medium';
     audioBitrate: '128k' | '192k' | '256k' | '320k';
     autoTranscodeUnsupported: boolean;
@@ -1038,7 +1038,7 @@ async function startServer() {
     name: string;
     version: string;
     author: string;
-    category: 'metadata' | 'subtitles' | 'transcoder' | 'webhook';
+    category: 'metadata' | 'lyrics' | 'subtitles' | 'transcoder' | 'webhook';
     description: string;
     enabled: boolean;
     builtIn?: boolean;
@@ -1055,6 +1055,13 @@ async function startServer() {
     comicsDir: string;
     booksDir: string;
     audiobooksDir: string;
+    moviesDirs?: string[];
+    tvDirs?: string[];
+    youtubeDirs?: string[];
+    musicDirs?: string[];
+    comicsDirs?: string[];
+    booksDirs?: string[];
+    audiobooksDirs?: string[];
     liveTvM3uUrl: string;
     liveTvEpgUrl: string;
     bridgeUrl?: string;
@@ -1085,7 +1092,7 @@ async function startServer() {
   interface ActiveStreamSession {
     id: string;
     title: string;
-    mode: 'Direct Play' | 'Transcode' | 'Bridge Proxy';
+    mode: 'Direct Play' | 'Direct Stream' | 'Transcode' | 'Bridge Proxy';
     quality: string;
     clientIp: string;
     startedAt: number;
@@ -1220,6 +1227,18 @@ async function startServer() {
       builtIn: true,
       supports: ['tv', 'movies', 'comics'],
     },
+    {
+      id: 'lrclib-lyrics',
+      name: 'LRCLIB Synced Lyrics',
+      version: '3.0.0',
+      author: 'OmniGrid Core',
+      category: 'lyrics',
+      description: 'Fetches time-synced .lrc and plain lyrics automatically from LRCLIB (lrclib.net) & embedded audio tags.',
+      enabled: true,
+      builtIn: true,
+      supports: ['music'],
+      endpointUrl: 'https://lrclib.net/api',
+    },
   ];
 
   function resolvePersistentDataDir(): string {
@@ -1271,6 +1290,7 @@ async function startServer() {
   const CONFIG_FILE_PATH = path.join(DATA_DIR, 'omnigrid-config.json');
   const CONFIG_BACKUP_PATH = path.join(DATA_DIR, 'omnigrid-config.json.bak');
   const METADATA_CACHE_PATH = path.join(DATA_DIR, 'metadata-cache.json');
+  const LYRICS_CACHE_PATH = path.join(DATA_DIR, 'lyrics-cache.json');
 
   function migrateLegacyDataFiles(): void {
     const legacyConfigCandidates = [
@@ -1397,15 +1417,51 @@ async function startServer() {
     return merged;
   }
 
+  function normalizeDirList(single?: unknown, list?: unknown): string[] {
+    const out: string[] = [];
+    const seen = new Set<string>();
+    const addPath = (raw: string) => {
+      const cleaned = raw.trim();
+      if (!cleaned || seen.has(cleaned)) return;
+      seen.add(cleaned);
+      out.push(cleaned);
+    };
+    if (Array.isArray(list)) {
+      for (const item of list) {
+        if (typeof item === 'string') addPath(item);
+      }
+    }
+    if (typeof single === 'string' && single.trim()) {
+      for (const part of single.split(/[;\r\n]+/)) {
+        addPath(part);
+      }
+    }
+    return out;
+  }
+
   function getDefaultServerConfig(): ServerDirectoryConfig {
+    const moviesDirs = normalizeDirList(process.env.OMNIGRID_MOVIES_DIR);
+    const tvDirs = normalizeDirList(process.env.OMNIGRID_TV_DIR);
+    const youtubeDirs = normalizeDirList(process.env.OMNIGRID_YOUTUBE_DIR);
+    const musicDirs = normalizeDirList(process.env.OMNIGRID_MUSIC_DIR);
+    const comicsDirs = normalizeDirList(process.env.OMNIGRID_COMICS_DIR);
+    const booksDirs = normalizeDirList(process.env.OMNIGRID_BOOKS_DIR);
+    const audiobooksDirs = normalizeDirList(process.env.OMNIGRID_AUDIOBOOKS_DIR);
     return {
-      moviesDir: (process.env.OMNIGRID_MOVIES_DIR || '').trim(),
-      tvDir: (process.env.OMNIGRID_TV_DIR || '').trim(),
-      youtubeDir: (process.env.OMNIGRID_YOUTUBE_DIR || '').trim(),
-      musicDir: (process.env.OMNIGRID_MUSIC_DIR || '').trim(),
-      comicsDir: (process.env.OMNIGRID_COMICS_DIR || '').trim(),
-      booksDir: (process.env.OMNIGRID_BOOKS_DIR || '').trim(),
-      audiobooksDir: (process.env.OMNIGRID_AUDIOBOOKS_DIR || '').trim(),
+      moviesDir: moviesDirs[0] || '',
+      tvDir: tvDirs[0] || '',
+      youtubeDir: youtubeDirs[0] || '',
+      musicDir: musicDirs[0] || '',
+      comicsDir: comicsDirs[0] || '',
+      booksDir: booksDirs[0] || '',
+      audiobooksDir: audiobooksDirs[0] || '',
+      moviesDirs,
+      tvDirs,
+      youtubeDirs,
+      musicDirs,
+      comicsDirs,
+      booksDirs,
+      audiobooksDirs,
       liveTvM3uUrl: (process.env.OMNIGRID_LIVETV_M3U || '').trim(),
       liveTvEpgUrl: (process.env.OMNIGRID_LIVETV_EPG || '').trim(),
       bridgeUrl: (process.env.MEDIAGRABBER_URL || '').trim(),
@@ -1435,22 +1491,40 @@ async function startServer() {
     if (!parsed) {
       return defaults;
     }
+    const resolveDirs = (
+      singleKey: keyof ServerDirectoryConfig,
+      multiKey: keyof ServerDirectoryConfig
+    ): string[] => {
+      const hasMulti = parsed[multiKey] !== undefined;
+      const hasSingle = parsed[singleKey] !== undefined;
+      if (hasMulti || hasSingle) {
+        return normalizeDirList(parsed[singleKey], parsed[multiKey]);
+      }
+      return (defaults[multiKey] as string[]) || [];
+    };
+    const moviesDirs = resolveDirs('moviesDir', 'moviesDirs');
+    const tvDirs = resolveDirs('tvDir', 'tvDirs');
+    const youtubeDirs = resolveDirs('youtubeDir', 'youtubeDirs');
+    const musicDirs = resolveDirs('musicDir', 'musicDirs');
+    const comicsDirs = resolveDirs('comicsDir', 'comicsDirs');
+    const booksDirs = resolveDirs('booksDir', 'booksDirs');
+    const audiobooksDirs = resolveDirs('audiobooksDir', 'audiobooksDirs');
+
     return {
-      moviesDir:
-        parsed.moviesDir !== undefined ? String(parsed.moviesDir).trim() : defaults.moviesDir,
-      tvDir: parsed.tvDir !== undefined ? String(parsed.tvDir).trim() : defaults.tvDir,
-      youtubeDir:
-        parsed.youtubeDir !== undefined ? String(parsed.youtubeDir).trim() : defaults.youtubeDir,
-      musicDir:
-        parsed.musicDir !== undefined ? String(parsed.musicDir).trim() : defaults.musicDir,
-      comicsDir:
-        parsed.comicsDir !== undefined ? String(parsed.comicsDir).trim() : defaults.comicsDir,
-      booksDir:
-        parsed.booksDir !== undefined ? String(parsed.booksDir).trim() : defaults.booksDir,
-      audiobooksDir:
-        parsed.audiobooksDir !== undefined
-          ? String(parsed.audiobooksDir).trim()
-          : defaults.audiobooksDir,
+      moviesDir: moviesDirs[0] || '',
+      tvDir: tvDirs[0] || '',
+      youtubeDir: youtubeDirs[0] || '',
+      musicDir: musicDirs[0] || '',
+      comicsDir: comicsDirs[0] || '',
+      booksDir: booksDirs[0] || '',
+      audiobooksDir: audiobooksDirs[0] || '',
+      moviesDirs,
+      tvDirs,
+      youtubeDirs,
+      musicDirs,
+      comicsDirs,
+      booksDirs,
+      audiobooksDirs,
       liveTvM3uUrl:
         parsed.liveTvM3uUrl !== undefined
           ? String(parsed.liveTvM3uUrl).trim()
@@ -1479,14 +1553,44 @@ async function startServer() {
     const current = loadServerConfig();
     const pickStr = (incoming: unknown, fallback: string) =>
       incoming !== undefined ? String(incoming).trim() : fallback;
+    const pickDirs = (
+      singleKey: 'moviesDir' | 'tvDir' | 'youtubeDir' | 'musicDir' | 'comicsDir' | 'booksDir' | 'audiobooksDir',
+      multiKey: 'moviesDirs' | 'tvDirs' | 'youtubeDirs' | 'musicDirs' | 'comicsDirs' | 'booksDirs' | 'audiobooksDirs'
+    ): string[] => {
+      if (next[multiKey] !== undefined) {
+        return normalizeDirList(undefined, next[multiKey]);
+      }
+      if (next[singleKey] !== undefined) {
+        const curRest = (current[multiKey] || []).slice(1);
+        const first = String(next[singleKey]).trim();
+        return first ? normalizeDirList(undefined, [first, ...curRest]) : curRest;
+      }
+      return current[multiKey] || normalizeDirList(current[singleKey]);
+    };
+
+    const moviesDirs = pickDirs('moviesDir', 'moviesDirs');
+    const tvDirs = pickDirs('tvDir', 'tvDirs');
+    const youtubeDirs = pickDirs('youtubeDir', 'youtubeDirs');
+    const musicDirs = pickDirs('musicDir', 'musicDirs');
+    const comicsDirs = pickDirs('comicsDir', 'comicsDirs');
+    const booksDirs = pickDirs('booksDir', 'booksDirs');
+    const audiobooksDirs = pickDirs('audiobooksDir', 'audiobooksDirs');
+
     const merged: ServerDirectoryConfig = {
-      moviesDir: pickStr(next.moviesDir, current.moviesDir),
-      tvDir: pickStr(next.tvDir, current.tvDir),
-      youtubeDir: pickStr(next.youtubeDir, current.youtubeDir),
-      musicDir: pickStr(next.musicDir, current.musicDir),
-      comicsDir: pickStr(next.comicsDir, current.comicsDir),
-      booksDir: pickStr(next.booksDir, current.booksDir),
-      audiobooksDir: pickStr(next.audiobooksDir, current.audiobooksDir),
+      moviesDir: moviesDirs[0] || '',
+      tvDir: tvDirs[0] || '',
+      youtubeDir: youtubeDirs[0] || '',
+      musicDir: musicDirs[0] || '',
+      comicsDir: comicsDirs[0] || '',
+      booksDir: booksDirs[0] || '',
+      audiobooksDir: audiobooksDirs[0] || '',
+      moviesDirs,
+      tvDirs,
+      youtubeDirs,
+      musicDirs,
+      comicsDirs,
+      booksDirs,
+      audiobooksDirs,
       liveTvM3uUrl: pickStr(next.liveTvM3uUrl, current.liveTvM3uUrl),
       liveTvEpgUrl: pickStr(next.liveTvEpgUrl, current.liveTvEpgUrl),
       bridgeUrl:
@@ -2699,7 +2803,10 @@ async function startServer() {
           subtitleUrl: subtitlePath
             ? `/api/server/subtitle?id=${encodeURIComponent(id)}`
             : undefined,
-          lyricsUrl: lyricsPath ? `/api/server/lyrics?id=${encodeURIComponent(id)}` : undefined,
+          lyricsUrl:
+            kind === 'music' || lyricsPath
+              ? `/api/server/lyrics?id=${encodeURIComponent(id)}`
+              : undefined,
           chaptersUrl:
             ext === '.epub' ? `/api/server/epub/chapters?id=${encodeURIComponent(id)}` : undefined,
           pagesUrl:
@@ -2713,16 +2820,51 @@ async function startServer() {
     return { items, error: undefined as string | undefined };
   }
 
+  async function scanMultipleDirectoriesLibrary(
+    dirs: string[],
+    libraryKey: 'movies' | 'tv' | 'youtube' | 'music' | 'comics' | 'books' | 'audiobooks',
+    allowedExts: Set<string>,
+    kind: 'cinema' | 'music' | 'book' | 'audiobook',
+    config: ServerDirectoryConfig
+  ) {
+    if (!dirs || dirs.length === 0) {
+      return { items: [], error: undefined as string | undefined };
+    }
+    const results = await Promise.all(
+      dirs.map((d) => scanDirectoryLibrary(d, libraryKey, allowedExts, kind, config))
+    );
+    const deduped = new Map<string, (typeof results)[number]['items'][number]>();
+    const errs: string[] = [];
+    for (const r of results) {
+      if (r.error) errs.push(r.error);
+      for (const item of r.items) {
+        if (!deduped.has(item.id)) deduped.set(item.id, item);
+      }
+    }
+    const items = Array.from(deduped.values()).sort((a, b) =>
+      b.modifiedAt.localeCompare(a.modifiedAt)
+    );
+    return {
+      items,
+      error: errs.length > 0 ? errs.join(' · ') : undefined,
+    };
+  }
+
   async function scanAllServerLibraries(config: ServerDirectoryConfig) {
     serverFileIndex.clear();
+    const getDirs = (
+      single: string,
+      multi?: string[]
+    ) => (multi && multi.length > 0 ? multi : normalizeDirList(single));
+
     const [moviesRes, tvRes, ytRes, musicRes, comicsRes, booksRes, audioRes] = await Promise.all([
-      scanDirectoryLibrary(config.moviesDir, 'movies', VIDEO_EXTS, 'cinema', config),
-      scanDirectoryLibrary(config.tvDir, 'tv', VIDEO_EXTS, 'cinema', config),
-      scanDirectoryLibrary(config.youtubeDir, 'youtube', VIDEO_EXTS, 'cinema', config),
-      scanDirectoryLibrary(config.musicDir, 'music', AUDIO_EXTS, 'music', config),
-      scanDirectoryLibrary(config.comicsDir, 'comics', COMIC_EXTS, 'book', config),
-      scanDirectoryLibrary(config.booksDir, 'books', BOOK_EXTS, 'book', config),
-      scanDirectoryLibrary(config.audiobooksDir, 'audiobooks', AUDIOBOOK_EXTS, 'audiobook', config),
+      scanMultipleDirectoriesLibrary(getDirs(config.moviesDir, config.moviesDirs), 'movies', VIDEO_EXTS, 'cinema', config),
+      scanMultipleDirectoriesLibrary(getDirs(config.tvDir, config.tvDirs), 'tv', VIDEO_EXTS, 'cinema', config),
+      scanMultipleDirectoriesLibrary(getDirs(config.youtubeDir, config.youtubeDirs), 'youtube', VIDEO_EXTS, 'cinema', config),
+      scanMultipleDirectoriesLibrary(getDirs(config.musicDir, config.musicDirs), 'music', AUDIO_EXTS, 'music', config),
+      scanMultipleDirectoriesLibrary(getDirs(config.comicsDir, config.comicsDirs), 'comics', COMIC_EXTS, 'book', config),
+      scanMultipleDirectoriesLibrary(getDirs(config.booksDir, config.booksDirs), 'books', BOOK_EXTS, 'book', config),
+      scanMultipleDirectoriesLibrary(getDirs(config.audiobooksDir, config.audiobooksDirs), 'audiobooks', AUDIOBOOK_EXTS, 'audiobook', config),
     ]);
 
     const errors: Record<string, string> = {};
@@ -2947,6 +3089,28 @@ async function startServer() {
         patch[key] = body[key] as string;
       }
     }
+    const arrayKeys: Array<
+      | 'moviesDirs'
+      | 'tvDirs'
+      | 'youtubeDirs'
+      | 'musicDirs'
+      | 'comicsDirs'
+      | 'booksDirs'
+      | 'audiobooksDirs'
+    > = [
+      'moviesDirs',
+      'tvDirs',
+      'youtubeDirs',
+      'musicDirs',
+      'comicsDirs',
+      'booksDirs',
+      'audiobooksDirs',
+    ];
+    for (const key of arrayKeys) {
+      if (Array.isArray(body[key])) {
+        patch[key] = (body[key] as unknown[]).filter((v): v is string => typeof v === 'string');
+      }
+    }
     const saved = saveServerConfig(patch);
     const catalog = await scanAllServerLibraries(saved);
     res.json({
@@ -3076,7 +3240,7 @@ async function startServer() {
     fs.createReadStream(entry.filePath).pipe(res);
   });
 
-  // FFprobe Inspector (detect codecs, resolution, duration, and whether browser needs transcoding)
+  // FFprobe Inspector (detect codecs, pixel format, chapters/intro markers, and remux vs transcode compatibility)
   app.get('/api/server/probe', async (req: Request, res: Response) => {
     await ensureServerIndexPopulated();
     const id = String(req.query.id || '').trim();
@@ -3089,6 +3253,7 @@ async function startServer() {
     }
 
     let inputTarget = '';
+    let inputExt = '';
     let headersArgs: string[] = [];
     if (id) {
       const entry = serverFileIndex.get(id);
@@ -3097,10 +3262,12 @@ async function startServer() {
         return;
       }
       inputTarget = entry.filePath;
+      inputExt = entry.extension.toLowerCase();
     } else if (bridgePath && config.bridgeUrl) {
       inputTarget = isValidHttpUrl(bridgePath)
         ? bridgePath
         : `${config.bridgeUrl.replace(/\/+$/, '')}${bridgePath.startsWith('/') ? bridgePath : `/${bridgePath}`}`;
+      inputExt = path.extname(inputTarget.split('?')[0]).toLowerCase();
       if (config.bridgeToken) {
         headersArgs = ['-headers', `Authorization: Bearer ${config.bridgeToken}\r\n`];
       }
@@ -3112,19 +3279,83 @@ async function startServer() {
     try {
       const { stdout } = await execFileAsync(
         ffprobe.path,
-        [...headersArgs, '-v', 'quiet', '-print_format', 'json', '-show_format', '-show_streams', inputTarget],
+        [
+          ...headersArgs,
+          '-v',
+          'quiet',
+          '-print_format',
+          'json',
+          '-show_format',
+          '-show_streams',
+          '-show_chapters',
+          inputTarget,
+        ],
         8000
       );
       const parsed = JSON.parse(stdout) as {
         format?: { duration?: string; bit_rate?: string; format_name?: string };
-        streams?: Array<{ codec_type?: string; codec_name?: string; width?: number; height?: number }>;
+        streams?: Array<{
+          codec_type?: string;
+          codec_name?: string;
+          pix_fmt?: string;
+          profile?: string;
+          channels?: number;
+          width?: number;
+          height?: number;
+        }>;
+        chapters?: Array<{
+          start_time?: string;
+          end_time?: string;
+          tags?: { title?: string };
+        }>;
       };
       const vStream = parsed.streams?.find((s) => s.codec_type === 'video');
       const aStream = parsed.streams?.find((s) => s.codec_type === 'audio');
       const vCodec = (vStream?.codec_name || '').toLowerCase();
       const aCodec = (aStream?.codec_name || '').toLowerCase();
-      const unsafeVideo = Boolean(vCodec && !['h264', 'vp8', 'vp9', 'av1'].includes(vCodec));
-      const unsafeAudio = Boolean(aCodec && !['aac', 'mp3', 'opus', 'vorbis', 'flac', 'pcm_s16le'].includes(aCodec));
+      const pixFmt = (vStream?.pix_fmt || '').toLowerCase();
+      const vProfile = (vStream?.profile || '').toLowerCase();
+      const audioChannels = aStream?.channels ?? null;
+
+      const is10Bit = /10|12|16/.test(pixFmt) || vProfile.includes('10');
+      const videoCompatible = Boolean(
+        !vCodec || (['h264', 'vp8', 'vp9', 'av1'].includes(vCodec) && !is10Bit)
+      );
+      const audioCompatible = Boolean(
+        !aCodec ||
+          (['aac', 'mp3', 'opus', 'vorbis', 'flac', 'pcm_s16le'].includes(aCodec) &&
+            (!audioChannels || audioChannels <= 2 || aCodec === 'aac'))
+      );
+      const containerCompatible = !['.mkv', '.avi', '.wmv', '.flv', '.ts', '.m2ts', '.mpg', '.mpeg', '.vob'].includes(inputExt);
+      const canDirectStreamRemux = Boolean(vCodec === 'h264' && !is10Bit);
+      const needsTranscode = !videoCompatible || !audioCompatible || !containerCompatible;
+      const remuxOnly = needsTranscode && canDirectStreamRemux;
+
+      const chapters = (parsed.chapters || [])
+        .map((c, idx) => ({
+          title: c.tags?.title?.trim() || `Chapter ${idx + 1}`,
+          startSec: Number(c.start_time || 0),
+          endSec: Number(c.end_time || 0),
+        }))
+        .filter((c) => Number.isFinite(c.startSec) && c.endSec > c.startSec);
+
+      const introChapter =
+        chapters.find(
+          (c) =>
+            /\b(intro|opening|op|recap|theme|title\s*sequence|teaser)\b/i.test(c.title) &&
+            !/\b(ending|ed|credits|outro)\b/i.test(c.title)
+        ) ||
+        chapters.find(
+          (c) =>
+            c.startSec < 300 &&
+            c.endSec - c.startSec >= 20 &&
+            c.endSec - c.startSec <= 165 &&
+            !/^(chapter|part|scene)/i.test(c.title)
+        ) ||
+        null;
+
+      const creditsChapter =
+        chapters.find((c) => /\b(outro|ending|ed|credits|next\s*episode)\b/i.test(c.title)) || null;
 
       res.json({
         available: true,
@@ -3133,16 +3364,26 @@ async function startServer() {
         container: parsed.format?.format_name || '',
         videoCodec: vCodec || null,
         audioCodec: aCodec || null,
+        pixelFormat: pixFmt || null,
+        audioChannels,
         width: vStream?.width || null,
         height: vStream?.height || null,
-        needsTranscode: unsafeVideo || unsafeAudio,
+        videoCompatible,
+        audioCompatible,
+        containerCompatible,
+        canDirectStreamRemux,
+        remuxOnly,
+        needsTranscode,
+        chapters,
+        introChapter,
+        creditsChapter,
       });
     } catch {
       res.json({ available: true, durationSec: 0, needsTranscode: false });
     }
   });
 
-  // Real-time FFmpeg Transcoder (supports local server files + authenticated MediaGrabber streams, CPU + GPU hwaccel, & seeking via ?t=seconds)
+  // Real-time FFmpeg Transcoder (supports Direct Stream Remux, CPU + GPU hwaccel, & seeking via ?t=seconds)
   app.get('/api/server/transcode', async (req: Request, res: Response) => {
     await ensureServerIndexPopulated();
     const id = String(req.query.id || '').trim();
@@ -3184,7 +3425,18 @@ async function startServer() {
       return;
     }
 
-    const args: string[] = ['-hide_banner', '-loglevel', 'error', ...headerArgs];
+    const args: string[] = [
+      '-hide_banner',
+      '-loglevel',
+      'error',
+      '-fflags',
+      '+genpts',
+      '-analyzeduration',
+      '10M',
+      '-probesize',
+      '10M',
+      ...headerArgs,
+    ];
     if (seekSec > 0) {
       args.push('-ss', String(seekSec));
     }
@@ -3194,14 +3446,17 @@ async function startServer() {
       args.push('-vn', '-c:a', 'libmp3lame', '-b:a', tc.audioBitrate || '192k', '-f', 'mp3', 'pipe:1');
       res.setHeader('Content-Type', 'audio/mpeg');
     } else {
+      args.push('-map', '0:v:0', '-map', '0:a:0?', '-sn', '-max_muxing_queue_size', '2048');
       const maxHeight = quality === '1080p' ? 1080 : quality === '480p' ? 480 : quality === '720p' ? 720 : 0;
       const videoBitrate = quality === '1080p' ? '8000k' : quality === '480p' ? '2000k' : '4000k';
 
-      if (tc.hwAccel === 'nvenc') {
-        args.push('-c:v', 'h264_nvenc', '-preset', 'p4');
+      if (quality === 'remux') {
+        args.push('-c:v', 'copy');
+      } else if (tc.hwAccel === 'nvenc') {
+        args.push('-c:v', 'h264_nvenc', '-preset', 'p4', '-pix_fmt', 'yuv420p');
         if (maxHeight) args.push('-vf', `scale=-2:'min(${maxHeight},ih)'`);
       } else if (tc.hwAccel === 'amf') {
-        args.push('-c:v', 'h264_amf', '-quality', 'balanced');
+        args.push('-c:v', 'h264_amf', '-quality', 'balanced', '-pix_fmt', 'yuv420p');
         if (maxHeight) args.push('-vf', `scale=-2:'min(${maxHeight},ih)'`);
       } else if (tc.hwAccel === 'qsv') {
         args.push('-c:v', 'h264_qsv', '-preset', 'veryfast');
@@ -3226,7 +3481,7 @@ async function startServer() {
         if (maxHeight) args.push('-vf', `scale=-2:'min(${maxHeight},ih)'`);
       }
 
-      if (quality !== 'original') {
+      if (quality !== 'original' && quality !== 'remux') {
         args.push('-b:v', videoBitrate, '-maxrate', videoBitrate, '-bufsize', videoBitrate);
       }
 
@@ -3253,8 +3508,8 @@ async function startServer() {
     activeStreamSessions.set(sessionId, {
       id: sessionId,
       title,
-      mode: 'Transcode',
-      quality: `${kind === 'audio' ? 'MP3 ' + (tc.audioBitrate || '192k') : quality} (${tc.hwAccel === 'none' ? 'CPU' : tc.hwAccel.toUpperCase()})`,
+      mode: quality === 'remux' ? 'Direct Stream' : 'Transcode',
+      quality: `${kind === 'audio' ? 'MP3 ' + (tc.audioBitrate || '192k') : quality} (${quality === 'remux' ? 'Copy+AAC' : tc.hwAccel === 'none' ? 'CPU' : tc.hwAccel.toUpperCase()})`,
       clientIp: req.ip || 'client',
       startedAt: Date.now(),
       kill: () => {
@@ -3305,12 +3560,15 @@ async function startServer() {
     videoBitrate: string,
     quality: string
   ): string[] {
+    if (quality === 'remux') {
+      return ['-c:v', 'copy'];
+    }
     const out: string[] = [];
     if (hwAccel === 'nvenc') {
-      out.push('-c:v', 'h264_nvenc', '-preset', 'p4');
+      out.push('-c:v', 'h264_nvenc', '-preset', 'p4', '-pix_fmt', 'yuv420p');
       if (maxHeight) out.push('-vf', `scale=-2:'min(${maxHeight},ih)'`);
     } else if (hwAccel === 'amf') {
-      out.push('-c:v', 'h264_amf', '-quality', 'balanced');
+      out.push('-c:v', 'h264_amf', '-quality', 'balanced', '-pix_fmt', 'yuv420p');
       if (maxHeight) out.push('-vf', `scale=-2:'min(${maxHeight},ih)'`);
     } else if (hwAccel === 'qsv') {
       out.push('-c:v', 'h264_qsv', '-preset', 'veryfast');
@@ -3424,24 +3682,34 @@ async function startServer() {
       const videoBitrate = quality === '1080p' ? '8000k' : quality === '480p' ? '2000k' : '4000k';
       const sessionId = `hls_${sessionKey}`;
 
-      const launchFfmpeg = (hwMode: TranscodingConfig['hwAccel']) => {
-        const args: string[] = ['-hide_banner', '-loglevel', 'error', ...headerArgs];
+      const launchFfmpeg = (hwMode: TranscodingConfig['hwAccel'], effectiveQuality: string) => {
+        const args: string[] = [
+          '-hide_banner',
+          '-loglevel',
+          'error',
+          '-fflags',
+          '+genpts',
+          '-analyzeduration',
+          '10M',
+          '-probesize',
+          '10M',
+          ...headerArgs,
+        ];
         if (seekSec > 0) args.push('-ss', String(seekSec));
         args.push('-i', inputTarget);
-        args.push(...buildHlsEncoderArgs(hwMode, tc.preset || 'veryfast', maxHeight, videoBitrate, quality));
+        args.push('-map', '0:v:0', '-map', '0:a:0?', '-sn', '-max_muxing_queue_size', '2048');
         args.push(
-          '-c:a',
-          'aac',
-          '-ac',
-          '2',
-          '-b:a',
-          tc.audioBitrate || '192k',
-          '-force_key_frames',
-          'expr:gte(t,n_forced*4)',
+          ...buildHlsEncoderArgs(hwMode, tc.preset || 'veryfast', maxHeight, videoBitrate, effectiveQuality)
+        );
+        args.push('-c:a', 'aac', '-ac', '2', '-b:a', tc.audioBitrate || '192k');
+        if (effectiveQuality !== 'remux') {
+          args.push('-force_key_frames', 'expr:gte(t,n_forced*2)');
+        }
+        args.push(
           '-f',
           'hls',
           '-hls_time',
-          '4',
+          '2',
           '-hls_list_size',
           '0',
           '-hls_playlist_type',
@@ -3454,7 +3722,7 @@ async function startServer() {
       };
 
       const startJob = (hwMode: TranscodingConfig['hwAccel']) => {
-        const proc = launchFfmpeg(hwMode);
+        const proc = launchFfmpeg(hwMode, quality);
         const currentJob = {
           dir: jobDir,
           proc,
@@ -3466,8 +3734,11 @@ async function startServer() {
         activeStreamSessions.set(sessionId, {
           id: sessionId,
           title,
-          mode: 'Transcode',
-          quality: `HLS ${quality} (${hwMode === 'none' ? 'CPU' : hwMode.toUpperCase()})`,
+          mode: quality === 'remux' ? 'Direct Stream' : 'Transcode',
+          quality:
+            quality === 'remux'
+              ? 'HLS Remux (Copy+AAC)'
+              : `HLS ${quality} (${hwMode === 'none' ? 'CPU' : hwMode.toUpperCase()})`,
           clientIp: req.ip || 'client',
           startedAt: Date.now(),
           kill: () => cleanupHlsJob(sessionKey),
@@ -3489,7 +3760,7 @@ async function startServer() {
             }
           };
 
-          const poll = setInterval(checkReady, 200);
+          const poll = setInterval(checkReady, 180);
           const timeout = setTimeout(() => {
             clearInterval(poll);
             if (!settled) {
@@ -3499,12 +3770,13 @@ async function startServer() {
           }, 12000);
 
           proc.on('exit', (code) => {
-            if (!settled && code !== 0 && hwMode !== 'none' && !retriedCpu) {
+            if (!settled && code !== 0 && (hwMode !== 'none' || quality === 'remux') && !retriedCpu) {
               retriedCpu = true;
               clearInterval(poll);
               clearTimeout(timeout);
-              // Auto-fallback to CPU libx264 if AMD VAAPI/AMF/NVENC init failed
-              const cpuProc = launchFfmpeg('none');
+              // Auto-fallback to CPU libx264 if AMD VAAPI/AMF/NVENC or copy remux failed
+              const fallbackQuality = quality === 'remux' ? '720p' : quality;
+              const cpuProc = launchFfmpeg('none', fallbackQuality);
               currentJob.proc = cpuProc;
               const cpuPoll = setInterval(() => {
                 if (fs.existsSync(playlistPath) && fs.readFileSync(playlistPath, 'utf8').includes('.ts')) {
@@ -3514,14 +3786,14 @@ async function startServer() {
                     resolve(true);
                   }
                 }
-              }, 200);
+              }, 180);
               setTimeout(() => {
                 clearInterval(cpuPoll);
                 if (!settled) {
                   settled = true;
                   resolve(fs.existsSync(playlistPath));
                 }
-              }, 10000);
+              }, 12000);
             }
           });
         });
@@ -3713,16 +3985,238 @@ async function startServer() {
     res.send(raw);
   });
 
+  interface CachedLyricsEntry {
+    text: string;
+    source: string;
+    updatedAt: number;
+  }
+  const lyricsDiskCache = new Map<string, CachedLyricsEntry>();
+  try {
+    if (fs.existsSync(LYRICS_CACHE_PATH)) {
+      const parsed = JSON.parse(fs.readFileSync(LYRICS_CACHE_PATH, 'utf8')) as Record<
+        string,
+        CachedLyricsEntry
+      >;
+      for (const [k, v] of Object.entries(parsed)) {
+        if (v && typeof v.text === 'string') lyricsDiskCache.set(k, v);
+      }
+    }
+  } catch {
+    // Ignore corrupt lyrics cache
+  }
+
+  function persistLyricsCache() {
+    try {
+      const obj: Record<string, CachedLyricsEntry> = {};
+      for (const [k, v] of lyricsDiskCache.entries()) obj[k] = v;
+      writeJsonAtomic(LYRICS_CACHE_PATH, obj);
+    } catch {
+      // Ignore write error
+    }
+  }
+
+  function cleanTrackSearchTitle(raw: string): string {
+    return raw
+      .replace(/^\d{1,3}[\s._-]+/, '')
+      .replace(/\((feat|ft|with|prod|official|audio|lyric|lyrics|remaster|remastered)[^)]*\)/gi, '')
+      .replace(/\[(feat|ft|official|audio|lyric|lyrics|remaster|remastered)[^\]]*\]/gi, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+  }
+
+  async function lookupLyricsFromLrclib(
+    title: string,
+    artist?: string,
+    album?: string,
+    durationSec?: number,
+    config?: ServerDirectoryConfig
+  ): Promise<{ text: string; source: string } | null> {
+    const activeCfg = config || loadServerConfig();
+    const plugin = isPluginEnabled(activeCfg, 'lrclib-lyrics');
+    if (!plugin) return null;
+
+    const baseUrl = (plugin.endpointUrl || 'https://lrclib.net/api').replace(/\/+$/, '');
+    const cleanTitle = cleanTrackSearchTitle(title);
+    const cleanArtist = (artist || '').replace(/Unknown Artist/i, '').trim();
+    const cleanAlbum =
+      album && !/^(single|singles|library root)$/i.test(album.trim()) ? album.trim() : '';
+
+    if (!cleanTitle) return null;
+    const cacheKey = `${cleanArtist.toLowerCase()}::${cleanTitle.toLowerCase()}::${cleanAlbum.toLowerCase()}`;
+    const cached = lyricsDiskCache.get(cacheKey);
+    if (cached && cached.text) {
+      return { text: cached.text, source: cached.source };
+    }
+
+    const headers: Record<string, string> = {
+      'User-Agent': 'OmniGrid/3.0 (https://github.com/ai-mayhemyt/omnigrid)',
+    };
+    if (plugin.apiKey) headers.Authorization = `Bearer ${plugin.apiKey}`;
+
+    const tryRecord = (hit?: { syncedLyrics?: string | null; plainLyrics?: string | null }) => {
+      if (hit?.syncedLyrics?.trim()) {
+        const res = { text: hit.syncedLyrics.trim(), source: 'LRCLIB Synced' };
+        lyricsDiskCache.set(cacheKey, { ...res, updatedAt: Date.now() });
+        persistLyricsCache();
+        return res;
+      }
+      if (hit?.plainLyrics?.trim()) {
+        const res = { text: hit.plainLyrics.trim(), source: 'LRCLIB Plain' };
+        lyricsDiskCache.set(cacheKey, { ...res, updatedAt: Date.now() });
+        persistLyricsCache();
+        return res;
+      }
+      return null;
+    };
+
+    try {
+      if (cleanArtist) {
+        const params = new URLSearchParams({
+          track_name: cleanTitle,
+          artist_name: cleanArtist,
+        });
+        if (cleanAlbum) params.set('album_name', cleanAlbum);
+        if (durationSec && durationSec > 0) params.set('duration', String(Math.round(durationSec)));
+        const getRes = await fetch(`${baseUrl}/get?${params.toString()}`, {
+          headers,
+          signal: AbortSignal.timeout(5500),
+        });
+        if (getRes.ok) {
+          const hit = (await getRes.json()) as {
+            syncedLyrics?: string | null;
+            plainLyrics?: string | null;
+          };
+          const out = tryRecord(hit);
+          if (out) return out;
+        }
+      }
+
+      const searchParams = new URLSearchParams();
+      if (cleanArtist) {
+        searchParams.set('track_name', cleanTitle);
+        searchParams.set('artist_name', cleanArtist);
+      } else {
+        searchParams.set('q', cleanTitle);
+      }
+      const searchRes = await fetch(`${baseUrl}/search?${searchParams.toString()}`, {
+        headers,
+        signal: AbortSignal.timeout(5500),
+      });
+      if (searchRes.ok) {
+        const hits = (await searchRes.json()) as Array<{
+          syncedLyrics?: string | null;
+          plainLyrics?: string | null;
+        }>;
+        const bestSynced = hits.find((h) => Boolean(h.syncedLyrics?.trim()));
+        const out = tryRecord(bestSynced || hits[0]);
+        if (out) return out;
+      }
+    } catch {
+      // Ignore upstream LRCLIB network failures
+    }
+
+    return null;
+  }
+
   app.get('/api/server/lyrics', async (req: Request, res: Response) => {
     await ensureServerIndexPopulated();
     const id = String(req.query.id || '').trim();
     const entry = serverFileIndex.get(id);
-    if (!entry?.lyricsPath || !fs.existsSync(entry.lyricsPath)) {
+    if (!entry) {
+      res.status(404).end();
+      return;
+    }
+
+    // 1. Local .lrc sidecar file
+    if (entry.lyricsPath && fs.existsSync(entry.lyricsPath)) {
+      res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+      res.setHeader('X-Lyrics-Source', 'Sidecar .lrc');
+      res.send(fs.readFileSync(entry.lyricsPath, 'utf8'));
+      return;
+    }
+
+    // 2. Embedded lyrics inside MP3 / FLAC / M4A tags
+    let durationSec: number | undefined;
+    if (fs.existsSync(entry.filePath)) {
+      try {
+        const meta = await parseFile(entry.filePath, { skipCovers: true });
+        durationSec = meta.format.duration;
+        const rawLyrics = meta.common.lyrics;
+        if (Array.isArray(rawLyrics) && rawLyrics.length > 0) {
+          const first = rawLyrics[0] as
+            | string
+            | { text?: string; syncText?: Array<{ timestamp?: number; text: string }> };
+          if (typeof first === 'string' && first.trim()) {
+            res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+            res.setHeader('X-Lyrics-Source', 'Embedded Tag');
+            res.send(first.trim());
+            return;
+          }
+          if (first && typeof first === 'object') {
+            if (Array.isArray(first.syncText) && first.syncText.length > 0) {
+              const lrc = first.syncText
+                .map((line) => {
+                  const ms = Math.max(0, Number(line.timestamp || 0));
+                  const mins = Math.floor(ms / 60000);
+                  const secs = Math.floor((ms % 60000) / 1000);
+                  const cs = Math.floor((ms % 1000) / 10);
+                  return `[${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}.${String(cs).padStart(2, '0')}] ${line.text}`;
+                })
+                .join('\n');
+              res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+              res.setHeader('X-Lyrics-Source', 'Embedded Tag');
+              res.send(lrc);
+              return;
+            }
+            if (first.text?.trim()) {
+              res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+              res.setHeader('X-Lyrics-Source', 'Embedded Tag');
+              res.send(first.text.trim());
+              return;
+            }
+          }
+        }
+      } catch {
+        // Continue to LRCLIB
+      }
+    }
+
+    // 3. LRCLIB synced/plain lyrics plugin
+    const config = loadServerConfig();
+    const lrclibHit = await lookupLyricsFromLrclib(
+      entry.title,
+      entry.artist,
+      entry.album,
+      durationSec,
+      config
+    );
+    if (lrclibHit) {
+      res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+      res.setHeader('X-Lyrics-Source', lrclibHit.source);
+      res.send(lrclibHit.text);
+      return;
+    }
+
+    res.status(404).end();
+  });
+
+  app.get('/api/lyrics/lookup', async (req: Request, res: Response) => {
+    const title = String(req.query.title || '').trim();
+    const artist = String(req.query.artist || '').trim();
+    const album = String(req.query.album || '').trim();
+    if (!title) {
+      res.status(400).end();
+      return;
+    }
+    const config = loadServerConfig();
+    const hit = await lookupLyricsFromLrclib(title, artist, album, undefined, config);
+    if (!hit) {
       res.status(404).end();
       return;
     }
     res.setHeader('Content-Type', 'text/plain; charset=utf-8');
-    res.send(fs.readFileSync(entry.lyricsPath, 'utf8'));
+    res.setHeader('X-Lyrics-Source', hit.source);
+    res.send(hit.text);
   });
 
   // Jellyfin-Style Metadata Endpoints (Enrich Batch, Refresh All, Search & Identify)

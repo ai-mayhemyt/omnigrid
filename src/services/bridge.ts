@@ -40,6 +40,13 @@ export const DEFAULT_SERVER_CONFIG: ServerDirectoryConfig = {
   comicsDir: '',
   booksDir: '',
   audiobooksDir: '',
+  moviesDirs: [],
+  tvDirs: [],
+  youtubeDirs: [],
+  musicDirs: [],
+  comicsDirs: [],
+  booksDirs: [],
+  audiobooksDirs: [],
   liveTvM3uUrl: '',
   liveTvEpgUrl: '',
 };
@@ -575,24 +582,59 @@ export async function fetchLyricsText(
   item: MediaItem
 ): Promise<string | null> {
   if (item.localLyricsText) return item.localLyricsText;
-  if (!item.lyricsUrl) return null;
+
+  const lookupViaLrclib = async (): Promise<string | null> => {
+    if (item.kind !== 'music' || !item.title.trim()) return null;
+    try {
+      const q = new URLSearchParams({ title: item.title });
+      if (item.artist && item.artist !== 'Unknown Artist') q.set('artist', item.artist);
+      if (item.album && item.album !== 'Single' && item.album !== 'Singles') {
+        q.set('album', item.album);
+      }
+      const res = await fetch(`/api/lyrics/lookup?${q.toString()}`);
+      if (!res.ok) return null;
+      const text = await res.text();
+      return text.trim() ? text : null;
+    } catch {
+      return null;
+    }
+  };
+
+  if (!item.lyricsUrl) {
+    return await lookupViaLrclib();
+  }
 
   if (item.lyricsUrl.startsWith('/api/server/') || item.lyricsUrl.startsWith('/api/bridge/media')) {
-    const res = await fetch(item.lyricsUrl);
-    if (!res.ok) return null;
-    return await res.text();
+    try {
+      const res = await fetch(item.lyricsUrl);
+      if (res.ok) {
+        const text = await res.text();
+        if (text.trim()) return text;
+      }
+    } catch {
+      // Fall through to LRCLIB lookup
+    }
+    return await lookupViaLrclib();
   }
 
-  const targetUrl = resolveBridgeUrl(settings.serverUrl, item.lyricsUrl);
-  const endpoint = shouldRelayFetch(settings, targetUrl)
-    ? `/api/bridge/relay?target=${encodeURIComponent(targetUrl)}`
-    : targetUrl;
+  try {
+    const targetUrl = resolveBridgeUrl(settings.serverUrl, item.lyricsUrl);
+    const endpoint = shouldRelayFetch(settings, targetUrl)
+      ? `/api/bridge/relay?target=${encodeURIComponent(targetUrl)}`
+      : targetUrl;
 
-  const headers: Record<string, string> = {};
-  if (settings.token.trim()) {
-    headers.Authorization = `Bearer ${settings.token.trim()}`;
+    const headers: Record<string, string> = {};
+    if (settings.token.trim()) {
+      headers.Authorization = `Bearer ${settings.token.trim()}`;
+    }
+    const res = await fetch(endpoint, { headers });
+    if (res.ok) {
+      const text = await res.text();
+      if (text.trim()) return text;
+    }
+  } catch {
+    // Fall through to LRCLIB lookup
   }
-  const res = await fetch(endpoint, { headers });
-  if (!res.ok) return null;
-  return await res.text();
+
+  return await lookupViaLrclib();
 }

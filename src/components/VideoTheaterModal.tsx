@@ -3,13 +3,16 @@ import Hls from 'hls.js';
 import {
   AlertCircle,
   Captions,
+  Check,
   Cpu,
   Download,
+  FastForward,
   Maximize2,
   PictureInPicture2,
   Play,
   RefreshCw,
   Search,
+  SkipForward,
   Volume2,
   VolumeX,
   X,
@@ -27,7 +30,7 @@ import {
   identifyMetadata,
   probeMediaItem,
 } from '../services/bridge';
-import { formatBytes, formatDuration, groupCinemaByFolder } from '../utils/format';
+import { formatBytes, formatDuration, groupCinemaByFolder, isTvEpisode } from '../utils/format';
 
 interface VideoTheaterModalProps {
   activeVideo: MediaItem | null;
@@ -40,7 +43,52 @@ interface VideoTheaterModalProps {
   onMetadataUpdated?: (itemId: string, patch: Partial<MediaItem>) => void;
 }
 
-const INCOMPATIBLE_VIDEO_EXTS = new Set(['.avi', '.wmv', '.flv', '.ts', '.mpg', '.mpeg']);
+const INCOMPATIBLE_VIDEO_EXTS = new Set(['.avi', '.wmv', '.flv', '.ts', '.m2ts', '.mpg', '.mpeg']);
+const TV_INTRO_STORAGE_KEY = 'omnigrid_tv_intro_markers_v1';
+
+interface SavedSeriesIntro {
+  startSec: number;
+  endSec: number;
+}
+
+function loadSavedIntroMarkers(): Record<string, SavedSeriesIntro> {
+  try {
+    const raw = localStorage.getItem(TV_INTRO_STORAGE_KEY);
+    if (!raw) return {};
+    return JSON.parse(raw) as Record<string, SavedSeriesIntro>;
+  } catch {
+    return {};
+  }
+}
+
+function getTvSeriesKey(item: MediaItem): string {
+  const normalized = (item.relativePath || item.filename).replace(/\\/g, '/');
+  const parts = normalized.split('/').filter(Boolean);
+  if (parts.length >= 3) {
+    // e.g. "Breaking Bad/Season 01/S01E01.mkv" -> "Breaking Bad"
+    const maybeSeason = parts[parts.length - 2];
+    if (/^(season|series|s)\s*\d+/i.test(maybeSeason)) {
+      return parts[parts.length - 3].toLowerCase();
+    }
+    return maybeSeason.toLowerCase();
+  }
+  if (parts.length === 2) {
+    return parts[0].toLowerCase();
+  }
+  return item.title
+    .replace(/\b(s\d{1,2}e\d{1,3}|\d{1,2}x\d{2}|episode\s*\d+|ep\s*\d+)\b.*$/i, '')
+    .trim()
+    .toLowerCase();
+}
+
+function browserCanPlayMkvNatively(): boolean {
+  if (typeof document === 'undefined') return false;
+  const v = document.createElement('video');
+  return Boolean(
+    v.canPlayType('video/x-matroska; codecs="avc1.42E01E, mp4a.40.2"') ||
+      v.canPlayType('video/x-matroska')
+  );
+}
 
 export const VideoTheaterModal: React.FC<VideoTheaterModalProps> = ({
   activeVideo,
@@ -64,6 +112,14 @@ export const VideoTheaterModal: React.FC<VideoTheaterModalProps> = ({
   const [playbackError, setPlaybackError] = useState<string | null>(null);
   const [autoFallbackAttempted, setAutoFallbackAttempted] = useState(false);
 
+  // Live playback time & TV Skip Intro state
+  const [currentTimeSec, setCurrentTimeSec] = useState(0);
+  const [savedIntroMarkers, setSavedIntroMarkers] = useState<Record<string, SavedSeriesIntro>>(
+    loadSavedIntroMarkers
+  );
+  const [introDismissedForId, setIntroDismissedForId] = useState<string | null>(null);
+  const [introSavedNotice, setIntroSavedNotice] = useState<string | null>(null);
+
   // Jellyfin-style Identify / Fix Match state
   const [showIdentify, setShowIdentify] = useState(false);
   const [identifyQuery, setIdentifyQuery] = useState('');
@@ -75,12 +131,21 @@ export const VideoTheaterModal: React.FC<VideoTheaterModalProps> = ({
   const hlsRef = useRef<Hls | null>(null);
   const hlsFallbackMp4Ref = useRef(false);
   const subInputRef = useRef<HTMLInputElement | null>(null);
+  const stallTimerRef = useRef<number | null>(null);
+  const playbackStartedRef = useRef(false);
 
   const activeGroup = useMemo(() => {
     if (!activeVideo) return null;
     const groups = groupCinemaByFolder(playlistItems);
     return groups.find((g) => g.items.some((i) => i.id === activeVideo.id)) || null;
   }, [activeVideo, playlistItems]);
+
+  const nextEpisode = useMemo(() => {
+    if (!activeVideo || !activeGroup || activeGroup.items.length <= 1) return null;
+    const idx = activeGroup.items.findIndex((i) => i.id === activeVideo.id);
+    if (idx < 0 || idx + 1 >= activeGroup.items.length) return null;
+    return activeGroup.items[idx + 1];
+  }, [activeVideo, activeGroup]);
 
   // Always expose Stream Quality / HLS Transcode for server & bridge videos
   const canTranscode = Boolean(
@@ -89,8 +154,17 @@ export const VideoTheaterModal: React.FC<VideoTheaterModalProps> = ({
       (activeVideo.streamUrl.startsWith('/api/server/') || activeVideo.originalStreamPath)
   );
 
+  const clearStallTimer = () => {
+    if (stallTimerRef.current !== null) {
+      window.clearTimeout(stallTimerRef.current);
+      stallTimerRef.current = null;
+    }
+  };
+
   // Reset & Probe when activeVideo changes
   useEffect(() => {
+    clearStallTimer();
+    playbackStartedRef.current = false;
     setLocalSubUrl(null);
     setPlaybackError(null);
     setAutoFallbackAttempted(false);
@@ -98,6 +172,9 @@ export const VideoTheaterModal: React.FC<VideoTheaterModalProps> = ({
     setShowIdentify(false);
     setIdentifyMsg(null);
     setSeekOffsetSec(0);
+    setCurrentTimeSec(0);
+    setIntroDismissedForId(null);
+    setIntroSavedNotice(null);
     hlsFallbackMp4Ref.current = false;
 
     if (!activeVideo) return;
@@ -114,15 +191,17 @@ export const VideoTheaterModal: React.FC<VideoTheaterModalProps> = ({
         : transcodingConfig?.defaultQuality || 'direct';
 
     if (!activeVideo.isLocal) {
+      const autoEnabled = transcodingConfig?.autoTranscodeUnsupported !== false;
       if (preferredQuality !== 'direct') {
         setStreamMode(preferredQuality);
         if (resumeSec > 0) setSeekOffsetSec(resumeSec);
-      } else if (
-        INCOMPATIBLE_VIDEO_EXTS.has(ext) &&
-        transcodingConfig?.autoTranscodeUnsupported !== false
-      ) {
+      } else if (INCOMPATIBLE_VIDEO_EXTS.has(ext) && autoEnabled) {
         setStreamMode('720p');
         setAutoFallbackAttempted(true);
+        if (resumeSec > 0) setSeekOffsetSec(resumeSec);
+      } else if (ext === '.mkv' && !browserCanPlayMkvNatively() && autoEnabled) {
+        // Safari/iPadOS cannot play MKV directly; start with low-CPU Direct Stream Remux
+        setStreamMode('remux');
         if (resumeSec > 0) setSeekOffsetSec(resumeSec);
       } else {
         setStreamMode('direct');
@@ -132,14 +211,15 @@ export const VideoTheaterModal: React.FC<VideoTheaterModalProps> = ({
       probeMediaItem(activeVideo).then((info) => {
         if (cancelled || !info) return;
         setProbeInfo(info);
-        if (
-          info.needsTranscode &&
-          transcodingConfig?.autoTranscodeUnsupported !== false &&
-          preferredQuality === 'direct'
-        ) {
-          setStreamMode('720p');
-          setAutoFallbackAttempted(true);
-          if (resumeSec > 0) setSeekOffsetSec(resumeSec);
+        if (autoEnabled && preferredQuality === 'direct') {
+          if (info.remuxOnly) {
+            setStreamMode((curr) => (curr === 'direct' ? 'remux' : curr));
+            if (resumeSec > 0) setSeekOffsetSec((s) => (s > 0 ? s : resumeSec));
+          } else if (info.needsTranscode) {
+            setStreamMode('720p');
+            setAutoFallbackAttempted(true);
+            if (resumeSec > 0) setSeekOffsetSec((s) => (s > 0 ? s : resumeSec));
+          }
         }
       });
       return () => {
@@ -157,6 +237,9 @@ export const VideoTheaterModal: React.FC<VideoTheaterModalProps> = ({
     const el = videoRef.current;
     if (!el || !activeVideo) return;
 
+    clearStallTimer();
+    playbackStartedRef.current = false;
+
     if (hlsRef.current) {
       hlsRef.current.destroy();
       hlsRef.current = null;
@@ -166,7 +249,21 @@ export const VideoTheaterModal: React.FC<VideoTheaterModalProps> = ({
       hlsFallbackMp4Ref.current = false;
       el.src = activeVideo.streamUrl;
       el.play().catch(() => {});
-      return;
+
+      // Watchdog: if Direct Play hangs without rendering frames for >5.5s, fall back to Remux or 720p
+      if (canTranscode && !autoFallbackAttempted && transcodingConfig?.autoTranscodeUnsupported !== false) {
+        stallTimerRef.current = window.setTimeout(() => {
+          if (playbackStartedRef.current) return;
+          const v = videoRef.current;
+          if (!v || v.readyState >= 3 || v.currentTime > 0) return;
+          const resumeAt = Math.floor(v.currentTime || progressMap[activeVideo.id]?.positionSec || 0);
+          setAutoFallbackAttempted(true);
+          setPlaybackError(null);
+          if (resumeAt > 5) setSeekOffsetSec(resumeAt);
+          setStreamMode(probeInfo?.remuxOnly ? 'remux' : '720p');
+        }, 5500);
+      }
+      return () => clearStallTimer();
     }
 
     const hlsUrl = buildHlsTranscodeUrl(activeVideo, {
@@ -202,6 +299,11 @@ export const VideoTheaterModal: React.FC<VideoTheaterModalProps> = ({
             hlsFallbackMp4Ref.current = true;
             el.src = mp4Url;
             el.play().catch(() => {});
+          } else if (streamMode === 'remux') {
+            // Remux failed (e.g., non-H264 stream); escalate to full 720p transcode
+            hlsFallbackMp4Ref.current = false;
+            setAutoFallbackAttempted(true);
+            setStreamMode('720p');
           } else {
             setPlaybackError(
               'FFmpeg transcode failed. Run "Test FFmpeg & AMD 3000G" in Admin Dashboard → Transcoding.'
@@ -215,6 +317,7 @@ export const VideoTheaterModal: React.FC<VideoTheaterModalProps> = ({
     }
 
     return () => {
+      clearStallTimer();
       if (hlsRef.current) {
         hlsRef.current.destroy();
         hlsRef.current = null;
@@ -286,10 +389,115 @@ export const VideoTheaterModal: React.FC<VideoTheaterModalProps> = ({
   if (!activeVideo) return null;
 
   const activeTrackUrl = localSubUrl || activeVideo.subtitleUrl;
+  const totalKnownDuration =
+    probeInfo?.durationSec && probeInfo.durationSec > 0
+      ? probeInfo.durationSec
+      : Number.isFinite(videoRef.current?.duration) && (videoRef.current?.duration || 0) > 0
+      ? videoRef.current!.duration
+      : 0;
+
+  const isTv = activeVideo.sourceLibrary === 'tv' || isTvEpisode(activeVideo);
+  const seriesKey = isTv ? getTvSeriesKey(activeVideo) : '';
+  const savedSeriesIntro = seriesKey ? savedIntroMarkers[seriesKey] : undefined;
+
+  // Determine Skip Intro window: embedded FFprobe chapter > saved series marker > default TV intro window
+  const introWindow = useMemo(() => {
+    if (!isTv) return null;
+    if (probeInfo?.introChapter) {
+      return {
+        startSec: Math.max(0, probeInfo.introChapter.startSec),
+        endSec: probeInfo.introChapter.endSec,
+        source: 'chapter' as const,
+      };
+    }
+    if (savedSeriesIntro) {
+      return {
+        startSec: savedSeriesIntro.startSec,
+        endSec: savedSeriesIntro.endSec,
+        source: 'saved' as const,
+      };
+    }
+    if (totalKnownDuration === 0 || totalKnownDuration > 180) {
+      return {
+        startSec: 2,
+        endSec: 85,
+        source: 'default' as const,
+      };
+    }
+    return null;
+  }, [isTv, probeInfo?.introChapter, savedSeriesIntro, totalKnownDuration]);
+
+  const showSkipIntro = Boolean(
+    introWindow &&
+      introDismissedForId !== activeVideo.id &&
+      currentTimeSec >= introWindow.startSec &&
+      currentTimeSec < introWindow.endSec - 1 &&
+      (totalKnownDuration === 0 || introWindow.endSec < totalKnownDuration - 10)
+  );
+
+  const showSetIntroEnd = Boolean(
+    isTv &&
+      !probeInfo?.introChapter &&
+      currentTimeSec >= 10 &&
+      currentTimeSec <= 240 &&
+      introDismissedForId !== activeVideo.id
+  );
+
+  const showNextEpisode = Boolean(
+    nextEpisode &&
+      ((probeInfo?.creditsChapter && currentTimeSec >= probeInfo.creditsChapter.startSec) ||
+        (totalKnownDuration > 120 &&
+          currentTimeSec > 30 &&
+          totalKnownDuration - currentTimeSec <= 45))
+  );
+
+  const jumpToSeconds = (targetSec: number) => {
+    const safeTarget =
+      totalKnownDuration > 0 ? Math.min(totalKnownDuration - 2, Math.max(0, targetSec)) : targetSec;
+    setCurrentTimeSec(safeTarget);
+    if (!isTranscoding && videoRef.current) {
+      videoRef.current.currentTime = safeTarget;
+      videoRef.current.play().catch(() => {});
+    } else {
+      hlsFallbackMp4Ref.current = false;
+      setSeekOffsetSec(Math.floor(safeTarget));
+    }
+  };
+
+  const handleSkipIntro = () => {
+    if (!introWindow) return;
+    setIntroDismissedForId(activeVideo.id);
+    jumpToSeconds(introWindow.endSec);
+  };
+
+  const handleSaveIntroEndHere = () => {
+    if (!seriesKey || currentTimeSec < 10) return;
+    const marker: SavedSeriesIntro = {
+      startSec: 2,
+      endSec: Math.round(currentTimeSec),
+    };
+    const next = { ...savedIntroMarkers, [seriesKey]: marker };
+    setSavedIntroMarkers(next);
+    try {
+      localStorage.setItem(TV_INTRO_STORAGE_KEY, JSON.stringify(next));
+    } catch {
+      // Ignore storage quota errors
+    }
+    setIntroDismissedForId(activeVideo.id);
+    setIntroSavedNotice(`Saved ${formatDuration(marker.endSec)} intro end for this series`);
+    window.setTimeout(() => setIntroSavedNotice(null), 3500);
+  };
 
   const handleTimeUpdate = () => {
     const el = videoRef.current;
     if (!el) return;
+    if (el.currentTime > 0.2) {
+      playbackStartedRef.current = true;
+      clearStallTimer();
+    }
+    const absPos = isTranscoding ? seekOffsetSec + el.currentTime : el.currentTime;
+    setCurrentTimeSec(absPos);
+
     const totalDur =
       probeInfo?.durationSec && probeInfo.durationSec > 0
         ? probeInfo.durationSec
@@ -298,7 +506,6 @@ export const VideoTheaterModal: React.FC<VideoTheaterModalProps> = ({
         : 0;
     if (totalDur <= 0) return;
 
-    const absPos = isTranscoding ? seekOffsetSec + el.currentTime : el.currentTime;
     onSaveProgress({
       itemId: activeVideo.id,
       kind: 'cinema',
@@ -312,10 +519,11 @@ export const VideoTheaterModal: React.FC<VideoTheaterModalProps> = ({
   };
 
   const handleVideoError = () => {
+    clearStallTimer();
     if (!isTranscoding && canTranscode && !autoFallbackAttempted) {
       setAutoFallbackAttempted(true);
       setPlaybackError(null);
-      setStreamMode('720p');
+      setStreamMode(probeInfo?.remuxOnly ? 'remux' : '720p');
       return;
     }
     if (isTranscoding && !hlsFallbackMp4Ref.current && videoRef.current) {
@@ -329,10 +537,17 @@ export const VideoTheaterModal: React.FC<VideoTheaterModalProps> = ({
       videoRef.current.play().catch(() => {});
       return;
     }
+    if (streamMode === 'remux' && canTranscode) {
+      hlsFallbackMp4Ref.current = false;
+      setPlaybackError(null);
+      setAutoFallbackAttempted(true);
+      setStreamMode('720p');
+      return;
+    }
     setPlaybackError(
       isTranscoding
         ? 'FFmpeg transcode failed. Verify FFmpeg & AMD 3000G VAAPI/CPU setup in Admin Dashboard → Transcoding.'
-        : 'Browser could not decode this video format directly. Switch Stream Profile to Transcode 720p or download.'
+        : 'Browser could not decode this video format directly. Switch Stream Profile to Direct Stream Remux or Transcode 720p.'
     );
   };
 
@@ -391,7 +606,11 @@ export const VideoTheaterModal: React.FC<VideoTheaterModalProps> = ({
     }
   };
 
-  const totalKnownDuration = probeInfo?.durationSec || 0;
+  const streamLabel = !isTranscoding
+    ? 'Direct Play'
+    : streamMode === 'remux'
+    ? 'Direct Stream Remux (Copy Video + AAC)'
+    : `HLS Transcoding ${streamMode}`;
 
   return (
     <div
@@ -419,9 +638,10 @@ export const VideoTheaterModal: React.FC<VideoTheaterModalProps> = ({
             )}
           </div>
           <p className="font-mono-data truncate text-xs text-[#94A3B8]">
-            {isTranscoding ? `HLS Transcoding ${streamMode}` : 'Direct Play'}
+            {streamLabel}
             {probeInfo?.videoCodec ? ` · ${probeInfo.videoCodec.toUpperCase()}` : ''}
-            {probeInfo?.audioCodec ? `/${probeInfo.audioCodec.toUpperCase()}` : ''}
+            {probeInfo?.pixelFormat ? ` (${probeInfo.pixelFormat})` : ''}
+            {probeInfo?.audioCodec ? ` / ${probeInfo.audioCodec.toUpperCase()}` : ''}
             {` · ${formatBytes(activeVideo.sizeBytes)}`}
           </p>
         </div>
@@ -449,6 +669,7 @@ export const VideoTheaterModal: React.FC<VideoTheaterModalProps> = ({
                 className="h-8 rounded-lg border border-[#1E293B] bg-[#111622] px-2 font-mono-data text-xs text-[#F1F5F9]"
               >
                 <option value="direct">Auto (Direct Play)</option>
+                <option value="remux">Direct Stream Remux (Copy Video + AAC)</option>
                 <option value="1080p">Transcode 1080p (HLS)</option>
                 <option value="720p">Transcode 720p (HLS)</option>
                 <option value="480p">Transcode 480p (HLS)</option>
@@ -603,27 +824,95 @@ export const VideoTheaterModal: React.FC<VideoTheaterModalProps> = ({
       <div className="flex min-h-0 flex-1 flex-col lg:flex-row">
         <div className="flex flex-1 flex-col items-center justify-center bg-black p-4">
           {playbackError && (
-            <div className="mb-3 flex max-w-2xl items-center gap-2.5 rounded-lg border border-red-500/30 bg-red-950/30 px-4 py-2.5 text-xs text-red-200">
-              <AlertCircle size={16} className="shrink-0 text-red-400" />
-              <span>{playbackError}</span>
+            <div className="mb-3 flex max-w-2xl flex-wrap items-center justify-between gap-2.5 rounded-lg border border-red-500/30 bg-red-950/30 px-4 py-2.5 text-xs text-red-200">
+              <div className="flex items-center gap-2">
+                <AlertCircle size={16} className="shrink-0 text-red-400" />
+                <span>{playbackError}</span>
+              </div>
+              {canTranscode && streamMode !== '720p' && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    hlsFallbackMp4Ref.current = false;
+                    setPlaybackError(null);
+                    setStreamMode('720p');
+                  }}
+                  className="rounded-md bg-white px-2.5 py-1 text-[11px] font-semibold text-[#0A0D14] hover:bg-[#E2E8F0]"
+                >
+                  Force 720p Transcode
+                </button>
+              )}
             </div>
           )}
 
-          <video
-            ref={videoRef}
-            key={activeVideo.id}
-            controls
-            autoPlay
-            playsInline
-            crossOrigin="anonymous"
-            onTimeUpdate={handleTimeUpdate}
-            onError={handleVideoError}
-            className="max-h-full w-full max-w-6xl rounded-lg bg-black shadow-2xl"
-          >
-            {activeTrackUrl && subtitlesEnabled && (
-              <track kind="subtitles" src={activeTrackUrl} default label="Subtitles" />
+          {introSavedNotice && (
+            <div className="mb-2 flex items-center gap-1.5 rounded-lg border border-emerald-500/35 bg-emerald-950/40 px-3 py-1.5 text-xs text-emerald-300">
+              <Check size={13} />
+              <span>{introSavedNotice}</span>
+            </div>
+          )}
+
+          <div className="relative flex w-full max-w-6xl items-center justify-center">
+            <video
+              ref={videoRef}
+              key={activeVideo.id}
+              controls
+              autoPlay
+              playsInline
+              crossOrigin="anonymous"
+              onPlaying={() => {
+                playbackStartedRef.current = true;
+                clearStallTimer();
+              }}
+              onCanPlay={() => {
+                clearStallTimer();
+              }}
+              onTimeUpdate={handleTimeUpdate}
+              onError={handleVideoError}
+              className="max-h-[75vh] w-full rounded-lg bg-black shadow-2xl"
+            >
+              {activeTrackUrl && subtitlesEnabled && (
+                <track kind="subtitles" src={activeTrackUrl} default label="Subtitles" />
+              )}
+            </video>
+
+            {/* Floating TV Skip Intro / Save Intro End / Next Episode */}
+            {(showSkipIntro || showSetIntroEnd || showNextEpisode) && (
+              <div className="pointer-events-none absolute right-5 bottom-14 z-20 flex flex-wrap items-center justify-end gap-2">
+                {showSetIntroEnd && (
+                  <button
+                    type="button"
+                    onClick={handleSaveIntroEndHere}
+                    className="pointer-events-auto rounded-lg border border-white/20 bg-black/75 px-3 py-2 text-xs font-medium text-[#CBD5E1] backdrop-blur-md transition-colors hover:border-white/40 hover:text-white"
+                  >
+                    Set Intro End ({formatDuration(currentTimeSec)})
+                  </button>
+                )}
+
+                {showSkipIntro && (
+                  <button
+                    type="button"
+                    onClick={handleSkipIntro}
+                    className="pointer-events-auto inline-flex items-center gap-2 rounded-lg border border-white/25 bg-white px-4 py-2 text-xs font-bold text-[#07090F] shadow-2xl transition-transform hover:scale-[1.03] hover:bg-[#E2E8F0]"
+                  >
+                    <FastForward size={14} fill="currentColor" />
+                    Skip Intro
+                  </button>
+                )}
+
+                {showNextEpisode && nextEpisode && (
+                  <button
+                    type="button"
+                    onClick={() => onSelectVideo(nextEpisode)}
+                    className="pointer-events-auto inline-flex items-center gap-2 rounded-lg bg-[#2563EB] px-4 py-2 text-xs font-semibold text-white shadow-2xl transition-transform hover:scale-[1.03] hover:bg-[#1D4ED8]"
+                  >
+                    <SkipForward size={14} fill="currentColor" />
+                    Next Episode
+                  </button>
+                )}
+              </div>
             )}
-          </video>
+          </div>
 
           {/* Seek Bar for Transcoded Streams + Metadata Overview */}
           {(isTranscoding && totalKnownDuration > 0) || activeVideo.description ? (
@@ -631,8 +920,8 @@ export const VideoTheaterModal: React.FC<VideoTheaterModalProps> = ({
               {isTranscoding && totalKnownDuration > 0 && (
                 <div className="flex items-center gap-3">
                   <span className="font-mono-data text-xs text-[#94A3B8]">
-                    Transcode Seek · {formatDuration(seekOffsetSec)} /{' '}
-                    {formatDuration(totalKnownDuration)}
+                    {streamMode === 'remux' ? 'Remux' : 'Transcode'} Seek ·{' '}
+                    {formatDuration(seekOffsetSec)} / {formatDuration(totalKnownDuration)}
                   </span>
                   <input
                     type="range"
@@ -688,3 +977,4 @@ export const VideoTheaterModal: React.FC<VideoTheaterModalProps> = ({
     </div>
   );
 };
+

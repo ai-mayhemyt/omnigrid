@@ -80,7 +80,7 @@ export interface MediaItem {
 }
 
 export type HwAccelMode = 'none' | 'vaapi' | 'amf' | 'nvenc' | 'qsv' | 'videotoolbox';
-export type TranscodeQuality = 'direct' | 'original' | '1080p' | '720p' | '480p';
+export type TranscodeQuality = 'direct' | 'remux' | 'original' | '1080p' | '720p' | '480p';
 
 export interface TranscodingConfig {
   enabled: boolean;
@@ -148,6 +148,12 @@ export interface AdminOverviewResponse {
   };
 }
 
+export interface MediaChapterMarker {
+  title: string;
+  startSec: number;
+  endSec: number;
+}
+
 export interface MediaProbeResponse {
   available: boolean;
   durationSec: number;
@@ -155,9 +161,19 @@ export interface MediaProbeResponse {
   container?: string;
   videoCodec?: string | null;
   audioCodec?: string | null;
+  pixelFormat?: string | null;
+  audioChannels?: number | null;
   width?: number | null;
   height?: number | null;
+  videoCompatible?: boolean;
+  audioCompatible?: boolean;
+  containerCompatible?: boolean;
+  canDirectStreamRemux?: boolean;
+  remuxOnly?: boolean;
   needsTranscode: boolean;
+  chapters?: MediaChapterMarker[];
+  introChapter?: MediaChapterMarker | null;
+  creditsChapter?: MediaChapterMarker | null;
 }
 
 export interface TranscodeTestResponse {
@@ -201,6 +217,13 @@ export interface ServerDirectoryConfig {
   comicsDir: string;
   booksDir: string;
   audiobooksDir: string;
+  moviesDirs?: string[];
+  tvDirs?: string[];
+  youtubeDirs?: string[];
+  musicDirs?: string[];
+  comicsDirs?: string[];
+  booksDirs?: string[];
+  audiobooksDirs?: string[];
   liveTvM3uUrl: string;
   liveTvEpgUrl: string;
   bridgeUrl?: string;

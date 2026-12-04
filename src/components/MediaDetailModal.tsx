@@ -65,20 +65,25 @@ export const MediaDetailModal: React.FC<MediaDetailModalProps> = ({
     if (!item) return;
     setIdentifyQuery(item.title);
     setIdentifyYear(item.year ? String(item.year) : '');
-    setSelectedQuality(transcodingConfig?.defaultQuality || 'direct');
+    const defaultQual = transcodingConfig?.defaultQuality || 'direct';
+    setSelectedQuality(defaultQual);
 
     if (item.kind === 'cinema' && !item.isLocal) {
       let cancelled = false;
       probeMediaItem(item).then((info) => {
         if (!cancelled && info) {
           setProbeInfo(info);
+          if (defaultQual === 'direct' && transcodingConfig?.autoTranscodeUnsupported !== false) {
+            if (info.remuxOnly) setSelectedQuality('remux');
+            else if (info.needsTranscode) setSelectedQuality('720p');
+          }
         }
       });
       return () => {
         cancelled = true;
       };
     }
-  }, [item?.id, transcodingConfig?.defaultQuality]);
+  }, [item?.id, transcodingConfig?.defaultQuality, transcodingConfig?.autoTranscodeUnsupported]);
 
   useEffect(() => {
     if (!item) return;
@@ -338,6 +343,9 @@ export const MediaDetailModal: React.FC<MediaDetailModalProps> = ({
                     <option value="direct" className="bg-[#0A0D14]">
                       Auto (Direct / HLS Fallback)
                     </option>
+                    <option value="remux" className="bg-[#0A0D14]">
+                      Direct Stream Remux (Copy Video + AAC)
+                    </option>
                     <option value="1080p" className="bg-[#0A0D14]">
                       HLS Transcode 1080p
                     </option>
@@ -378,13 +386,24 @@ export const MediaDetailModal: React.FC<MediaDetailModalProps> = ({
               <p className="font-mono-data text-[11px] text-[#94A3B8]">
                 Media Info ·{' '}
                 {[
-                  probeInfo.videoCodec ? `Video ${probeInfo.videoCodec.toUpperCase()}` : null,
+                  probeInfo.videoCodec
+                    ? `Video ${probeInfo.videoCodec.toUpperCase()}${probeInfo.pixelFormat ? ` (${probeInfo.pixelFormat})` : ''}`
+                    : null,
                   probeInfo.width && probeInfo.height
                     ? `${probeInfo.width}×${probeInfo.height}`
                     : null,
                   probeInfo.audioCodec ? `Audio ${probeInfo.audioCodec.toUpperCase()}` : null,
                   probeInfo.bitrateKbps ? `${probeInfo.bitrateKbps} kbps` : null,
-                  probeInfo.needsTranscode ? 'Recommended: HLS Transcode 720p' : 'Direct Play Ready',
+                  probeInfo.introChapter
+                    ? 'Intro Chapter Detected'
+                    : probeInfo.chapters && probeInfo.chapters.length > 0
+                    ? `${probeInfo.chapters.length} Chapters`
+                    : null,
+                  probeInfo.remuxOnly
+                    ? 'Recommended: Direct Stream Remux'
+                    : probeInfo.needsTranscode
+                    ? 'Recommended: HLS Transcode 720p'
+                    : 'Direct Play Ready',
                 ]
                   .filter(Boolean)
                   .join(' · ')}

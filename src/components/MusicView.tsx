@@ -28,6 +28,7 @@ interface MusicViewProps {
   currentTime: number;
   lyricsText: string | null;
   isRefreshingMetadata?: boolean;
+  isFetchingLyrics?: boolean;
   requestedAlbumKey?: { album: string; artist: string } | null;
   onClearRequestedAlbum?: () => void;
   onOpenFullPlayer?: () => void;
@@ -35,6 +36,7 @@ interface MusicViewProps {
   onTogglePlay: () => void;
   onSeekTo: (timeSec: number) => void;
   onAttachLocalLyrics: (trackId: string, text: string) => void;
+  onFetchLyrics?: (track: MediaItem) => Promise<void>;
   onOpenLocalFiles: () => void;
   onRefreshMetadata?: () => void;
 }
@@ -53,6 +55,7 @@ export const MusicView: React.FC<MusicViewProps> = ({
   currentTime,
   lyricsText,
   isRefreshingMetadata = false,
+  isFetchingLyrics = false,
   requestedAlbumKey = null,
   onClearRequestedAlbum,
   onOpenFullPlayer,
@@ -60,6 +63,7 @@ export const MusicView: React.FC<MusicViewProps> = ({
   onTogglePlay,
   onSeekTo,
   onAttachLocalLyrics,
+  onFetchLyrics,
   onOpenLocalFiles,
   onRefreshMetadata,
 }) => {
@@ -589,6 +593,17 @@ export const MusicView: React.FC<MusicViewProps> = ({
 
               {activeTrack && (
                 <div className="space-y-2">
+                  {onFetchLyrics && (
+                    <button
+                      type="button"
+                      disabled={isFetchingLyrics}
+                      onClick={() => onFetchLyrics(activeTrack)}
+                      className="inline-flex w-full items-center justify-center gap-2 rounded-lg border border-[#06B6D4]/40 bg-[#06B6D4]/15 px-4 py-2 text-xs font-medium text-[#67E8F9] hover:bg-[#06B6D4]/25 disabled:opacity-50"
+                    >
+                      <RefreshCw size={13} className={isFetchingLyrics ? 'animate-spin' : ''} />
+                      {isFetchingLyrics ? 'Searching LRCLIB...' : 'Fetch Lyrics via LRCLIB'}
+                    </button>
+                  )}
                   <input
                     ref={lrcInputRef}
                     type="file"
@@ -624,13 +639,14 @@ export const MusicView: React.FC<MusicViewProps> = ({
                   Synchronized Lyrics
                 </h3>
                 <span className="font-mono-data text-xs text-[#94A3B8]">
-                  Click any line to seek
+                  LRCLIB + Embedded + .lrc · Click line to seek
                 </span>
               </div>
 
               {!activeTrack ? (
                 <p className="py-16 text-center text-sm text-[#94A3B8]">
-                  Play any music track to load synchronized `.lrc` lyrics.
+                  Play any music track to auto-fetch synchronized lyrics via LRCLIB, embedded tags,
+                  or `.lrc` sidecars.
                 </p>
               ) : parsedLyrics.length > 0 ? (
                 <div className="max-h-[480px] space-y-3 overflow-y-auto pr-2">
@@ -669,8 +685,20 @@ export const MusicView: React.FC<MusicViewProps> = ({
                 <div className="py-16 text-center">
                   <Disc3 size={28} className="mx-auto text-[#06B6D4]/70" />
                   <p className="mt-3 text-sm text-[#94A3B8]">
-                    No `.lrc` lyrics found for this track. Attach a local `.lrc` file on the left.
+                    {isFetchingLyrics
+                      ? 'Searching LRCLIB synced lyrics database...'
+                      : 'No lyrics found yet from .lrc, embedded tags, or LRCLIB.'}
                   </p>
+                  {onFetchLyrics && !isFetchingLyrics && (
+                    <button
+                      type="button"
+                      onClick={() => onFetchLyrics(activeTrack)}
+                      className="mt-4 inline-flex items-center gap-1.5 rounded-lg bg-[#06B6D4] px-4 py-2 text-xs font-semibold text-[#07090F] hover:bg-[#22D3EE]"
+                    >
+                      <RefreshCw size={13} />
+                      Retry LRCLIB Lyrics
+                    </button>
+                  )}
                 </div>
               )}
             </div>

@@ -13,9 +13,11 @@ import {
   Headphones,
   Layers,
   Music2,
+  Plus,
   RefreshCw,
   Server,
   Terminal,
+  Trash2,
   Tv,
   X,
   Youtube,
@@ -62,8 +64,18 @@ type DirectoryFieldKey =
   | 'booksDir'
   | 'audiobooksDir';
 
+type MultiDirectoryFieldKey =
+  | 'moviesDirs'
+  | 'tvDirs'
+  | 'youtubeDirs'
+  | 'musicDirs'
+  | 'comicsDirs'
+  | 'booksDirs'
+  | 'audiobooksDirs';
+
 const DIRECTORY_FIELDS: Array<{
   key: DirectoryFieldKey;
+  multiKey: MultiDirectoryFieldKey;
   countKey: keyof ServerCatalogResponse['counts'];
   label: string;
   envVar: string;
@@ -74,48 +86,53 @@ const DIRECTORY_FIELDS: Array<{
 }> = [
   {
     key: 'youtubeDir',
+    multiKey: 'youtubeDirs',
     countKey: 'youtube',
-    label: 'YouTube Downloads Folder',
+    label: 'YouTube Downloads Folders',
     envVar: 'OMNIGRID_YOUTUBE_DIR',
     placeholderLinux: '/home/user/MediaGrabber/YouTube',
     placeholderWindows: 'D:\\MediaGrabber\\YouTube',
-    hint: 'MediaGrabber downloads all YouTube videos here. Shown newest-first & grouped by channel.',
+    hint: 'MediaGrabber downloads YouTube videos here. Shown newest-first & grouped by channel.',
     icon: <Youtube size={16} className="text-[#EF4444]" />,
   },
   {
     key: 'moviesDir',
+    multiKey: 'moviesDirs',
     countKey: 'movies',
-    label: 'Movies Folder',
+    label: 'Movies Folders',
     envVar: 'OMNIGRID_MOVIES_DIR',
     placeholderLinux: '/media/Movies',
     placeholderWindows: 'D:\\Media\\Movies',
-    hint: 'Supports .mp4, .mkv, .webm, .mov, .m4v with sidecar posters & .srt/.vtt subtitles.',
+    hint: 'Add one or more movie drives/folders (.mp4, .mkv, .avi, .webm, .mov, .m4v + subtitles).',
     icon: <Film size={16} className="text-[#2563EB]" />,
   },
   {
     key: 'tvDir',
+    multiKey: 'tvDirs',
     countKey: 'tvShows',
-    label: 'TV Shows Folder',
+    label: 'TV Shows Folders',
     envVar: 'OMNIGRID_TV_DIR',
     placeholderLinux: '/media/TV Shows',
     placeholderWindows: 'D:\\Media\\TV Shows',
-    hint: 'Series & Season subfolders auto-group into interactive episode rails.',
+    hint: 'Add one or more TV folders. Series & Season subfolders auto-group with Skip Intro support.',
     icon: <Tv size={16} className="text-[#3B82F6]" />,
   },
   {
     key: 'musicDir',
+    multiKey: 'musicDirs',
     countKey: 'music',
-    label: 'Music Folder',
+    label: 'Music Folders',
     envVar: 'OMNIGRID_MUSIC_DIR',
     placeholderLinux: '/media/Music',
     placeholderWindows: 'D:\\Media\\Music',
-    hint: 'Lossless .flac, .mp3, .m4a, .opus, .wav with cover art and synced .lrc lyrics.',
+    hint: 'Lossless .flac, .mp3, .m4a, .opus, .wav with cover art, embedded tags & LRCLIB synced lyrics.',
     icon: <Music2 size={16} className="text-[#06B6D4]" />,
   },
   {
     key: 'comicsDir',
+    multiKey: 'comicsDirs',
     countKey: 'comics',
-    label: 'Comics Folder',
+    label: 'Comics Folders',
     envVar: 'OMNIGRID_COMICS_DIR',
     placeholderLinux: '/media/Comics',
     placeholderWindows: 'D:\\Media\\Comics',
@@ -124,8 +141,9 @@ const DIRECTORY_FIELDS: Array<{
   },
   {
     key: 'booksDir',
+    multiKey: 'booksDirs',
     countKey: 'books',
-    label: 'Books Folder',
+    label: 'Books Folders',
     envVar: 'OMNIGRID_BOOKS_DIR',
     placeholderLinux: '/media/Books',
     placeholderWindows: 'D:\\Media\\Books',
@@ -134,8 +152,9 @@ const DIRECTORY_FIELDS: Array<{
   },
   {
     key: 'audiobooksDir',
+    multiKey: 'audiobooksDirs',
     countKey: 'audiobooks',
-    label: 'Audiobooks Folder',
+    label: 'Audiobooks Folders',
     envVar: 'OMNIGRID_AUDIOBOOKS_DIR',
     placeholderLinux: '/media/Audiobooks',
     placeholderWindows: 'D:\\Media\\Audiobooks',
@@ -143,6 +162,17 @@ const DIRECTORY_FIELDS: Array<{
     icon: <Headphones size={16} className="text-[#F59E0B]" />,
   },
 ];
+
+function getDraftDirs(
+  cfg: ServerDirectoryConfig,
+  key: DirectoryFieldKey,
+  multiKey: MultiDirectoryFieldKey
+): string[] {
+  const arr = cfg[multiKey];
+  if (Array.isArray(arr) && arr.length > 0) return arr;
+  const single = cfg[key]?.trim();
+  return single ? [single] : [''];
+}
 
 export const SettingsView: React.FC<SettingsViewProps> = ({
   settings,
@@ -172,7 +202,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [copiedCmd, setCopiedCmd] = useState<string | null>(null);
 
   // Server Folder Browser Modal state
-  const [browsingField, setBrowsingField] = useState<DirectoryFieldKey | null>(null);
+  const [browsingTarget, setBrowsingTarget] = useState<{
+    key: DirectoryFieldKey;
+    multiKey: MultiDirectoryFieldKey;
+    index: number;
+  } | null>(null);
   const [browseData, setBrowseData] = useState<ServerBrowseResponse | null>(null);
   const [browseLoading, setBrowseLoading] = useState(false);
   const [browseError, setBrowseError] = useState<string | null>(null);
@@ -185,12 +219,30 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     setServerDraft(serverConfig);
   }, [serverConfig]);
 
-  const openDirectoryBrowser = async (field: DirectoryFieldKey) => {
-    setBrowsingField(field);
+  const updateFolderList = (
+    key: DirectoryFieldKey,
+    multiKey: MultiDirectoryFieldKey,
+    nextList: string[]
+  ) => {
+    const cleanPrimary = nextList.find((d) => d.trim().length > 0)?.trim() || '';
+    setServerDraft((prev) => ({
+      ...prev,
+      [key]: cleanPrimary,
+      [multiKey]: nextList.length > 0 ? nextList : [''],
+    }));
+  };
+
+  const openDirectoryBrowser = async (
+    key: DirectoryFieldKey,
+    multiKey: MultiDirectoryFieldKey,
+    index: number
+  ) => {
+    setBrowsingTarget({ key, multiKey, index });
     setBrowseError(null);
     setBrowseLoading(true);
     try {
-      const startPath = serverDraft[field]?.trim() || undefined;
+      const dirs = getDraftDirs(serverDraft, key, multiKey);
+      const startPath = dirs[index]?.trim() || dirs[0]?.trim() || undefined;
       const data = await browseServerDirectory(startPath);
       if (data.error) {
         // Fallback to home directory if current path doesn't exist
@@ -227,14 +279,43 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const handleSaveDirectories = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!serverConfigLoaded) return;
+    const cleanDirs = (key: DirectoryFieldKey, multiKey: MultiDirectoryFieldKey) => {
+      const raw = getDraftDirs(serverDraft, key, multiKey);
+      const seen = new Set<string>();
+      const out: string[] = [];
+      for (const entry of raw) {
+        const trimmed = entry.trim();
+        if (trimmed && !seen.has(trimmed)) {
+          seen.add(trimmed);
+          out.push(trimmed);
+        }
+      }
+      return out;
+    };
+
+    const moviesDirs = cleanDirs('moviesDir', 'moviesDirs');
+    const tvDirs = cleanDirs('tvDir', 'tvDirs');
+    const youtubeDirs = cleanDirs('youtubeDir', 'youtubeDirs');
+    const musicDirs = cleanDirs('musicDir', 'musicDirs');
+    const comicsDirs = cleanDirs('comicsDir', 'comicsDirs');
+    const booksDirs = cleanDirs('booksDir', 'booksDirs');
+    const audiobooksDirs = cleanDirs('audiobooksDir', 'audiobooksDirs');
+
     await onSaveServerConfig({
-      moviesDir: serverDraft.moviesDir,
-      tvDir: serverDraft.tvDir,
-      youtubeDir: serverDraft.youtubeDir,
-      musicDir: serverDraft.musicDir,
-      comicsDir: serverDraft.comicsDir,
-      booksDir: serverDraft.booksDir,
-      audiobooksDir: serverDraft.audiobooksDir,
+      moviesDir: moviesDirs[0] || '',
+      tvDir: tvDirs[0] || '',
+      youtubeDir: youtubeDirs[0] || '',
+      musicDir: musicDirs[0] || '',
+      comicsDir: comicsDirs[0] || '',
+      booksDir: booksDirs[0] || '',
+      audiobooksDir: audiobooksDirs[0] || '',
+      moviesDirs,
+      tvDirs,
+      youtubeDirs,
+      musicDirs,
+      comicsDirs,
+      booksDirs,
+      audiobooksDirs,
     });
   };
 
@@ -305,51 +386,93 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           {DIRECTORY_FIELDS.map((field) => {
             const count = serverCatalogCounts?.[field.countKey] ?? 0;
             const err = serverCatalogErrors?.[field.key];
+            const dirs = getDraftDirs(serverDraft, field.key, field.multiKey);
+            const hasAnyPath = dirs.some((d) => d.trim().length > 0);
             return (
-              <div key={field.key} className="space-y-1.5 rounded-lg border border-[#1E293B]/70 bg-[#0A0D14]/60 p-3.5">
+              <div
+                key={field.key}
+                className="space-y-2.5 rounded-lg border border-[#1E293B]/70 bg-[#0A0D14]/60 p-3.5"
+              >
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <label
-                    htmlFor={`dir-${field.key}`}
-                    className="flex items-center gap-2 text-xs font-semibold text-[#F1F5F9]"
-                  >
+                  <div className="flex items-center gap-2 text-xs font-semibold text-[#F1F5F9]">
                     {field.icon}
                     <span>{field.label}</span>
                     <span className="font-mono-data text-[11px] font-normal text-[#94A3B8]">
                       ({field.envVar})
                     </span>
-                  </label>
-                  <span className="font-mono-data text-xs text-[#94A3B8]">
-                    {serverDraft[field.key]?.trim() ? (
-                      err ? (
-                        <span className="text-red-400">Path not found</span>
+                  </div>
+
+                  <div className="flex items-center gap-3">
+                    <span className="font-mono-data text-xs text-[#94A3B8]">
+                      {hasAnyPath ? (
+                        err ? (
+                          <span className="text-red-400">Path error</span>
+                        ) : (
+                          <span className="text-emerald-400">{count} items indexed</span>
+                        )
                       ) : (
-                        <span className="text-emerald-400">{count} items indexed</span>
-                      )
-                    ) : (
-                      'Not set'
-                    )}
-                  </span>
+                        'Not set'
+                      )}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => updateFolderList(field.key, field.multiKey, [...dirs, ''])}
+                      className="inline-flex items-center gap-1 rounded-md border border-[#1E293B] bg-[#111622] px-2.5 py-1 text-[11px] font-medium text-[#38BDF8] hover:border-[#2563EB] hover:text-white whitespace-nowrap shrink-0"
+                    >
+                      <Plus size={12} />
+                      Add Folder
+                    </button>
+                  </div>
                 </div>
 
-                <div className="flex gap-2">
-                  <input
-                    id={`dir-${field.key}`}
-                    type="text"
-                    value={serverDraft[field.key]}
-                    onChange={(e) =>
-                      setServerDraft({ ...serverDraft, [field.key]: e.target.value })
-                    }
-                    placeholder={isWindowsHost ? field.placeholderWindows : field.placeholderLinux}
-                    className="h-9 min-w-0 flex-1 rounded-lg border border-[#1E293B] bg-[#07090F] px-3 font-mono-data text-xs text-[#F1F5F9] placeholder:text-[#94A3B8]/50"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => openDirectoryBrowser(field.key)}
-                    className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-[#1E293B] bg-[#111622] px-3.5 text-xs font-medium text-[#F1F5F9] hover:border-[#2563EB] hover:bg-[#161D2D] whitespace-nowrap shrink-0"
-                  >
-                    <FolderOpen size={14} className="text-[#38BDF8]" />
-                    Browse Server
-                  </button>
+                <div className="space-y-2">
+                  {dirs.map((dirVal, idx) => (
+                    <div key={`${field.key}_${idx}`} className="flex gap-2">
+                      <input
+                        id={idx === 0 ? `dir-${field.key}` : `dir-${field.key}-${idx}`}
+                        type="text"
+                        value={dirVal}
+                        onChange={(e) => {
+                          const next = [...dirs];
+                          next[idx] = e.target.value;
+                          updateFolderList(field.key, field.multiKey, next);
+                        }}
+                        placeholder={
+                          isWindowsHost ? field.placeholderWindows : field.placeholderLinux
+                        }
+                        aria-label={`${field.label} ${idx + 1}`}
+                        className="h-9 min-w-0 flex-1 rounded-lg border border-[#1E293B] bg-[#07090F] px-3 font-mono-data text-xs text-[#F1F5F9] placeholder:text-[#94A3B8]/50"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => openDirectoryBrowser(field.key, field.multiKey, idx)}
+                        className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-[#1E293B] bg-[#111622] px-3 text-xs font-medium text-[#F1F5F9] hover:border-[#2563EB] hover:bg-[#161D2D] whitespace-nowrap shrink-0"
+                      >
+                        <FolderOpen size={14} className="text-[#38BDF8]" />
+                        Browse
+                      </button>
+                      {(dirs.length > 1 || dirVal.trim().length > 0) && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (dirs.length === 1) {
+                              updateFolderList(field.key, field.multiKey, ['']);
+                            } else {
+                              updateFolderList(
+                                field.key,
+                                field.multiKey,
+                                dirs.filter((_, i) => i !== idx)
+                              );
+                            }
+                          }}
+                          aria-label={`Remove folder ${idx + 1} from ${field.label}`}
+                          className="flex h-9 w-9 items-center justify-center rounded-lg border border-[#1E293B] bg-[#111622] text-[#94A3B8] hover:border-red-500/40 hover:text-red-400 shrink-0"
+                        >
+                          <Trash2 size={14} />
+                        </button>
+                      )}
+                    </div>
+                  ))}
                 </div>
 
                 {err ? (
@@ -701,7 +824,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       </section>
 
       {/* Interactive Server Folder Browser Modal */}
-      {browsingField && (
+      {browsingTarget && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm"
           role="dialog"
@@ -715,12 +838,13 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   Select Server Directory
                 </h3>
                 <p className="text-xs text-[#94A3B8]">
-                  {DIRECTORY_FIELDS.find((f) => f.key === browsingField)?.label}
+                  {DIRECTORY_FIELDS.find((f) => f.key === browsingTarget.key)?.label} · Folder #
+                  {browsingTarget.index + 1}
                 </p>
               </div>
               <button
                 type="button"
-                onClick={() => setBrowsingField(null)}
+                onClick={() => setBrowsingTarget(null)}
                 aria-label="Close Folder Browser"
                 className="flex h-8 w-8 items-center justify-center rounded-lg border border-[#1E293B] bg-[#111622] text-[#94A3B8] hover:text-white"
               >
@@ -759,9 +883,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 {browseData?.currentDir || 'Loading...'}
               </div>
 
-              {browseError && (
-                <p className="text-xs text-red-400">{browseError}</p>
-              )}
+              {browseError && <p className="text-xs text-red-400">{browseError}</p>}
             </div>
 
             {/* Directory Listing */}
@@ -796,7 +918,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             <div className="flex items-center justify-end gap-2.5 border-t border-[#1E293B] px-5 py-3.5">
               <button
                 type="button"
-                onClick={() => setBrowsingField(null)}
+                onClick={() => setBrowsingTarget(null)}
                 className="rounded-lg border border-[#1E293B] bg-[#111622] px-4 py-2 text-xs font-medium text-[#94A3B8] hover:text-white"
               >
                 Cancel
@@ -805,13 +927,17 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 type="button"
                 disabled={!browseData?.currentDir}
                 onClick={() => {
-                  if (browseData?.currentDir && browsingField) {
-                    setServerDraft({
-                      ...serverDraft,
-                      [browsingField]: browseData.currentDir,
-                    });
+                  if (browseData?.currentDir && browsingTarget) {
+                    const currentDirs = getDraftDirs(
+                      serverDraft,
+                      browsingTarget.key,
+                      browsingTarget.multiKey
+                    );
+                    const nextDirs = [...currentDirs];
+                    nextDirs[browsingTarget.index] = browseData.currentDir;
+                    updateFolderList(browsingTarget.key, browsingTarget.multiKey, nextDirs);
                   }
-                  setBrowsingField(null);
+                  setBrowsingTarget(null);
                 }}
                 className="rounded-lg bg-[#2563EB] px-4 py-2 text-xs font-semibold text-white hover:bg-[#1D4ED8] disabled:opacity-50"
               >
