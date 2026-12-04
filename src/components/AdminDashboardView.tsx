@@ -1,6 +1,8 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import {
   Activity,
+  AlertTriangle,
+  CheckCircle2,
   Cpu,
   Database,
   HardDrive,
@@ -20,6 +22,7 @@ import {
   PluginConfig,
   ServerCatalogResponse,
   TranscodeQuality,
+  TranscodeTestResponse,
   TranscodingConfig,
 } from '../types/omnigrid';
 import {
@@ -29,6 +32,7 @@ import {
   refreshAllMetadata,
   savePluginConfig,
   saveTranscodingConfig,
+  testTranscodingDiagnostics,
 } from '../services/bridge';
 import { formatDuration } from '../utils/format';
 
@@ -51,9 +55,11 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
   const [error, setError] = useState<string | null>(null);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
 
-  // Transcoding form draft
+  // Transcoding form draft & diagnostics
   const [tcDraft, setTcDraft] = useState<TranscodingConfig | null>(null);
   const [savingTc, setSavingTc] = useState(false);
+  const [testingTc, setTestingTc] = useState(false);
+  const [tcTestResult, setTcTestResult] = useState<TranscodeTestResponse | null>(null);
 
   // Plugin config inline drawer
   const [editingPluginId, setEditingPluginId] = useState<string | null>(null);
@@ -113,6 +119,51 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
       setStatusMessage('Transcoding settings saved to server config.');
     } catch (err) {
       setStatusMessage(err instanceof Error ? err.message : 'Failed to save transcoding settings.');
+    } finally {
+      setSavingTc(false);
+    }
+  };
+
+  const handleRunTranscodeTest = async () => {
+    if (!tcDraft) return;
+    setTestingTc(true);
+    setStatusMessage(null);
+    try {
+      const res = await testTranscodingDiagnostics({
+        ffmpegPath: tcDraft.ffmpegPath,
+        ffprobePath: tcDraft.ffprobePath,
+        hwAccel: tcDraft.hwAccel,
+      });
+      setTcTestResult(res);
+    } catch (err) {
+      setStatusMessage(err instanceof Error ? err.message : 'FFmpeg diagnostics failed.');
+    } finally {
+      setTestingTc(false);
+    }
+  };
+
+  const handleApplyRecommendedTranscode = async () => {
+    if (!tcDraft || !tcTestResult) return;
+    const updated: TranscodingConfig = {
+      ...tcDraft,
+      enabled: true,
+      autoTranscodeUnsupported: true,
+      ffmpegPath: tcTestResult.ffmpegPath || tcDraft.ffmpegPath,
+      ffprobePath: tcTestResult.ffprobePath || tcDraft.ffprobePath,
+      hwAccel: tcTestResult.recommendedHwAccel,
+    };
+    setTcDraft(updated);
+    setSavingTc(true);
+    try {
+      const res = await saveTranscodingConfig(updated);
+      setTcDraft(res.transcoding);
+      onTranscodingSaved(res.transcoding);
+      await loadOverview(true);
+      setStatusMessage(
+        `Applied detected FFmpeg paths & ${res.transcoding.hwAccel.toUpperCase()} encoder profile.`
+      );
+    } catch (err) {
+      setStatusMessage(err instanceof Error ? err.message : 'Failed to apply recommended settings.');
     } finally {
       setSavingTc(false);
     }
@@ -413,6 +464,17 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                 </p>
               </div>
             </div>
+
+            <div className="mt-4 border-t border-[#1E293B] pt-4 text-xs text-[#94A3B8]">
+              Keep running after closing SSH:{' '}
+              <span className="font-mono-data text-[#38BDF8]">
+                sudo PORT={overview.system.port} bash scripts/install-service.sh
+              </span>{' '}
+              or{' '}
+              <span className="font-mono-data text-[#CBD5E1]">
+                PORT={overview.system.port} npm run start:bg
+              </span>
+            </div>
           </section>
 
           {/* Active Streams Table */}
@@ -497,26 +559,90 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                 FFmpeg Real-Time Transcoding Engine
               </h2>
               <p className="text-xs text-[#94A3B8]">
-                Transcodes `.mkv`, `.avi`, `.mov`, HEVC, AC3/DTS video and lossless/unsupported
-                audio into fragmented H.264/AAC MP4 or MP3 streams on Linux and Windows.
+                HLS + fragmented MP4 transcoding on Linux (AMD Athlon 3000G VAAPI) & Windows (AMD
+                AMF / CPU libx264) for Safari/iPadOS and desktop browsers.
               </p>
             </div>
-            <span
-              className={`font-mono-data text-xs ${
-                overview.ffmpeg.available ? 'text-emerald-400' : 'text-amber-400'
-              }`}
-            >
-              {overview.ffmpeg.available ? 'FFmpeg Detected' : 'FFmpeg Missing'}
-            </span>
+            <div className="flex items-center gap-3">
+              <button
+                type="button"
+                disabled={testingTc}
+                onClick={handleRunTranscodeTest}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-[#2563EB]/50 bg-[#2563EB]/15 px-3 py-1.5 text-xs font-medium text-[#93C5FD] hover:bg-[#2563EB]/25 disabled:opacity-50"
+              >
+                <RefreshCw size={13} className={testingTc ? 'animate-spin' : ''} />
+                {testingTc ? 'Testing Encoder...' : 'Test FFmpeg & AMD 3000G'}
+              </button>
+              <span
+                className={`font-mono-data text-xs ${
+                  overview.ffmpeg.available ? 'text-emerald-400' : 'text-amber-400'
+                }`}
+              >
+                {overview.ffmpeg.available ? 'FFmpeg Detected' : 'FFmpeg Missing'}
+              </span>
+            </div>
           </div>
 
           {!overview.ffmpeg.available && (
             <div className="rounded-lg border border-amber-500/30 bg-amber-950/20 p-4 text-xs text-amber-200">
               <p className="font-semibold">FFmpeg was not auto-detected on this host.</p>
               <p className="mt-1 text-amber-200/80">
-                On Linux run <span className="font-mono-data">sudo apt install ffmpeg</span>. On
-                Windows install FFmpeg (e.g. <span className="font-mono-data">C:\ffmpeg\bin\ffmpeg.exe</span>) or specify the exact binary path below.
+                On Linux run <span className="font-mono-data">sudo apt install -y ffmpeg</span> (for
+                AMD Athlon 3000G Vega iGPU VAAPI also ensure your user is in{' '}
+                <span className="font-mono-data">render</span> and{' '}
+                <span className="font-mono-data">video</span> groups). On Windows run{' '}
+                <span className="font-mono-data">winget install Gyan.FFmpeg</span> or set{' '}
+                <span className="font-mono-data">C:\ffmpeg\bin\ffmpeg.exe</span> below.
               </p>
+            </div>
+          )}
+
+          {tcTestResult && (
+            <div
+              className={`space-y-3 rounded-lg border p-4 text-xs ${
+                tcTestResult.encoderOk
+                  ? 'border-emerald-500/35 bg-emerald-950/20 text-emerald-200'
+                  : 'border-amber-500/35 bg-amber-950/20 text-amber-200'
+              }`}
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2 font-semibold">
+                  {tcTestResult.encoderOk ? (
+                    <CheckCircle2 size={15} className="text-emerald-400" />
+                  ) : (
+                    <AlertTriangle size={15} className="text-amber-400" />
+                  )}
+                  <span>
+                    Encoder Check ({tcTestResult.testedHwAccel.toUpperCase()} ·{' '}
+                    {tcTestResult.platform})
+                  </span>
+                </div>
+                {tcTestResult.ffmpegAvailable && (
+                  <button
+                    type="button"
+                    onClick={handleApplyRecommendedTranscode}
+                    className="rounded-md bg-white px-3 py-1 text-[11px] font-semibold text-[#0A0D14] hover:bg-[#E2E8F0]"
+                  >
+                    Use Detected Paths &amp; {tcTestResult.recommendedHwAccel.toUpperCase()}
+                  </button>
+                )}
+              </div>
+              <p className="font-mono-data text-[11px] opacity-90">{tcTestResult.encoderMessage}</p>
+              <div className="grid grid-cols-1 gap-2 pt-1 font-mono-data text-[11px] sm:grid-cols-2">
+                <div>
+                  FFmpeg: {tcTestResult.ffmpegPath || 'Not Found'}{' '}
+                  {tcTestResult.ffmpegVersion ? `(${tcTestResult.ffmpegVersion})` : ''}
+                </div>
+                <div>FFprobe: {tcTestResult.ffprobePath || 'Not Found'}</div>
+                {tcTestResult.driNodes.length > 0 && (
+                  <div className="sm:col-span-2">
+                    Linux DRI Nodes:{' '}
+                    {tcTestResult.driNodes
+                      .map((n) => `${n.path} (${n.writable ? 'writable' : 'run usermod -aG render,video'})`)
+                      .join(', ')}
+                  </div>
+                )}
+              </div>
             </div>
           )}
 
@@ -531,7 +657,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
               <div>
                 <p className="text-sm font-medium text-[#F1F5F9]">Enable FFmpeg Transcoding</p>
                 <p className="text-xs text-[#94A3B8]">
-                  Allow quality switching (1080p / 720p / 480p) and on-the-fly container remuxing.
+                  Allow HLS quality switching (1080p / 720p / 480p) and on-the-fly container remuxing.
                 </p>
               </div>
             </label>
@@ -567,10 +693,15 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                 }
                 className="h-10 w-full rounded-lg border border-[#1E293B] bg-[#0A0D14] px-3 text-sm text-[#F1F5F9]"
               >
-                <option value="none">Software CPU (libx264 — Most Compatible)</option>
+                <option value="none">Software CPU (libx264 — Most Compatible / Fallback)</option>
+                <option value="vaapi">
+                  Linux VAAPI (/dev/dri/renderD128 — AMD Athlon 3000G Vega / Intel)
+                </option>
+                <option value="amf">
+                  AMD AMF (h264_amf — Windows Athlon 3000G / Radeon Vega)
+                </option>
                 <option value="nvenc">NVIDIA NVENC (h264_nvenc)</option>
                 <option value="qsv">Intel Quick Sync Video (h264_qsv)</option>
-                <option value="vaapi">Linux VAAPI (/dev/dri/renderD128)</option>
                 <option value="videotoolbox">Apple VideoToolbox</option>
               </select>
             </div>
@@ -804,6 +935,12 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                         )}
                       </div>
                       <p className="text-xs text-[#94A3B8]">{plugin.description}</p>
+                      {plugin.id === 'tmdb-movies' && !plugin.hasApiKey && (
+                        <p className="text-[11px] text-[#38BDF8]">
+                          Add a free TMDB API key via Configure to unlock Netflix-style transparent
+                          title logos, high-res backdrops, cast &amp; runtime metadata.
+                        </p>
+                      )}
                       <p className="font-mono-data text-[11px] text-[#64748B]">
                         Supports: {plugin.supports.join(' · ')}
                       </p>

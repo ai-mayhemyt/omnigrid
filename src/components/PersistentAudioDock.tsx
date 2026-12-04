@@ -1,6 +1,8 @@
 import React from 'react';
 import {
+  Disc3,
   FileText,
+  Maximize2,
   Pause,
   Play,
   Repeat,
@@ -13,7 +15,7 @@ import {
   VolumeX,
   X,
 } from 'lucide-react';
-import { ActiveAudioSession, RadioNowPlaying } from '../types/omnigrid';
+import { ActiveAudioSession, MediaItem, RadioNowPlaying } from '../types/omnigrid';
 import { formatDuration } from '../utils/format';
 import { MediaArtwork } from './MediaArtwork';
 
@@ -39,6 +41,8 @@ interface PersistentAudioDockProps {
   onCycleRepeat: () => void;
   onPlaybackRateChange: (rate: number) => void;
   onOpenLyricsOrDeck: () => void;
+  onOpenFullPlayer?: () => void;
+  onGoToAlbum?: (item: MediaItem) => void;
   onClose: () => void;
 }
 
@@ -64,6 +68,8 @@ export const PersistentAudioDock: React.FC<PersistentAudioDockProps> = ({
   onCycleRepeat,
   onPlaybackRateChange,
   onOpenLyricsOrDeck,
+  onOpenFullPlayer,
+  onGoToAlbum,
   onClose,
 }) => {
   if (!session) return null;
@@ -91,21 +97,26 @@ export const PersistentAudioDock: React.FC<PersistentAudioDockProps> = ({
   return (
     <div className="fixed right-0 bottom-0 left-0 z-40 border-t border-[#1E293B] bg-[#07090F]/95 px-4 py-2.5 backdrop-blur-md lg:left-64">
       <div className="mx-auto flex max-w-7xl items-center justify-between gap-4">
-        {/* Left: Artwork + Title */}
+        {/* Left: Artwork + Title (Clicking opens Full Player for music/audiobooks, or Radio stage) */}
         <button
           type="button"
-          onClick={onOpenLyricsOrDeck}
-          className="flex min-w-0 flex-1 items-center gap-3 text-left sm:max-w-xs"
+          onClick={() => {
+            if (!isRadio && onOpenFullPlayer) onOpenFullPlayer();
+            else onOpenLyricsOrDeck();
+          }}
+          className="flex min-w-0 flex-1 items-center gap-3 text-left sm:max-w-xs group"
         >
           <MediaArtwork
             src={artwork}
             alt={title}
             kind={kind}
-            className="h-11 w-11 shrink-0 rounded-lg border border-[#1E293B]"
+            className="h-11 w-11 shrink-0 rounded-lg border border-[#1E293B] transition-transform group-hover:scale-105"
             iconSize={18}
           />
           <div className="min-w-0">
-            <p className="truncate text-sm font-medium text-[#F1F5F9]">{title}</p>
+            <p className="truncate text-sm font-medium text-[#F1F5F9] group-hover:text-white">
+              {title}
+            </p>
             <p className="truncate text-xs text-[#94A3B8]">{subtitle}</p>
           </div>
         </button>
@@ -230,6 +241,18 @@ export const PersistentAudioDock: React.FC<PersistentAudioDockProps> = ({
             </select>
           )}
 
+          {session.mode === 'music' && session.item && onGoToAlbum && (
+            <button
+              type="button"
+              onClick={() => onGoToAlbum(session.item!)}
+              aria-label="Open Album Page"
+              className="hidden h-8 items-center gap-1 rounded-lg border border-[#1E293B] bg-[#111622] px-2.5 text-xs text-[#94A3B8] hover:text-[#06B6D4] lg:inline-flex"
+            >
+              <Disc3 size={13} />
+              Album
+            </button>
+          )}
+
           {session.mode === 'music' && (
             <button
               type="button"
@@ -239,6 +262,17 @@ export const PersistentAudioDock: React.FC<PersistentAudioDockProps> = ({
             >
               <FileText size={13} />
               Lyrics
+            </button>
+          )}
+
+          {!isRadio && onOpenFullPlayer && (
+            <button
+              type="button"
+              onClick={onOpenFullPlayer}
+              aria-label="Open Full-Screen Player"
+              className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-[#1E293B] bg-[#111622] text-[#94A3B8] hover:text-white"
+            >
+              <Maximize2 size={14} />
             </button>
           )}
 

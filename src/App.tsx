@@ -33,6 +33,7 @@ import {
   ReadingProgress,
   ServerCatalogResponse,
   ServerDirectoryConfig,
+  TranscodeQuality,
   TranscodingConfig,
   YouTubeChannel,
 } from './types/omnigrid';
@@ -71,12 +72,16 @@ import { AdminDashboardView } from './components/AdminDashboardView';
 import { SettingsView } from './components/SettingsView';
 import { PersistentAudioDock } from './components/PersistentAudioDock';
 import { VideoTheaterModal } from './components/VideoTheaterModal';
+import { MediaDetailModal } from './components/MediaDetailModal';
+import { SpotifyFullPlayerModal } from './components/SpotifyFullPlayerModal';
 
 const STORAGE_KEYS = {
   BRIDGE: 'omnigrid_bridge_settings_v3',
   PROGRESS: 'omnigrid_playback_progress_v3',
   READING: 'omnigrid_reading_progress_v3',
   CUSTOM_RADIO: 'omnigrid_custom_radio_v3',
+  HIDDEN_RADIO: 'omnigrid_hidden_radio_v3',
+  RADIO_LOGOS: 'omnigrid_radio_logos_v3',
   YOUTUBE_CHANNELS: 'omnigrid_yt_channels_v3',
   LIVE_TV_CHANNELS: 'omnigrid_livetv_channels_v3',
   LIVE_TV_PROGRAMS: 'omnigrid_livetv_programs_v3',
@@ -151,8 +156,9 @@ export default function App() {
 
   // Server-side filesystem library config & scan catalog
   const [serverConfig, setServerConfig] = useState<ServerDirectoryConfig>(DEFAULT_SERVER_CONFIG);
+  const [serverConfigLoaded, setServerConfigLoaded] = useState(false);
   const [serverPlatform, setServerPlatform] = useState<string>('linux');
-  const [serverConfigPath, setServerConfigPath] = useState<string>('omnigrid-config.json');
+  const [serverConfigPath, setServerConfigPath] = useState<string>('~/.omnigrid/omnigrid-config.json');
   const [serverCatalog, setServerCatalog] = useState<ServerCatalogResponse | null>(null);
   const [transcodingConfig, setTranscodingConfig] = useState<TranscodingConfig | undefined>(undefined);
   const [bridgeMetadataMap, setBridgeMetadataMap] = useState<
@@ -165,6 +171,12 @@ export default function App() {
   const [localItems, setLocalItems] = useState<MediaItem[]>([]);
   const [customStations, setCustomStations] = useState<RadioStation[]>(() =>
     loadJsonStorage(STORAGE_KEYS.CUSTOM_RADIO, [])
+  );
+  const [hiddenRadioIds, setHiddenRadioIds] = useState<string[]>(() =>
+    loadJsonStorage(STORAGE_KEYS.HIDDEN_RADIO, [])
+  );
+  const [radioLogoOverrides, setRadioLogoOverrides] = useState<Record<string, string>>(() =>
+    loadJsonStorage(STORAGE_KEYS.RADIO_LOGOS, {})
   );
   const [youtubeChannels, setYoutubeChannels] = useState<YouTubeChannel[]>(() =>
     loadJsonStorage(STORAGE_KEYS.YOUTUBE_CHANNELS, [])
@@ -185,9 +197,18 @@ export default function App() {
     loadJsonStorage(STORAGE_KEYS.READING, {})
   );
 
-  // Active Cinema & Library modal triggers
+  // Active Cinema, Jellyfin Detail Page, Spotify Full Player & Library modal triggers
+  const [detailMediaItem, setDetailMediaItem] = useState<MediaItem | null>(null);
+  const [pendingVideoQuality, setPendingVideoQuality] = useState<TranscodeQuality | undefined>(
+    undefined
+  );
   const [activeVideo, setActiveVideo] = useState<MediaItem | null>(null);
   const [externalOpenBook, setExternalOpenBook] = useState<MediaItem | null>(null);
+  const [showSpotifyPlayer, setShowSpotifyPlayer] = useState(false);
+  const [requestedMusicAlbum, setRequestedMusicAlbum] = useState<{
+    album: string;
+    artist: string;
+  } | null>(null);
 
   // Unified Audio Engine State (Music, Live Radio, Audiobooks)
   const audioRef = useRef<HTMLAudioElement | null>(null);
@@ -226,6 +247,14 @@ export default function App() {
   }, [customStations]);
 
   useEffect(() => {
+    localStorage.setItem(STORAGE_KEYS.HIDDEN_RADIO, JSON.stringify(hiddenRadioIds));
+  }, [hiddenRadioIds]);
+
+  useEffect(() => {
+    localStorage.setItem(STORAGE_KEYS.RADIO_LOGOS, JSON.stringify(radioLogoOverrides));
+  }, [radioLogoOverrides]);
+
+  useEffect(() => {
     localStorage.setItem(STORAGE_KEYS.YOUTUBE_CHANNELS, JSON.stringify(youtubeChannels));
   }, [youtubeChannels]);
 
@@ -251,9 +280,14 @@ export default function App() {
           album: rec.album,
           year: rec.year,
           description: rec.overview,
+          tagline: rec.tagline,
+          runtimeMin: rec.runtimeMin,
+          cast: rec.cast,
           genres: rec.genres,
           rating: rec.rating,
           artworkUrl: rec.posterUrl,
+          backdropUrl: rec.backdropUrl,
+          logoUrl: rec.logoUrl,
         };
       }
       return next;
@@ -340,9 +374,13 @@ export default function App() {
 
   // Auto-load server directory config + scan local server folders + optional bridge & Live TV on launch
   useEffect(() => {
-    fetchServerConfig()
-      .then((res) => {
+    let cancelled = false;
+    const loadInitialConfig = async (attempt = 0) => {
+      try {
+        const res = await fetchServerConfig();
+        if (cancelled) return;
         setServerConfig(res.config);
+        setServerConfigLoaded(true);
         setServerPlatform(res.platform);
         setServerConfigPath(res.configPath);
         if (res.config.transcoding) {
@@ -354,20 +392,27 @@ export default function App() {
             serverUrl: res.config.bridgeUrl || prev.serverUrl,
           }));
         }
-        if (res.config.liveTvM3uUrl || res.config.liveTvEpgUrl) {
+        if (res.config.liveTvM3uUrl || res.config.liveTvEpgUrl || res.config.youtubeDir) {
           setBridgeSettings((prev) => ({
             ...prev,
-            liveTvM3uUrl: prev.liveTvM3uUrl || res.config.liveTvM3uUrl,
-            liveTvEpgUrl: prev.liveTvEpgUrl || res.config.liveTvEpgUrl,
+            liveTvM3uUrl: res.config.liveTvM3uUrl || prev.liveTvM3uUrl,
+            liveTvEpgUrl: res.config.liveTvEpgUrl || prev.liveTvEpgUrl,
             youtubeFolderName: res.config.youtubeDir || prev.youtubeFolderName,
           }));
-          syncLiveTvSources(
-            bridgeSettings.liveTvM3uUrl || res.config.liveTvM3uUrl,
-            bridgeSettings.liveTvEpgUrl || res.config.liveTvEpgUrl
-          );
+          if (res.config.liveTvM3uUrl || res.config.liveTvEpgUrl) {
+            syncLiveTvSources(
+              res.config.liveTvM3uUrl || bridgeSettings.liveTvM3uUrl,
+              res.config.liveTvEpgUrl || bridgeSettings.liveTvEpgUrl
+            );
+          }
         }
-      })
-      .catch(() => {});
+      } catch {
+        if (!cancelled && attempt < 2) {
+          window.setTimeout(() => loadInitialConfig(attempt + 1), 1200);
+        }
+      }
+    };
+    loadInitialConfig();
 
     syncServerDirectories();
 
@@ -377,6 +422,9 @@ export default function App() {
     if (bridgeSettings.liveTvM3uUrl || bridgeSettings.liveTvEpgUrl) {
       syncLiveTvSources(bridgeSettings.liveTvM3uUrl, bridgeSettings.liveTvEpgUrl);
     }
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   const handleRefreshAllMetadata = useCallback(async () => {
@@ -394,12 +442,14 @@ export default function App() {
     }
   }, [applyEnrichmentToBridge, catalog]);
 
-  const handleSaveServerConfig = async (next: ServerDirectoryConfig) => {
+  const handleSaveServerConfig = async (next: Partial<ServerDirectoryConfig>) => {
     setIsSavingServerConfig(true);
     setServerSaveMessage(null);
     try {
       const res = await saveServerConfig(next);
       setServerConfig(res.config);
+      setServerConfigLoaded(true);
+      if (res.configPath) setServerConfigPath(res.configPath);
       setServerCatalog(res.catalog);
       if (res.config.youtubeDir) {
         setBridgeSettings((prev) => ({
@@ -415,7 +465,9 @@ export default function App() {
         res.catalog.counts.comics +
         res.catalog.counts.books +
         res.catalog.counts.audiobooks;
-      setServerSaveMessage(`Saved folders to server config & indexed ${total} media files.`);
+      setServerSaveMessage(
+        `Saved persistently to ${res.configPath || serverConfigPath} & indexed ${total} media files.`
+      );
     } catch (err) {
       setServerSaveMessage(
         err instanceof Error ? err.message : 'Failed to save server folder configuration.'
@@ -462,9 +514,14 @@ export default function App() {
                     : patch.album || item.album,
                 year: item.year || patch.year,
                 description: item.description || patch.description,
+                tagline: item.tagline || patch.tagline,
+                runtimeMin: item.runtimeMin || patch.runtimeMin,
+                cast: item.cast?.length ? item.cast : patch.cast,
                 genres: item.genres?.length ? item.genres : patch.genres,
                 rating: item.rating || patch.rating,
                 artworkUrl: item.artworkUrl || patch.artworkUrl,
+                backdropUrl: item.backdropUrl || patch.backdropUrl,
+                logoUrl: item.logoUrl || patch.logoUrl,
               });
             } else {
               map.set(item.id, item);
@@ -528,19 +585,67 @@ export default function App() {
       serverCatalog.counts.audiobooks
     : 0;
 
+  const hiddenSet = useMemo(() => new Set(hiddenRadioIds), [hiddenRadioIds]);
+
   const radioStations = useMemo(() => {
     const serverStations = catalog?.radio || [];
     const seen = new Set<string>();
     const merged: RadioStation[] = [];
     for (const s of [...serverStations, ...customStations, ...PUBLIC_RADIO_PRESETS]) {
+      if (hiddenSet.has(s.id)) continue;
       const key = s.url.toLowerCase();
       if (!seen.has(key)) {
         seen.add(key);
-        merged.push(s);
+        const logoOverride = radioLogoOverrides[s.id];
+        merged.push(
+          logoOverride !== undefined ? { ...s, favicon: logoOverride || undefined } : s
+        );
       }
     }
     return merged;
-  }, [catalog, customStations]);
+  }, [catalog, customStations, hiddenSet, radioLogoOverrides]);
+
+  const handleDeleteRadioStation = useCallback(
+    (id: string) => {
+      setCustomStations((prev) => prev.filter((s) => s.id !== id));
+      setHiddenRadioIds((prev) => (prev.includes(id) ? prev : [...prev, id]));
+      if (audioSession?.mode === 'radio' && audioSession.station?.id === id) {
+        const el = audioRef.current;
+        if (el) {
+          el.pause();
+          el.removeAttribute('src');
+          el.load();
+        }
+        setAudioSession(null);
+        setIsAudioPlaying(false);
+        setRadioNowPlaying(null);
+      }
+    },
+    [audioSession]
+  );
+
+  const handleUpdateRadioLogo = useCallback((id: string, logoUrl: string) => {
+    setRadioLogoOverrides((prev) => ({ ...prev, [id]: logoUrl }));
+    setCustomStations((prev) =>
+      prev.map((s) => (s.id === id ? { ...s, favicon: logoUrl || undefined } : s))
+    );
+    setAudioSession((prev) =>
+      prev?.mode === 'radio' && prev.station?.id === id
+        ? { ...prev, station: { ...prev.station, favicon: logoUrl || undefined } }
+        : prev
+    );
+  }, []);
+
+  const handleOpenAlbumFromTrack = useCallback((track: MediaItem) => {
+    const normalized = (track.relativePath || track.filename).replace(/\\/g, '/');
+    const parts = normalized.split('/').filter(Boolean);
+    const parentFolder = parts.length > 1 ? parts.slice(0, -1).join(' / ') : 'Singles';
+    const albumName = track.album?.trim() || parentFolder || 'Singles';
+    const artistName = track.artist?.trim() || 'Unknown Artist';
+    setShowSpotifyPlayer(false);
+    setRequestedMusicAlbum({ album: albumName, artist: artistName });
+    setActivePillar('music');
+  }, []);
 
   const handleSaveProgress = useCallback((prog: PlaybackProgress) => {
     setProgressMap((prev) => ({
@@ -1162,20 +1267,14 @@ export default function App() {
                           onClick={() => {
                             setGlobalQuery('');
                             if (item.kind === 'cinema') {
-                              setActiveVideo(item);
+                              setDetailMediaItem(item);
                             } else if (item.kind === 'music') {
                               setActivePillar('music');
                               startTrack(item, musicItems);
                             } else if (item.kind === 'audiobook') {
-                              setActivePillar('books');
-                              startTrack(item, audiobookItems);
+                              setDetailMediaItem(item);
                             } else {
-                              const isComic =
-                                item.sourceLibrary === 'comics' ||
-                                item.extension.toLowerCase() === '.cbz' ||
-                                item.extension.toLowerCase() === '.cbr';
-                              setActivePillar(isComic ? 'comics' : 'books');
-                              setExternalOpenBook(item);
+                              setDetailMediaItem(item);
                             }
                           }}
                           className="flex w-full items-center justify-between gap-3 rounded-lg px-3 py-2 text-left text-xs hover:bg-[#161D2D]"
@@ -1256,7 +1355,11 @@ export default function App() {
               liveTvPrograms={liveTvPrograms}
               progressList={Object.values(progressMap)}
               onNavigate={setActivePillar}
-              onPlayCinema={(item) => setActiveVideo(item)}
+              onPlayCinema={(item) => {
+                setPendingVideoQuality(undefined);
+                setActiveVideo(item);
+              }}
+              onOpenDetail={(item) => setDetailMediaItem(item)}
               onPlayMusic={(item) => {
                 setActivePillar('music');
                 startTrack(item, musicItems);
@@ -1292,7 +1395,11 @@ export default function App() {
               items={activePillar === 'movies' ? movieItems : tvShowItems}
               progressMap={progressMap}
               isRefreshingMetadata={isRefreshingMetadata}
-              onSelectVideo={setActiveVideo}
+              onSelectVideo={(item) => setDetailMediaItem(item)}
+              onQuickPlay={(item) => {
+                setPendingVideoQuality(undefined);
+                setActiveVideo(item);
+              }}
               onOpenLocalFiles={() => fileInputRef.current?.click()}
               onGoToSettings={() => setActivePillar('settings')}
               onRefreshMetadata={handleRefreshAllMetadata}
@@ -1353,7 +1460,7 @@ export default function App() {
               }}
               onGoToSettings={() => setActivePillar('settings')}
               onOpenLocalVideos={() => fileInputRef.current?.click()}
-              onPlayDownloadedVideo={(item) => setActiveVideo(item)}
+              onPlayDownloadedVideo={(item) => setDetailMediaItem(item)}
               onRefreshCatalog={() => syncAllCatalogs(bridgeSettings)}
             />
           )}
@@ -1366,6 +1473,9 @@ export default function App() {
               currentTime={audioSession?.mode === 'music' ? audioCurrentTime : 0}
               lyricsText={activeLyricsText}
               isRefreshingMetadata={isRefreshingMetadata}
+              requestedAlbumKey={requestedMusicAlbum}
+              onClearRequestedAlbum={() => setRequestedMusicAlbum(null)}
+              onOpenFullPlayer={() => setShowSpotifyPlayer(true)}
               onPlayTrack={(track, queue) => startTrack(track, queue)}
               onTogglePlay={toggleAudioPlay}
               onSeekTo={handleSeekAudio}
@@ -1385,6 +1495,7 @@ export default function App() {
               isPlaying={audioSession?.mode === 'radio' && isAudioPlaying}
               isRefreshingMeta={isRefreshingRadio}
               pollIntervalSec={bridgeSettings.radioPollIntervalSec}
+              hiddenCount={hiddenRadioIds.length}
               onPlayStation={startRadioStation}
               onTogglePlay={toggleAudioPlay}
               onRefreshNowPlaying={() => {
@@ -1396,9 +1507,9 @@ export default function App() {
                   ...prev,
                 ])
               }
-              onRemoveCustomStation={(id) =>
-                setCustomStations((prev) => prev.filter((s) => s.id !== id))
-              }
+              onDeleteStation={handleDeleteRadioStation}
+              onUpdateStationLogo={handleUpdateRadioLogo}
+              onRestoreHiddenPresets={() => setHiddenRadioIds([])}
             />
           )}
 
@@ -1444,6 +1555,7 @@ export default function App() {
             <SettingsView
               settings={bridgeSettings}
               serverConfig={serverConfig}
+              serverConfigLoaded={serverConfigLoaded}
               serverPlatform={serverPlatform}
               serverConfigPath={serverConfigPath}
               serverCatalogCounts={serverCatalog?.counts}
@@ -1467,15 +1579,35 @@ export default function App() {
         </main>
       </div>
 
-      {/* Global Video Theater Modal (Movies, TV, YouTube Folder, Home Recently Added & Search) */}
-      <VideoTheaterModal
-        activeVideo={activeVideo}
-        playlistItems={cinemaItems}
+      {/* Jellyfin-Style Media Detail Page */}
+      <MediaDetailModal
+        item={detailMediaItem}
+        allItems={[...cinemaItems, ...bookItems, ...audiobookItems]}
         progressMap={progressMap}
         transcodingConfig={transcodingConfig}
-        onSelectVideo={setActiveVideo}
-        onSaveProgress={handleSaveProgress}
+        onClose={() => setDetailMediaItem(null)}
+        onPlayVideo={(item, quality) => {
+          setPendingVideoQuality(quality);
+          setDetailMediaItem(null);
+          setActiveVideo(item);
+        }}
+        onOpenBookOrAudio={(item) => {
+          setDetailMediaItem(null);
+          if (item.kind === 'audiobook' || item.extension.toLowerCase() === '.m4b') {
+            setActivePillar('books');
+            startTrack(item, audiobookItems);
+          } else {
+            const isComic =
+              item.sourceLibrary === 'comics' ||
+              item.extension.toLowerCase() === '.cbz' ||
+              item.extension.toLowerCase() === '.cbr';
+            setActivePillar(isComic ? 'comics' : 'books');
+            setExternalOpenBook(item);
+          }
+        }}
+        onSelectSuggestion={(nextItem) => setDetailMediaItem(nextItem)}
         onMetadataUpdated={(itemId, patch) => {
+          setDetailMediaItem((prev) => (prev && prev.id === itemId ? { ...prev, ...patch } : prev));
           setActiveVideo((prev) => (prev && prev.id === itemId ? { ...prev, ...patch } : prev));
           setBridgeMetadataMap((prev) => ({
             ...prev,
@@ -1483,6 +1615,59 @@ export default function App() {
           }));
           syncServerDirectories();
         }}
+      />
+
+      {/* Global Video Theater Modal (Movies, TV, YouTube Folder, Home Recently Added & Search) */}
+      <VideoTheaterModal
+        activeVideo={activeVideo}
+        playlistItems={cinemaItems}
+        progressMap={progressMap}
+        transcodingConfig={transcodingConfig}
+        initialQuality={pendingVideoQuality}
+        onSelectVideo={(next) => {
+          if (!next) setPendingVideoQuality(undefined);
+          setActiveVideo(next);
+        }}
+        onSaveProgress={handleSaveProgress}
+        onMetadataUpdated={(itemId, patch) => {
+          setActiveVideo((prev) => (prev && prev.id === itemId ? { ...prev, ...patch } : prev));
+          setDetailMediaItem((prev) => (prev && prev.id === itemId ? { ...prev, ...patch } : prev));
+          setBridgeMetadataMap((prev) => ({
+            ...prev,
+            [itemId]: { ...(prev[itemId] || {}), ...patch },
+          }));
+          syncServerDirectories();
+        }}
+      />
+
+      {/* Spotify-Style Full-Screen Music Player */}
+      <SpotifyFullPlayerModal
+        isOpen={showSpotifyPlayer}
+        session={audioSession}
+        isPlaying={isAudioPlaying}
+        currentTime={audioCurrentTime}
+        duration={audioDuration}
+        volume={audioVolume}
+        muted={audioMuted}
+        shuffle={shuffle}
+        repeatMode={repeatMode}
+        lyricsText={activeLyricsText}
+        onClose={() => setShowSpotifyPlayer(false)}
+        onTogglePlay={toggleAudioPlay}
+        onNext={handleNextTrack}
+        onPrev={handlePrevTrack}
+        onSeek={handleSeekAudio}
+        onVolumeChange={(v) => {
+          setAudioVolume(v);
+          if (v > 0 && audioMuted) setAudioMuted(false);
+        }}
+        onToggleMute={() => setAudioMuted((m) => !m)}
+        onToggleShuffle={() => setShuffle((s) => !s)}
+        onCycleRepeat={() =>
+          setRepeatMode((m) => (m === 'off' ? 'all' : m === 'all' ? 'one' : 'off'))
+        }
+        onSelectQueueTrack={(track, queue) => startTrack(track, queue)}
+        onGoToAlbum={handleOpenAlbumFromTrack}
       />
 
       {/* Persistent Audio Dock */}
@@ -1517,6 +1702,8 @@ export default function App() {
           else if (audioSession?.mode === 'audiobook') setActivePillar('books');
           else setActivePillar('music');
         }}
+        onOpenFullPlayer={() => setShowSpotifyPlayer(true)}
+        onGoToAlbum={handleOpenAlbumFromTrack}
         onClose={() => {
           const el = audioRef.current;
           if (el) {
@@ -1525,6 +1712,7 @@ export default function App() {
             el.load();
           }
           setAudioSession(null);
+          setShowSpotifyPlayer(false);
           setIsAudioPlaying(false);
           setRadioNowPlaying(null);
           updateMediaSessionPlaybackState('none');

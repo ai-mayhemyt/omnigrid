@@ -3,7 +3,9 @@ import {
   AlertCircle,
   ArrowUp,
   BookOpen,
+  Check,
   CheckCircle2,
+  Copy,
   Film,
   Folder,
   FolderOpen,
@@ -13,6 +15,7 @@ import {
   Music2,
   RefreshCw,
   Server,
+  Terminal,
   Tv,
   X,
   Youtube,
@@ -29,6 +32,7 @@ import { browseServerDirectory } from '../services/bridge';
 interface SettingsViewProps {
   settings: BridgeSettings;
   serverConfig: ServerDirectoryConfig;
+  serverConfigLoaded: boolean;
   serverPlatform: string;
   serverConfigPath: string;
   serverCatalogCounts?: ServerCatalogResponse['counts'];
@@ -42,7 +46,7 @@ interface SettingsViewProps {
   localItemCount: number;
   liveTvChannelCount: number;
   liveTvProgramCount: number;
-  onSaveServerConfig: (next: ServerDirectoryConfig) => Promise<void>;
+  onSaveServerConfig: (next: Partial<ServerDirectoryConfig>) => Promise<void>;
   onSaveAndTest: (next: BridgeSettings) => Promise<void>;
   onSaveSourcesAndLiveTv: (next: BridgeSettings) => Promise<void>;
   onOpenLocalFiles: () => void;
@@ -143,6 +147,7 @@ const DIRECTORY_FIELDS: Array<{
 export const SettingsView: React.FC<SettingsViewProps> = ({
   settings,
   serverConfig,
+  serverConfigLoaded,
   serverPlatform,
   serverConfigPath,
   serverCatalogCounts,
@@ -164,6 +169,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 }) => {
   const [draft, setDraft] = useState<BridgeSettings>(settings);
   const [serverDraft, setServerDraft] = useState<ServerDirectoryConfig>(serverConfig);
+  const [copiedCmd, setCopiedCmd] = useState<string | null>(null);
 
   // Server Folder Browser Modal state
   const [browsingField, setBrowsingField] = useState<DirectoryFieldKey | null>(null);
@@ -220,7 +226,16 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
   const handleSaveDirectories = async (e: React.FormEvent) => {
     e.preventDefault();
-    await onSaveServerConfig(serverDraft);
+    if (!serverConfigLoaded) return;
+    await onSaveServerConfig({
+      moviesDir: serverDraft.moviesDir,
+      tvDir: serverDraft.tvDir,
+      youtubeDir: serverDraft.youtubeDir,
+      musicDir: serverDraft.musicDir,
+      comicsDir: serverDraft.comicsDir,
+      booksDir: serverDraft.booksDir,
+      audiobooksDir: serverDraft.audiobooksDir,
+    });
   };
 
   const handleSaveBridge = async (e: React.FormEvent) => {
@@ -232,10 +247,19 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     e.preventDefault();
     await onSaveSourcesAndLiveTv(draft);
     await onSaveServerConfig({
-      ...serverDraft,
       liveTvM3uUrl: draft.liveTvM3uUrl,
       liveTvEpgUrl: draft.liveTvEpgUrl,
     });
+  };
+
+  const handleCopyCommand = async (id: string, cmd: string) => {
+    try {
+      await navigator.clipboard.writeText(cmd);
+      setCopiedCmd(id);
+      window.setTimeout(() => setCopiedCmd((prev) => (prev === id ? null : prev)), 2000);
+    } catch {
+      // Clipboard blocked in non-HTTPS iframe/browser context
+    }
   };
 
   const isWindowsHost = serverPlatform === 'win32';
@@ -351,11 +375,15 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           </p>
           <button
             type="submit"
-            disabled={isSavingServerConfig}
+            disabled={isSavingServerConfig || !serverConfigLoaded}
             className="inline-flex items-center gap-2 rounded-lg bg-[#2563EB] px-5 py-2.5 text-sm font-medium text-white hover:bg-[#1D4ED8] disabled:opacity-50 whitespace-nowrap shrink-0"
           >
             <RefreshCw size={15} className={isSavingServerConfig ? 'animate-spin' : ''} />
-            {isSavingServerConfig ? 'Saving & Scanning...' : 'Save & Scan Server Folders'}
+            {!serverConfigLoaded
+              ? 'Loading Config...'
+              : isSavingServerConfig
+                ? 'Saving & Scanning...'
+                : 'Save & Scan Server Folders'}
           </button>
         </div>
       </form>
@@ -555,7 +583,91 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         </div>
       </form>
 
-      {/* 4. Local Browser Media Files Card */}
+      {/* 4. 24/7 Background Service (Survive SSH Close & Reboots) */}
+      <section className="space-y-4 rounded-xl border border-[#1E293B] bg-[#111622] p-6">
+        <div className="flex items-center gap-3 border-b border-[#1E293B] pb-4">
+          <div className="flex h-10 w-10 items-center justify-center rounded-lg bg-emerald-500/15 text-emerald-400">
+            <Terminal size={20} />
+          </div>
+          <div>
+            <h2 className="font-display text-base font-semibold text-[#F1F5F9]">
+              24/7 Background Service (Survives Closing SSH & Reboots)
+            </h2>
+            <p className="text-xs text-[#94A3B8]">
+              Keep OmniGrid running on port <span className="font-mono-data text-[#CBD5E1]">8080</span>{' '}
+              after disconnecting SSH. Your config lives outside the repo at{' '}
+              <span className="font-mono-data text-[#CBD5E1]">
+                {serverConfigPath || '~/.omnigrid/omnigrid-config.json'}
+              </span>
+              .
+            </p>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+          <div className="space-y-2 rounded-lg border border-[#1E293B] bg-[#0A0D14]/80 p-4">
+            <div className="flex items-center justify-between gap-2">
+              <p className="text-xs font-semibold text-[#F1F5F9]">
+                Linux systemd Service (Recommended)
+              </p>
+              <button
+                type="button"
+                onClick={() =>
+                  handleCopyCommand('systemd', 'sudo PORT=8080 bash scripts/install-service.sh')
+                }
+                className="inline-flex items-center gap-1 rounded border border-[#1E293B] bg-[#111622] px-2 py-1 text-[11px] text-[#CBD5E1] hover:border-[#2563EB] hover:text-white"
+              >
+                {copiedCmd === 'systemd' ? <Check size={12} /> : <Copy size={12} />}
+                {copiedCmd === 'systemd' ? 'Copied' : 'Copy'}
+              </button>
+            </div>
+            <pre className="overflow-x-auto rounded bg-[#07090F] px-3 py-2 font-mono-data text-[11px] text-[#38BDF8]">
+              sudo PORT=8080 bash scripts/install-service.sh
+            </pre>
+            <p className="text-[11px] text-[#94A3B8]">
+              Installs & enables <span className="font-mono-data">omnigrid.service</span> so it
+              auto-restarts and stays online after SSH closes or server reboots.
+            </p>
+          </div>
+
+          <div className="space-y-2 rounded-lg border border-[#1E293B] bg-[#0A0D14]/80 p-4">
+            <div className="flex items-center justify-between gap-2">
+              <p className="text-xs font-semibold text-[#F1F5F9]">
+                {isWindowsHost
+                  ? 'Windows Detached Background (PowerShell)'
+                  : 'Linux Detached Daemon (No sudo)'}
+              </p>
+              <button
+                type="button"
+                onClick={() =>
+                  handleCopyCommand(
+                    'bg',
+                    isWindowsHost
+                      ? 'powershell -ExecutionPolicy Bypass -File scripts\\start-background.ps1 -Port 8080'
+                      : 'PORT=8080 npm run start:bg'
+                  )
+                }
+                className="inline-flex items-center gap-1 rounded border border-[#1E293B] bg-[#111622] px-2 py-1 text-[11px] text-[#CBD5E1] hover:border-[#2563EB] hover:text-white"
+              >
+                {copiedCmd === 'bg' ? <Check size={12} /> : <Copy size={12} />}
+                {copiedCmd === 'bg' ? 'Copied' : 'Copy'}
+              </button>
+            </div>
+            <pre className="overflow-x-auto rounded bg-[#07090F] px-3 py-2 font-mono-data text-[11px] text-[#38BDF8]">
+              {isWindowsHost
+                ? 'powershell -ExecutionPolicy Bypass -File scripts\\start-background.ps1 -Port 8080'
+                : 'PORT=8080 npm run start:bg'}
+            </pre>
+            <p className="text-[11px] text-[#94A3B8]">
+              {isWindowsHost
+                ? 'Starts OmniGrid hidden in the background without an open terminal window.'
+                : 'Detaches from SSH TTY immediately. Stop anytime with npm run stop:bg.'}
+            </p>
+          </div>
+        </div>
+      </section>
+
+      {/* 5. Local Browser Media Files Card */}
       <section className="flex flex-col justify-between gap-4 rounded-xl border border-[#1E293B] bg-[#111622] p-6 sm:flex-row sm:items-center">
         <div className="space-y-1">
           <h2 className="font-display text-base font-semibold text-[#F1F5F9]">

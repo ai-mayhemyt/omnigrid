@@ -7,6 +7,9 @@
     "dev": "tsx server.ts",
     "build": "vite build",
     "start": "tsx server.ts --prod",
+    "start:bg": "bash scripts/start-background.sh",
+    "stop:bg": "bash scripts/stop-background.sh",
+    "service:install": "bash scripts/install-service.sh",
     "preview": "vite preview",
     "clean": "node -e \"import('fs').then(fs=>{fs.rmSync('dist',{recursive:true,force:true});fs.rmSync('server.js',{force:true});})\"",
     "lint": "tsc --noEmit"

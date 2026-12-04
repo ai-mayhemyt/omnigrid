@@ -1,15 +1,17 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   BookOpen,
   Cast,
   Film,
   FolderOpen,
   Headphones,
+  Info,
   Layers,
   Music2,
   Play,
   Radio,
   Server,
+  Sparkles,
   Tv,
   Youtube,
 } from 'lucide-react';
@@ -53,6 +55,7 @@ interface HomeHubProps {
   onPlayRadio: (station: RadioStation) => void;
   onPlayLiveTv: (channel: LiveTvChannel) => void;
   onOpenBook: (item: MediaItem) => void;
+  onOpenDetail?: (item: MediaItem) => void;
   onOpenLocalFiles: () => void;
 }
 
@@ -76,6 +79,7 @@ export const HomeHub: React.FC<HomeHubProps> = ({
   onPlayRadio,
   onPlayLiveTv,
   onOpenBook,
+  onOpenDetail,
   onOpenLocalFiles,
 }) => {
   const { movies, tvShows, youtubeVideos } = useMemo(
@@ -154,6 +158,35 @@ export const HomeHub: React.FC<HomeHubProps> = ({
   const [spotlightIdx, setSpotlightIdx] = useState(0);
   const currentSpotlight =
     spotlightCandidates[spotlightIdx % Math.max(1, spotlightCandidates.length)] || null;
+  const [heroLogoFailed, setHeroLogoFailed] = useState(false);
+
+  useEffect(() => {
+    setHeroLogoFailed(false);
+  }, [currentSpotlight?.item.id]);
+
+  // Suggested For You across Movies, TV Shows, Music & Books (diverse rated / artwork-rich picks)
+  const suggestedEntries = useMemo(() => {
+    const pool = [
+      ...movies.map((item) => ({ item, categoryLabel: 'Movie', accent: '#2563EB' })),
+      ...tvShows.map((item) => ({ item, categoryLabel: 'TV Show', accent: '#3B82F6' })),
+      ...musicItems.slice(0, 12).map((item) => ({ item, categoryLabel: 'Music', accent: '#06B6D4' })),
+      ...comics.slice(0, 8).map((item) => ({ item, categoryLabel: 'Comic', accent: '#A855F7' })),
+      ...ebooks.slice(0, 8).map((item) => ({ item, categoryLabel: 'Book', accent: '#8B5CF6' })),
+    ];
+    return pool
+      .sort((a, b) => {
+        const aScore =
+          (a.item.logoUrl ? 5 : 0) +
+          (a.item.artworkUrl ? 3 : 0) +
+          (parseFloat(a.item.rating || '0') || 0);
+        const bScore =
+          (b.item.logoUrl ? 5 : 0) +
+          (b.item.artworkUrl ? 3 : 0) +
+          (parseFloat(b.item.rating || '0') || 0);
+        return bScore - aScore;
+      })
+      .slice(0, 14);
+  }, [movies, tvShows, musicItems, comics, ebooks]);
 
   const allPlayableMap = useMemo(() => {
     const map = new Map<string, MediaItem>();
@@ -190,10 +223,18 @@ export const HomeHub: React.FC<HomeHubProps> = ({
   }, [liveTvChannels, liveTvPrograms]);
 
   const openMediaItem = (item: MediaItem) => {
-    if (item.kind === 'cinema') onPlayCinema(item);
-    else if (item.kind === 'music') onPlayMusic(item);
-    else if (item.kind === 'audiobook') onPlayAudiobook(item);
-    else onOpenBook(item);
+    if (item.kind === 'cinema') {
+      if (onOpenDetail) onOpenDetail(item);
+      else onPlayCinema(item);
+    } else if (item.kind === 'music') {
+      onPlayMusic(item);
+    } else if (item.kind === 'audiobook') {
+      onPlayAudiobook(item);
+    } else if (onOpenDetail) {
+      onOpenDetail(item);
+    } else {
+      onOpenBook(item);
+    }
   };
 
   const handleResume = (prog: PlaybackProgress) => {
@@ -203,6 +244,7 @@ export const HomeHub: React.FC<HomeHubProps> = ({
   };
 
   const heroImage =
+    currentSpotlight?.item.backdropUrl ||
     currentSpotlight?.item.artworkUrl ||
     '/src/assets/images/cinema_backdrop_obsidian_1796330621296.jpg';
 
@@ -368,12 +410,22 @@ export const HomeHub: React.FC<HomeHubProps> = ({
 
           <div className="relative z-10 flex min-h-[320px] flex-col justify-end p-6 md:min-h-[370px] md:p-10 lg:max-w-3xl">
             <p className="text-xs font-medium tracking-wide text-[#94A3B8]">{heroKicker}</p>
-            <h1
-              className="font-display mt-2 text-3xl font-extrabold tracking-tight text-white md:text-5xl"
-              style={{ textWrap: 'balance' }}
-            >
-              {heroTitle}
-            </h1>
+            {currentSpotlight?.item.logoUrl && !heroLogoFailed ? (
+              <img
+                src={currentSpotlight.item.logoUrl}
+                alt={heroTitle}
+                referrerPolicy="no-referrer"
+                onError={() => setHeroLogoFailed(true)}
+                className="mt-3 max-h-24 w-auto max-w-md object-contain object-left drop-shadow-2xl md:max-h-28"
+              />
+            ) : (
+              <h1
+                className="font-display mt-2 text-3xl font-extrabold tracking-tight text-white md:text-5xl"
+                style={{ textWrap: 'balance' }}
+              >
+                {heroTitle}
+              </h1>
+            )}
             <p className="mt-3 max-w-xl text-sm leading-relaxed text-[#CBD5E1] md:text-base">
               {heroDescription}
             </p>
@@ -399,6 +451,17 @@ export const HomeHub: React.FC<HomeHubProps> = ({
                 >
                   <Play size={16} fill="currentColor" />
                   Play Now
+                </button>
+              )}
+
+              {currentSpotlight && onOpenDetail && currentSpotlight.type !== 'music' && (
+                <button
+                  type="button"
+                  onClick={() => onOpenDetail(currentSpotlight.item)}
+                  className="inline-flex items-center gap-2 rounded-lg border border-white/15 bg-black/50 px-4 py-2.5 text-sm font-medium text-[#F1F5F9] backdrop-blur-md hover:bg-white/10 whitespace-nowrap shrink-0"
+                >
+                  <Info size={16} />
+                  More Info
                 </button>
               )}
 
@@ -583,6 +646,67 @@ export const HomeHub: React.FC<HomeHubProps> = ({
         </StreamingRail>
       )}
 
+      {/* Suggested For You Rail */}
+      {suggestedEntries.length > 0 && (
+        <StreamingRail
+          title="Suggested For You"
+          subtitle="Featured picks & highest-rated titles across your libraries"
+        >
+          {suggestedEntries.map(({ item, categoryLabel, accent }) => {
+            const isWide = item.kind === 'cinema';
+            const widthClass = isWide ? 'w-60' : 'w-44';
+            const aspectClass =
+              item.kind === 'cinema'
+                ? 'aspect-video'
+                : item.kind === 'music' || item.kind === 'audiobook'
+                ? 'aspect-square'
+                : 'aspect-[2/3]';
+            return (
+              <button
+                key={`sug_${item.id}`}
+                type="button"
+                onClick={() => openMediaItem(item)}
+                className={`group ${widthClass} shrink-0 text-left`}
+              >
+                <div className="relative overflow-hidden rounded-xl border border-[#1E293B] bg-[#111622]">
+                  <MediaArtwork
+                    src={
+                      item.artworkUrl ||
+                      (item.kind === 'music'
+                        ? '/src/assets/images/studio_vinyl_deck_1796330623023.jpg'
+                        : undefined)
+                    }
+                    alt={item.title}
+                    kind={item.kind}
+                    aspectClass={aspectClass}
+                    className="transition-transform duration-300 group-hover:scale-105"
+                  />
+                  <span
+                    className="absolute top-2 left-2 inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-bold tracking-wide text-white shadow"
+                    style={{ backgroundColor: accent }}
+                  >
+                    <Sparkles size={9} />
+                    {categoryLabel}
+                  </span>
+                </div>
+                <p className="mt-2 truncate text-sm font-medium text-[#F1F5F9] group-hover:text-white">
+                  {item.title}
+                </p>
+                <p className="font-mono-data truncate text-xs text-[#94A3B8]">
+                  {[
+                    item.year ? String(item.year) : null,
+                    item.rating ? `★ ${item.rating}` : null,
+                    item.artist || item.extension.replace('.', '').toUpperCase(),
+                  ]
+                    .filter(Boolean)
+                    .join(' · ')}
+                </p>
+              </button>
+            );
+          })}
+        </StreamingRail>
+      )}
+
       {/* 1. Movies Rail */}
       <StreamingRail
         title="Movies"
@@ -594,7 +718,7 @@ export const HomeHub: React.FC<HomeHubProps> = ({
               <button
                 key={item.id}
                 type="button"
-                onClick={() => onPlayCinema(item)}
+                onClick={() => (onOpenDetail ? onOpenDetail(item) : onPlayCinema(item))}
                 className="group w-44 shrink-0 text-left"
               >
                 <div className="relative overflow-hidden rounded-xl border border-[#1E293B] bg-[#111622]">
@@ -638,7 +762,7 @@ export const HomeHub: React.FC<HomeHubProps> = ({
               <button
                 key={item.id}
                 type="button"
-                onClick={() => onPlayCinema(item)}
+                onClick={() => (onOpenDetail ? onOpenDetail(item) : onPlayCinema(item))}
                 className="group w-64 shrink-0 text-left"
               >
                 <div className="relative overflow-hidden rounded-xl border border-[#1E293B] bg-[#111622]">
@@ -806,7 +930,7 @@ export const HomeHub: React.FC<HomeHubProps> = ({
               <button
                 key={item.id}
                 type="button"
-                onClick={() => onPlayCinema(item)}
+                onClick={() => (onOpenDetail ? onOpenDetail(item) : onPlayCinema(item))}
                 className="group w-64 shrink-0 text-left"
               >
                 <div className="relative overflow-hidden rounded-xl border border-[#1E293B] bg-[#111622]">

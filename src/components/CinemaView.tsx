@@ -1,5 +1,5 @@
-import React, { useMemo, useState } from 'react';
-import { Film, FolderOpen, Play, RefreshCw, Search, Settings } from 'lucide-react';
+import React, { useEffect, useMemo, useState } from 'react';
+import { Film, FolderOpen, Info, Play, RefreshCw, Search, Settings, Sparkles } from 'lucide-react';
 import { MediaItem, PlaybackProgress } from '../types/omnigrid';
 import { formatBytes, formatDuration, groupCinemaByFolder } from '../utils/format';
 import { MediaArtwork } from './MediaArtwork';
@@ -10,7 +10,8 @@ interface CinemaViewProps {
   items: MediaItem[];
   progressMap: Record<string, PlaybackProgress>;
   isRefreshingMetadata?: boolean;
-  onSelectVideo: (item: MediaItem | null) => void;
+  onSelectVideo: (item: MediaItem) => void;
+  onQuickPlay?: (item: MediaItem) => void;
   onOpenLocalFiles: () => void;
   onGoToSettings: () => void;
   onRefreshMetadata?: () => void;
@@ -22,12 +23,15 @@ export const CinemaView: React.FC<CinemaViewProps> = ({
   progressMap,
   isRefreshingMetadata = false,
   onSelectVideo,
+  onQuickPlay,
   onOpenLocalFiles,
   onGoToSettings,
   onRefreshMetadata,
 }) => {
   const [search, setSearch] = useState('');
+  const [activeTab, setActiveTab] = useState<'library' | 'suggestions'>('library');
   const [viewMode, setViewMode] = useState<'rails' | 'grid'>(mode === 'movies' ? 'grid' : 'rails');
+  const [logoFailed, setLogoFailed] = useState(false);
 
   const filteredItems = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -43,10 +47,56 @@ export const CinemaView: React.FC<CinemaViewProps> = ({
 
   const folderGroups = useMemo(() => groupCinemaByFolder(filteredItems), [filteredItems]);
   const spotlightItem =
-    filteredItems.find((i) => Boolean(i.artworkUrl || i.description)) ||
+    filteredItems.find((i) => Boolean(i.logoUrl || i.backdropUrl || i.artworkUrl)) ||
     filteredItems[0] ||
     items[0] ||
     null;
+
+  useEffect(() => {
+    setLogoFailed(false);
+  }, [spotlightItem?.id]);
+
+  // Suggestions derivations
+  const continueWatchingItems = useMemo(
+    () =>
+      items
+        .filter((i) => (progressMap[i.id]?.positionSec || 0) > 5)
+        .sort((a, b) => (progressMap[b.id]?.updatedAt || 0) - (progressMap[a.id]?.updatedAt || 0))
+        .slice(0, 12),
+    [items, progressMap]
+  );
+
+  const recentlyAddedItems = useMemo(
+    () =>
+      [...items]
+        .sort((a, b) => (Date.parse(b.modifiedAt) || 0) - (Date.parse(a.modifiedAt) || 0))
+        .slice(0, 14),
+    [items]
+  );
+
+  const topRatedItems = useMemo(
+    () =>
+      [...items]
+        .filter((i) => i.rating || i.artworkUrl)
+        .sort((a, b) => (parseFloat(b.rating || '0') || 0) - (parseFloat(a.rating || '0') || 0))
+        .slice(0, 14),
+    [items]
+  );
+
+  const genreCollections = useMemo(() => {
+    const map = new Map<string, MediaItem[]>();
+    for (const item of items) {
+      for (const g of item.genres || []) {
+        const list = map.get(g) || [];
+        list.push(item);
+        map.set(g, list);
+      }
+    }
+    return Array.from(map.entries())
+      .filter(([, list]) => list.length >= 1)
+      .sort((a, b) => b[1].length - a[1].length)
+      .slice(0, 4);
+  }, [items]);
 
   const renderVideoCard = (item: MediaItem, widthClass = 'w-full') => {
     const prog = progressMap[item.id];
@@ -56,57 +106,73 @@ export const CinemaView: React.FC<CinemaViewProps> = ({
         : 0;
     const aspectClass = mode === 'movies' ? 'aspect-[2/3]' : 'aspect-video';
     return (
-      <button
-        key={item.id}
-        type="button"
-        onClick={() => onSelectVideo(item)}
-        className={`group ${widthClass} shrink-0 text-left`}
-      >
-        <div className="relative overflow-hidden rounded-xl border border-[#1E293B] bg-[#111622]">
-          <MediaArtwork
-            src={item.artworkUrl}
-            alt={item.title}
-            kind="cinema"
-            aspectClass={aspectClass}
-            className="transition-transform duration-300 group-hover:scale-105"
-          />
-          <div className="absolute inset-0 flex items-center justify-center bg-black/0 transition-colors group-hover:bg-black/45">
-            <div className="flex h-12 w-12 scale-90 items-center justify-center rounded-full bg-white text-[#0A0D14] opacity-0 shadow-xl transition-all group-hover:scale-100 group-hover:opacity-100">
-              <Play size={18} fill="currentColor" />
+      <div key={item.id} className={`group relative ${widthClass} shrink-0 text-left`}>
+        <button
+          type="button"
+          onClick={() => onSelectVideo(item)}
+          className="w-full text-left"
+        >
+          <div className="relative overflow-hidden rounded-xl border border-[#1E293B] bg-[#111622]">
+            <MediaArtwork
+              src={item.artworkUrl}
+              alt={item.title}
+              kind="cinema"
+              aspectClass={aspectClass}
+              className="transition-transform duration-300 group-hover:scale-105"
+            />
+            <div className="absolute inset-0 flex items-center justify-center bg-black/0 transition-colors group-hover:bg-black/35">
+              <div className="flex h-11 w-11 scale-90 items-center justify-center rounded-full bg-white/90 text-[#0A0D14] opacity-0 shadow-xl transition-all group-hover:scale-100 group-hover:opacity-100">
+                <Info size={18} />
+              </div>
             </div>
+            {pct > 0 && (
+              <div className="absolute right-0 bottom-0 left-0 h-1 bg-black/60">
+                <div className="h-full bg-[#2563EB]" style={{ width: `${pct}%` }} />
+              </div>
+            )}
           </div>
-          {pct > 0 && (
-            <div className="absolute right-0 bottom-0 left-0 h-1 bg-black/60">
-              <div className="h-full bg-[#2563EB]" style={{ width: `${pct}%` }} />
-            </div>
-          )}
-        </div>
-        <p className="mt-2 truncate text-sm font-medium text-[#F1F5F9] group-hover:text-white">
-          {item.title}
-        </p>
-        <p className="font-mono-data truncate text-xs text-[#94A3B8]">
-          {[
-            item.year ? String(item.year) : null,
-            item.rating ? `★ ${item.rating}` : null,
-            item.extension.replace('.', '').toUpperCase(),
-            formatBytes(item.sizeBytes),
-            prog && prog.positionSec > 5 ? formatDuration(prog.positionSec) : null,
-          ]
-            .filter(Boolean)
-            .join(' · ')}
-        </p>
-      </button>
+          <p className="mt-2 truncate text-sm font-medium text-[#F1F5F9] group-hover:text-white">
+            {item.title}
+          </p>
+          <p className="font-mono-data truncate text-xs text-[#94A3B8]">
+            {[
+              item.year ? String(item.year) : null,
+              item.rating ? `★ ${item.rating}` : null,
+              item.extension.replace('.', '').toUpperCase(),
+              formatBytes(item.sizeBytes),
+              prog && prog.positionSec > 5 ? formatDuration(prog.positionSec) : null,
+            ]
+              .filter(Boolean)
+              .join(' · ')}
+          </p>
+        </button>
+
+        {onQuickPlay && (
+          <button
+            type="button"
+            aria-label={`Quick play ${item.title}`}
+            onClick={(e) => {
+              e.stopPropagation();
+              onQuickPlay(item);
+            }}
+            className="absolute top-2.5 right-2.5 flex h-8 w-8 items-center justify-center rounded-full bg-[#2563EB] text-white opacity-0 shadow-lg transition-opacity group-hover:opacity-100 hover:bg-[#1D4ED8]"
+          >
+            <Play size={14} fill="currentColor" />
+          </button>
+        )}
+      </div>
     );
   };
 
   return (
     <div className="space-y-8 pb-10">
-      {/* Cinema Spotlight Banner when items exist */}
+      {/* Cinema Spotlight Banner with Netflix-style Logo Support */}
       {spotlightItem && (
         <section className="relative overflow-hidden rounded-2xl border border-[#1E293B] bg-[#07090F]">
-          <div className="relative min-h-[260px] md:min-h-[320px]">
+          <div className="relative min-h-[280px] md:min-h-[340px]">
             <img
               src={
+                spotlightItem.backdropUrl ||
                 spotlightItem.artworkUrl ||
                 '/src/assets/images/cinema_backdrop_obsidian_1796330621296.jpg'
               }
@@ -116,11 +182,12 @@ export const CinemaView: React.FC<CinemaViewProps> = ({
             />
             <div className="absolute inset-0 bg-gradient-to-r from-[#0A0D14] via-[#0A0D14]/85 to-transparent" />
             <div className="absolute inset-0 bg-gradient-to-t from-[#0A0D14] via-transparent to-transparent" />
-            <div className="relative z-10 flex min-h-[260px] flex-col justify-end p-6 md:min-h-[320px] md:p-8 lg:max-w-2xl">
+            <div className="relative z-10 flex min-h-[280px] flex-col justify-end p-6 md:min-h-[340px] md:p-8 lg:max-w-2xl">
               <p className="font-mono-data text-xs text-[#38BDF8]">
                 {[
                   'Featured Screening',
                   spotlightItem.year ? String(spotlightItem.year) : null,
+                  spotlightItem.runtimeMin ? `${spotlightItem.runtimeMin}m` : null,
                   spotlightItem.rating ? `★ ${spotlightItem.rating}` : null,
                   spotlightItem.genres?.slice(0, 2).join(', ') || null,
                   spotlightItem.extension.replace('.', '').toUpperCase(),
@@ -128,14 +195,26 @@ export const CinemaView: React.FC<CinemaViewProps> = ({
                   .filter(Boolean)
                   .join(' · ')}
               </p>
-              <h1
-                className="font-display mt-2 text-2xl font-extrabold text-white md:text-4xl"
-                style={{ textWrap: 'balance' }}
-              >
-                {spotlightItem.title}
-              </h1>
+
+              {spotlightItem.logoUrl && !logoFailed ? (
+                <img
+                  src={spotlightItem.logoUrl}
+                  alt={spotlightItem.title}
+                  referrerPolicy="no-referrer"
+                  onError={() => setLogoFailed(true)}
+                  className="mt-3 max-h-20 w-auto max-w-sm object-contain object-left drop-shadow-2xl md:max-h-24"
+                />
+              ) : (
+                <h1
+                  className="font-display mt-2 text-2xl font-extrabold text-white md:text-4xl"
+                  style={{ textWrap: 'balance' }}
+                >
+                  {spotlightItem.title}
+                </h1>
+              )}
+
               {spotlightItem.description ? (
-                <p className="mt-2 line-clamp-2 text-xs leading-relaxed text-[#CBD5E1]">
+                <p className="mt-3 line-clamp-2 text-xs leading-relaxed text-[#CBD5E1] md:text-sm">
                   {spotlightItem.description}
                 </p>
               ) : (
@@ -143,14 +222,23 @@ export const CinemaView: React.FC<CinemaViewProps> = ({
                   {spotlightItem.relativePath}
                 </p>
               )}
-              <div className="mt-5">
+
+              <div className="mt-5 flex flex-wrap items-center gap-3">
                 <button
                   type="button"
-                  onClick={() => onSelectVideo(spotlightItem)}
+                  onClick={() => (onQuickPlay ? onQuickPlay(spotlightItem) : onSelectVideo(spotlightItem))}
                   className="inline-flex items-center gap-2 rounded-lg bg-white px-5 py-2.5 text-sm font-semibold text-[#0A0D14] transition-transform hover:scale-[1.02] whitespace-nowrap shrink-0"
                 >
                   <Play size={16} fill="currentColor" />
-                  Watch Feature
+                  Play Now
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onSelectVideo(spotlightItem)}
+                  className="inline-flex items-center gap-2 rounded-lg border border-white/15 bg-black/50 px-4 py-2.5 text-sm font-medium text-[#F1F5F9] backdrop-blur-md hover:bg-white/10 whitespace-nowrap shrink-0"
+                >
+                  <Info size={15} />
+                  Details &amp; Cast
                 </button>
               </div>
             </div>
@@ -158,16 +246,44 @@ export const CinemaView: React.FC<CinemaViewProps> = ({
         </section>
       )}
 
-      {/* Filter & Layout Toolbar */}
+      {/* Filter, Suggestions Tab & Layout Toolbar */}
       <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
-        <div>
-          <h2 className="font-display text-xl font-bold text-[#F1F5F9]">
-            {mode === 'movies' ? 'Movies' : mode === 'tv' ? 'TV Shows' : 'Cinema & TV'}
-          </h2>
-          <p className="text-xs text-[#94A3B8]">
-            {items.length} {mode === 'tv' ? 'episodes' : 'titles'} · Direct Play, FFmpeg
-            Transcoding & Metadata Posters
-          </p>
+        <div className="flex flex-wrap items-center gap-4">
+          <div>
+            <h2 className="font-display text-xl font-bold text-[#F1F5F9]">
+              {mode === 'movies' ? 'Movies' : mode === 'tv' ? 'TV Shows' : 'Cinema & TV'}
+            </h2>
+            <p className="text-xs text-[#94A3B8]">
+              {items.length} {mode === 'tv' ? 'episodes' : 'titles'} · Click any title for Jellyfin
+              detail page, cast &amp; HLS transcode options
+            </p>
+          </div>
+
+          <div className="flex items-center gap-1 rounded-lg border border-[#1E293B] bg-[#111622] p-1">
+            <button
+              type="button"
+              onClick={() => setActiveTab('library')}
+              className={`rounded-md px-3 py-1 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                activeTab === 'library'
+                  ? 'bg-[#2563EB] text-white'
+                  : 'text-[#94A3B8] hover:text-[#F1F5F9]'
+              }`}
+            >
+              Library
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab('suggestions')}
+              className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                activeTab === 'suggestions'
+                  ? 'bg-[#2563EB] text-white'
+                  : 'text-[#94A3B8] hover:text-[#F1F5F9]'
+              }`}
+            >
+              <Sparkles size={12} />
+              Suggestions
+            </button>
+          </div>
         </div>
 
         <div className="flex flex-wrap items-center gap-3">
@@ -183,44 +299,48 @@ export const CinemaView: React.FC<CinemaViewProps> = ({
             </button>
           )}
 
-          <div className="relative">
-            <Search
-              size={15}
-              className="pointer-events-none absolute top-1/2 left-3 -translate-y-1/2 text-[#94A3B8]"
-            />
-            <input
-              type="search"
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-              placeholder="Search titles, genres, series..."
-              className="h-9 w-56 rounded-lg border border-[#1E293B] bg-[#111622] pr-3 pl-9 text-sm text-[#F1F5F9] placeholder:text-[#94A3B8]/60"
-            />
-          </div>
+          {activeTab === 'library' && (
+            <>
+              <div className="relative">
+                <Search
+                  size={15}
+                  className="pointer-events-none absolute top-1/2 left-3 -translate-y-1/2 text-[#94A3B8]"
+                />
+                <input
+                  type="search"
+                  value={search}
+                  onChange={(e) => setSearch(e.target.value)}
+                  placeholder="Search titles, genres, series..."
+                  className="h-9 w-56 rounded-lg border border-[#1E293B] bg-[#111622] pr-3 pl-9 text-sm text-[#F1F5F9] placeholder:text-[#94A3B8]/60"
+                />
+              </div>
 
-          <div className="flex items-center gap-1 rounded-lg border border-[#1E293B] bg-[#111622] p-1">
-            <button
-              type="button"
-              onClick={() => setViewMode('rails')}
-              className={`rounded-md px-3 py-1 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
-                viewMode === 'rails'
-                  ? 'bg-[#2563EB] text-white'
-                  : 'text-[#94A3B8] hover:text-[#F1F5F9]'
-              }`}
-            >
-              Series Rails
-            </button>
-            <button
-              type="button"
-              onClick={() => setViewMode('grid')}
-              className={`rounded-md px-3 py-1 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
-                viewMode === 'grid'
-                  ? 'bg-[#2563EB] text-white'
-                  : 'text-[#94A3B8] hover:text-[#F1F5F9]'
-              }`}
-            >
-              All Grid
-            </button>
-          </div>
+              <div className="flex items-center gap-1 rounded-lg border border-[#1E293B] bg-[#111622] p-1">
+                <button
+                  type="button"
+                  onClick={() => setViewMode('rails')}
+                  className={`rounded-md px-3 py-1 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                    viewMode === 'rails'
+                      ? 'bg-[#2563EB] text-white'
+                      : 'text-[#94A3B8] hover:text-[#F1F5F9]'
+                  }`}
+                >
+                  Series Rails
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setViewMode('grid')}
+                  className={`rounded-md px-3 py-1 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                    viewMode === 'grid'
+                      ? 'bg-[#2563EB] text-white'
+                      : 'text-[#94A3B8] hover:text-[#F1F5F9]'
+                  }`}
+                >
+                  All Grid
+                </button>
+              </div>
+            </>
+          )}
         </div>
       </div>
 
@@ -256,6 +376,42 @@ export const CinemaView: React.FC<CinemaViewProps> = ({
             </button>
           </div>
         </div>
+      ) : activeTab === 'suggestions' ? (
+        <div className="space-y-8">
+          {continueWatchingItems.length > 0 && (
+            <StreamingRail title="Continue Watching" subtitle="Pick up right where you left off">
+              {continueWatchingItems.map((item) =>
+                renderVideoCard(item, mode === 'movies' ? 'w-44' : 'w-64')
+              )}
+            </StreamingRail>
+          )}
+
+          <StreamingRail title="Recently Added" subtitle="Latest arrivals in your library">
+            {recentlyAddedItems.map((item) =>
+              renderVideoCard(item, mode === 'movies' ? 'w-44' : 'w-64')
+            )}
+          </StreamingRail>
+
+          {topRatedItems.length > 0 && (
+            <StreamingRail title="Featured & Highest Rated">
+              {topRatedItems.map((item) =>
+                renderVideoCard(item, mode === 'movies' ? 'w-44' : 'w-64')
+              )}
+            </StreamingRail>
+          )}
+
+          {genreCollections.map(([genre, genreItems]) => (
+            <StreamingRail
+              key={genre}
+              title={`Because You Watch ${genre}`}
+              subtitle={`${genreItems.length} ${genreItems.length === 1 ? 'title' : 'titles'}`}
+            >
+              {genreItems.slice(0, 14).map((item) =>
+                renderVideoCard(item, mode === 'movies' ? 'w-44' : 'w-64')
+              )}
+            </StreamingRail>
+          ))}
+        </div>
       ) : filteredItems.length === 0 ? (
         <div className="rounded-xl border border-[#1E293B] bg-[#111622] p-10 text-center text-sm text-[#94A3B8]">
           No videos match &ldquo;{search}&rdquo;.
@@ -273,7 +429,7 @@ export const CinemaView: React.FC<CinemaViewProps> = ({
           ))}
         </div>
       ) : (
-        <div className="grid grid-cols-1 gap-5 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
+        <div className="grid grid-cols-2 gap-5 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5">
           {filteredItems.map((item) => renderVideoCard(item))}
         </div>
       )}

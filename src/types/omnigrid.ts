@@ -64,6 +64,11 @@ export interface MediaItem {
   originalStreamPath?: string;
   downloadUrl?: string;
   artworkUrl?: string;
+  backdropUrl?: string;
+  logoUrl?: string;
+  tagline?: string;
+  runtimeMin?: number;
+  cast?: string[];
   subtitleUrl?: string;
   lyricsUrl?: string;
   chaptersUrl?: string;
@@ -74,7 +79,7 @@ export interface MediaItem {
   localLyricsText?: string;
 }
 
-export type HwAccelMode = 'none' | 'nvenc' | 'qsv' | 'vaapi' | 'videotoolbox';
+export type HwAccelMode = 'none' | 'vaapi' | 'amf' | 'nvenc' | 'qsv' | 'videotoolbox';
 export type TranscodeQuality = 'direct' | 'original' | '1080p' | '720p' | '480p';
 
 export interface TranscodingConfig {
@@ -155,17 +160,35 @@ export interface MediaProbeResponse {
   needsTranscode: boolean;
 }
 
+export interface TranscodeTestResponse {
+  platform: string;
+  ffmpegAvailable: boolean;
+  ffmpegPath: string | null;
+  ffmpegVersion: string | null;
+  ffprobeAvailable: boolean;
+  ffprobePath: string | null;
+  driNodes: Array<{ path: string; writable: boolean }>;
+  recommendedHwAccel: HwAccelMode;
+  testedHwAccel: HwAccelMode;
+  encoderOk: boolean;
+  encoderMessage: string;
+}
+
 export interface MetadataRecord {
   cacheKey: string;
   title: string;
   artist?: string;
   album?: string;
   overview?: string;
+  tagline?: string;
+  runtimeMin?: number;
+  cast?: string[];
   year?: string;
   genres?: string[];
   rating?: string;
   posterUrl?: string;
   backdropUrl?: string;
+  logoUrl?: string;
   provider?: string;
   updatedAt: number;
 }
@@ -191,6 +214,7 @@ export interface ServerConfigResponse {
   platform: string;
   homedir: string;
   cwd: string;
+  dataDir?: string;
   configPath: string;
 }
 

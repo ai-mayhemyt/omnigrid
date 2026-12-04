@@ -1,16 +1,24 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Disc3,
   FileText,
   FolderOpen,
+  Maximize2,
   Music2,
   Pause,
   Play,
   RefreshCw,
   Search,
+  Sparkles,
 } from 'lucide-react';
 import { LrcLine, MediaItem } from '../types/omnigrid';
-import { formatBytes, formatDuration, groupMusicByAlbum, parseLrc } from '../utils/format';
+import {
+  formatBytes,
+  formatDuration,
+  getParentFolder,
+  groupMusicByAlbum,
+  parseLrc,
+} from '../utils/format';
 import { MediaArtwork } from './MediaArtwork';
 
 interface MusicViewProps {
@@ -20,12 +28,22 @@ interface MusicViewProps {
   currentTime: number;
   lyricsText: string | null;
   isRefreshingMetadata?: boolean;
+  requestedAlbumKey?: { album: string; artist: string } | null;
+  onClearRequestedAlbum?: () => void;
+  onOpenFullPlayer?: () => void;
   onPlayTrack: (track: MediaItem, queue: MediaItem[]) => void;
   onTogglePlay: () => void;
   onSeekTo: (timeSec: number) => void;
   onAttachLocalLyrics: (trackId: string, text: string) => void;
   onOpenLocalFiles: () => void;
   onRefreshMetadata?: () => void;
+}
+
+export function computeTrackAlbumKey(track: MediaItem): string {
+  const albumName =
+    track.album?.trim() || getParentFolder(track.relativePath || track.filename) || 'Singles';
+  const artistName = track.artist?.trim() || 'Unknown Artist';
+  return `${albumName}::${artistName}`;
 }
 
 export const MusicView: React.FC<MusicViewProps> = ({
@@ -35,6 +53,9 @@ export const MusicView: React.FC<MusicViewProps> = ({
   currentTime,
   lyricsText,
   isRefreshingMetadata = false,
+  requestedAlbumKey = null,
+  onClearRequestedAlbum,
+  onOpenFullPlayer,
   onPlayTrack,
   onTogglePlay,
   onSeekTo,
@@ -43,7 +64,7 @@ export const MusicView: React.FC<MusicViewProps> = ({
   onRefreshMetadata,
 }) => {
   const [search, setSearch] = useState('');
-  const [tab, setTab] = useState<'albums' | 'tracks' | 'lyrics'>('albums');
+  const [tab, setTab] = useState<'albums' | 'tracks' | 'suggestions' | 'lyrics'>('albums');
   const [selectedAlbumKey, setSelectedAlbumKey] = useState<string | null>(null);
   const lrcInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -60,11 +81,86 @@ export const MusicView: React.FC<MusicViewProps> = ({
   }, [tracks, search]);
 
   const albums = useMemo(() => groupMusicByAlbum(filteredTracks), [filteredTracks]);
+  const allAlbums = useMemo(() => groupMusicByAlbum(tracks), [tracks]);
+
+  // Navigate cleanly to an album page when requested externally (e.g., from Full Player, Dock, or Home)
+  useEffect(() => {
+    if (!requestedAlbumKey) return;
+    const reqAlbumLower = requestedAlbumKey.album.toLowerCase();
+    const reqArtistLower = requestedAlbumKey.artist.toLowerCase();
+    const match =
+      allAlbums.find(
+        (a) => a.album.toLowerCase() === reqAlbumLower && a.artist.toLowerCase() === reqArtistLower
+      ) || allAlbums.find((a) => a.album.toLowerCase() === reqAlbumLower);
+
+    setSearch('');
+    setTab('albums');
+    if (match) {
+      setSelectedAlbumKey(`${match.album}::${match.artist}`);
+    } else {
+      setSelectedAlbumKey(`${requestedAlbumKey.album}::${requestedAlbumKey.artist}`);
+    }
+    onClearRequestedAlbum?.();
+  }, [requestedAlbumKey, allAlbums, onClearRequestedAlbum]);
 
   const selectedAlbum = useMemo(() => {
     if (!selectedAlbumKey) return null;
-    return albums.find((a) => `${a.album}::${a.artist}` === selectedAlbumKey) || null;
-  }, [albums, selectedAlbumKey]);
+    return (
+      albums.find(
+        (a) => `${a.album.toLowerCase()}::${a.artist.toLowerCase()}` === selectedAlbumKey.toLowerCase()
+      ) ||
+      allAlbums.find(
+        (a) => `${a.album.toLowerCase()}::${a.artist.toLowerCase()}` === selectedAlbumKey.toLowerCase()
+      ) ||
+      null
+    );
+  }, [albums, allAlbums, selectedAlbumKey]);
+
+  const suggestedAlbums = useMemo(() => {
+    return [...allAlbums]
+      .sort((a, b) => {
+        const aMax = Math.max(...a.tracks.map((t) => Date.parse(t.modifiedAt) || 0));
+        const bMax = Math.max(...b.tracks.map((t) => Date.parse(t.modifiedAt) || 0));
+        return bMax - aMax;
+      })
+      .slice(0, 10);
+  }, [allAlbums]);
+
+  const quickPickTracks = useMemo(() => {
+    const picked: MediaItem[] = [];
+    const seenArtists = new Set<string>();
+    const sorted = [...tracks].sort(
+      (a, b) => (Date.parse(b.modifiedAt) || 0) - (Date.parse(a.modifiedAt) || 0)
+    );
+    for (const t of sorted) {
+      const artistKey = (t.artist || t.album || t.id).toLowerCase();
+      if (!seenArtists.has(artistKey) || picked.length < 8) {
+        seenArtists.add(artistKey);
+        picked.push(t);
+      }
+      if (picked.length >= 12) break;
+    }
+    return picked;
+  }, [tracks]);
+
+  const artistMixes = useMemo(() => {
+    const map = new Map<string, { artist: string; artworkUrl?: string; tracks: MediaItem[] }>();
+    for (const t of tracks) {
+      const artist = t.artist?.trim();
+      if (!artist || artist === 'Unknown Artist') continue;
+      const key = artist.toLowerCase();
+      const existing = map.get(key);
+      if (existing) {
+        existing.tracks.push(t);
+        if (!existing.artworkUrl && t.artworkUrl) existing.artworkUrl = t.artworkUrl;
+      } else {
+        map.set(key, { artist, artworkUrl: t.artworkUrl, tracks: [t] });
+      }
+    }
+    return Array.from(map.values())
+      .sort((a, b) => b.tracks.length - a.tracks.length)
+      .slice(0, 8);
+  }, [tracks]);
 
   const parsedLyrics = useMemo<LrcLine[]>(() => {
     if (!lyricsText) return [];
@@ -88,6 +184,12 @@ export const MusicView: React.FC<MusicViewProps> = ({
     onAttachLocalLyrics(activeTrack.id, text);
   };
 
+  const openAlbumForTrack = (track: MediaItem) => {
+    setSearch('');
+    setTab('albums');
+    setSelectedAlbumKey(computeTrackAlbumKey(track));
+  };
+
   const selectedAlbumYear = selectedAlbum?.tracks.find((t) => t.year)?.year;
   const selectedAlbumGenre = selectedAlbum?.tracks.find((t) => t.genres?.length)?.genres?.[0];
 
@@ -98,12 +200,23 @@ export const MusicView: React.FC<MusicViewProps> = ({
         <div>
           <h1 className="font-display text-2xl font-bold text-[#F1F5F9]">Music Studio</h1>
           <p className="text-xs text-[#94A3B8]">
-            {tracks.length} tracks · Embedded ID3/FLAC cover art, online scrapers & synced `.lrc`
-            lyrics
+            {tracks.length} tracks · Click any cover art to open its Album Page or launch Full-Screen
+            Player
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-3">
+          {activeTrack && onOpenFullPlayer && (
+            <button
+              type="button"
+              onClick={onOpenFullPlayer}
+              className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-[#06B6D4]/40 bg-[#06B6D4]/15 px-3 text-xs font-medium text-[#67E8F9] hover:bg-[#06B6D4]/25 whitespace-nowrap shrink-0"
+            >
+              <Maximize2 size={13} />
+              Full Player
+            </button>
+          )}
+
           {onRefreshMetadata && tracks.length > 0 && (
             <button
               type="button"
@@ -131,7 +244,7 @@ export const MusicView: React.FC<MusicViewProps> = ({
           </div>
 
           <div className="flex items-center gap-1 rounded-lg border border-[#1E293B] bg-[#111622] p-1">
-            {(['albums', 'tracks', 'lyrics'] as const).map((t) => (
+            {(['albums', 'tracks', 'suggestions', 'lyrics'] as const).map((t) => (
               <button
                 key={t}
                 type="button"
@@ -179,32 +292,41 @@ export const MusicView: React.FC<MusicViewProps> = ({
           {albums.map((album) => {
             const key = `${album.album}::${album.artist}`;
             return (
-              <button
-                key={key}
-                type="button"
-                onClick={() => setSelectedAlbumKey(key)}
-                className="group text-left"
-              >
-                <div className="relative overflow-hidden rounded-xl border border-[#1E293B] bg-[#111622]">
-                  <MediaArtwork
-                    src={album.artworkUrl}
-                    alt={album.album}
-                    kind="music"
-                    aspectClass="aspect-square"
-                    className="transition-transform duration-300 group-hover:scale-105"
-                  />
-                  <div className="absolute right-3 bottom-3 flex h-11 w-11 translate-y-2 items-center justify-center rounded-full bg-[#06B6D4] text-[#07090F] opacity-0 shadow-xl transition-all group-hover:translate-y-0 group-hover:opacity-100">
-                    <Play size={18} fill="currentColor" />
+              <div key={key} className="group relative text-left">
+                <button
+                  type="button"
+                  onClick={() => setSelectedAlbumKey(key)}
+                  className="w-full text-left"
+                >
+                  <div className="relative overflow-hidden rounded-xl border border-[#1E293B] bg-[#111622]">
+                    <MediaArtwork
+                      src={album.artworkUrl}
+                      alt={album.album}
+                      kind="music"
+                      aspectClass="aspect-square"
+                      className="transition-transform duration-300 group-hover:scale-105"
+                    />
                   </div>
-                </div>
-                <p className="mt-2.5 truncate text-sm font-semibold text-[#F1F5F9]">
-                  {album.album}
-                </p>
-                <p className="truncate text-xs text-[#94A3B8]">
-                  {album.artist} · {album.tracks.length}{' '}
-                  {album.tracks.length === 1 ? 'track' : 'tracks'}
-                </p>
-              </button>
+                  <p className="mt-2.5 truncate text-sm font-semibold text-[#F1F5F9] group-hover:text-[#06B6D4]">
+                    {album.album}
+                  </p>
+                  <p className="truncate text-xs text-[#94A3B8]">
+                    {album.artist} · {album.tracks.length}{' '}
+                    {album.tracks.length === 1 ? 'track' : 'tracks'}
+                  </p>
+                </button>
+                <button
+                  type="button"
+                  aria-label={`Play ${album.album}`}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onPlayTrack(album.tracks[0], album.tracks);
+                  }}
+                  className="absolute right-3 bottom-14 flex h-11 w-11 translate-y-2 items-center justify-center rounded-full bg-[#06B6D4] text-[#07090F] opacity-0 shadow-xl transition-all group-hover:translate-y-0 group-hover:opacity-100"
+                >
+                  <Play size={18} fill="currentColor" />
+                </button>
+              </div>
             );
           })}
         </div>
@@ -227,7 +349,7 @@ export const MusicView: React.FC<MusicViewProps> = ({
                 src={selectedAlbum.artworkUrl}
                 alt={selectedAlbum.album}
                 kind="music"
-                className="h-40 w-40 shrink-0 rounded-xl shadow-2xl"
+                className="h-44 w-44 shrink-0 rounded-xl shadow-2xl"
               />
               <div className="space-y-2">
                 <button
@@ -250,7 +372,7 @@ export const MusicView: React.FC<MusicViewProps> = ({
                     .filter(Boolean)
                     .join(' · ')}
                 </p>
-                <div className="pt-2">
+                <div className="flex flex-wrap items-center gap-3 pt-2">
                   <button
                     type="button"
                     onClick={() => onPlayTrack(selectedAlbum.tracks[0], selectedAlbum.tracks)}
@@ -259,6 +381,16 @@ export const MusicView: React.FC<MusicViewProps> = ({
                     <Play size={16} fill="currentColor" />
                     Play Album
                   </button>
+                  {onOpenFullPlayer && activeTrack && (
+                    <button
+                      type="button"
+                      onClick={onOpenFullPlayer}
+                      className="inline-flex h-11 items-center gap-2 rounded-full border border-white/15 bg-black/40 px-5 text-sm font-medium text-white backdrop-blur-md hover:bg-white/10 whitespace-nowrap shrink-0"
+                    >
+                      <Maximize2 size={15} />
+                      Full-Screen Player
+                    </button>
+                  )}
                 </div>
               </div>
             </div>
@@ -270,6 +402,7 @@ export const MusicView: React.FC<MusicViewProps> = ({
             isPlaying={isPlaying}
             onPlayTrack={(t) => onPlayTrack(t, selectedAlbum.tracks)}
             onTogglePlay={onTogglePlay}
+            onOpenAlbum={openAlbumForTrack}
           />
         </div>
       ) : tab === 'tracks' ? (
@@ -279,7 +412,142 @@ export const MusicView: React.FC<MusicViewProps> = ({
           isPlaying={isPlaying}
           onPlayTrack={(t) => onPlayTrack(t, filteredTracks)}
           onTogglePlay={onTogglePlay}
+          onOpenAlbum={openAlbumForTrack}
         />
+      ) : tab === 'suggestions' ? (
+        /* Spotify-Style Suggestions Section */
+        <div className="space-y-8">
+          <section className="space-y-4">
+            <div className="flex items-center gap-2">
+              <Sparkles size={16} className="text-[#06B6D4]" />
+              <h2 className="font-display text-lg font-bold text-[#F1F5F9]">
+                Recently Added Albums
+              </h2>
+            </div>
+            <div className="grid grid-cols-2 gap-5 sm:grid-cols-3 lg:grid-cols-5">
+              {suggestedAlbums.map((album) => {
+                const key = `${album.album}::${album.artist}`;
+                return (
+                  <button
+                    key={`sug_${key}`}
+                    type="button"
+                    onClick={() => {
+                      setTab('albums');
+                      setSelectedAlbumKey(key);
+                    }}
+                    className="group text-left"
+                  >
+                    <div className="relative overflow-hidden rounded-xl border border-[#1E293B] bg-[#111622]">
+                      <MediaArtwork
+                        src={album.artworkUrl}
+                        alt={album.album}
+                        kind="music"
+                        aspectClass="aspect-square"
+                        className="transition-transform duration-300 group-hover:scale-105"
+                      />
+                    </div>
+                    <p className="mt-2 truncate text-sm font-semibold text-[#F1F5F9] group-hover:text-[#06B6D4]">
+                      {album.album}
+                    </p>
+                    <p className="truncate text-xs text-[#94A3B8]">{album.artist}</p>
+                  </button>
+                );
+              })}
+            </div>
+          </section>
+
+          <section className="space-y-4">
+            <h2 className="font-display text-lg font-bold text-[#F1F5F9]">Quick Picks For You</h2>
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
+              {quickPickTracks.map((track) => {
+                const isCurrent = activeTrack?.id === track.id;
+                return (
+                  <div
+                    key={`qp_${track.id}`}
+                    className={`flex items-center gap-3 rounded-xl border p-3 transition-colors ${
+                      isCurrent
+                        ? 'border-[#06B6D4] bg-[#06B6D4]/10'
+                        : 'border-[#1E293B] bg-[#111622] hover:border-[#334155]'
+                    }`}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => openAlbumForTrack(track)}
+                      title="Open Album Page"
+                      className="shrink-0"
+                    >
+                      <MediaArtwork
+                        src={track.artworkUrl}
+                        alt={track.title}
+                        kind="music"
+                        className="h-12 w-12 rounded-lg"
+                        iconSize={18}
+                      />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        isCurrent ? onTogglePlay() : onPlayTrack(track, quickPickTracks)
+                      }
+                      className="min-w-0 flex-1 text-left"
+                    >
+                      <p className="truncate text-sm font-semibold text-[#F1F5F9]">{track.title}</p>
+                      <p className="truncate text-xs text-[#94A3B8]">
+                        {track.artist || 'Unknown Artist'} · {track.album || 'Single'}
+                      </p>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        isCurrent ? onTogglePlay() : onPlayTrack(track, quickPickTracks)
+                      }
+                      aria-label={`Play ${track.title}`}
+                      className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-[#06B6D4] text-[#07090F]"
+                    >
+                      {isCurrent && isPlaying ? (
+                        <Pause size={14} fill="currentColor" />
+                      ) : (
+                        <Play size={14} fill="currentColor" />
+                      )}
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          </section>
+
+          {artistMixes.length > 0 && (
+            <section className="space-y-4">
+              <h2 className="font-display text-lg font-bold text-[#F1F5F9]">Artist Mixes</h2>
+              <div className="grid grid-cols-2 gap-4 sm:grid-cols-4">
+                {artistMixes.map((mix) => (
+                  <button
+                    key={mix.artist}
+                    type="button"
+                    onClick={() => onPlayTrack(mix.tracks[0], mix.tracks)}
+                    className="group flex items-center gap-3 rounded-xl border border-[#1E293B] bg-[#111622] p-3 text-left hover:border-[#06B6D4]/60"
+                  >
+                    <MediaArtwork
+                      src={mix.artworkUrl}
+                      alt={mix.artist}
+                      kind="music"
+                      className="h-12 w-12 shrink-0 rounded-full"
+                      iconSize={18}
+                    />
+                    <div className="min-w-0">
+                      <p className="truncate text-sm font-semibold text-[#F1F5F9]">
+                        {mix.artist} Mix
+                      </p>
+                      <p className="font-mono-data text-xs text-[#94A3B8]">
+                        {mix.tracks.length} tracks
+                      </p>
+                    </div>
+                  </button>
+                ))}
+              </div>
+            </section>
+          )}
+        </div>
       ) : (
         /* Synchronized Lyrics Theater */
         <div className="relative overflow-hidden rounded-2xl border border-[#1E293B] bg-[#0B111C] p-6 md:p-8">
@@ -295,12 +563,19 @@ export const MusicView: React.FC<MusicViewProps> = ({
           />
           <div className="relative z-10 grid grid-cols-1 gap-8 lg:grid-cols-12">
             <div className="space-y-4 lg:col-span-4">
-              <MediaArtwork
-                src={activeTrack?.artworkUrl}
-                alt={activeTrack?.title || 'Music Studio'}
-                kind="music"
-                className="rounded-2xl shadow-2xl"
-              />
+              <button
+                type="button"
+                disabled={!activeTrack}
+                onClick={() => activeTrack && openAlbumForTrack(activeTrack)}
+                className="block w-full text-left disabled:cursor-default"
+              >
+                <MediaArtwork
+                  src={activeTrack?.artworkUrl}
+                  alt={activeTrack?.title || 'Music Studio'}
+                  kind="music"
+                  className="rounded-2xl shadow-2xl"
+                />
+              </button>
               <div className="space-y-1">
                 <h2 className="font-display text-xl font-bold text-white">
                   {activeTrack ? activeTrack.title : 'No Track Active'}
@@ -313,7 +588,7 @@ export const MusicView: React.FC<MusicViewProps> = ({
               </div>
 
               {activeTrack && (
-                <div>
+                <div className="space-y-2">
                   <input
                     ref={lrcInputRef}
                     type="file"
@@ -329,6 +604,16 @@ export const MusicView: React.FC<MusicViewProps> = ({
                     <FileText size={14} />
                     Load Sidecar .lrc File
                   </button>
+                  {onOpenFullPlayer && (
+                    <button
+                      type="button"
+                      onClick={onOpenFullPlayer}
+                      className="inline-flex w-full items-center justify-center gap-2 rounded-lg bg-[#06B6D4] px-4 py-2 text-xs font-semibold text-[#07090F] hover:bg-[#22D3EE]"
+                    >
+                      <Maximize2 size={14} />
+                      Open Full-Screen Player
+                    </button>
+                  )}
                 </div>
               )}
             </div>
@@ -402,6 +687,7 @@ interface TrackTableProps {
   isPlaying: boolean;
   onPlayTrack: (track: MediaItem) => void;
   onTogglePlay: () => void;
+  onOpenAlbum?: (track: MediaItem) => void;
 }
 
 const TrackTable: React.FC<TrackTableProps> = ({
@@ -410,6 +696,7 @@ const TrackTable: React.FC<TrackTableProps> = ({
   isPlaying,
   onPlayTrack,
   onTogglePlay,
+  onOpenAlbum,
 }) => {
   return (
     <div className="overflow-hidden rounded-xl border border-[#1E293B] bg-[#111622]/70">
@@ -450,13 +737,23 @@ const TrackTable: React.FC<TrackTableProps> = ({
                 </td>
                 <td className="px-4 py-3">
                   <div className="flex items-center gap-3">
-                    <MediaArtwork
-                      src={track.artworkUrl}
-                      alt={track.title}
-                      kind="music"
-                      className="h-10 w-10 shrink-0 rounded-md"
-                      iconSize={15}
-                    />
+                    <button
+                      type="button"
+                      title="Open Album Page"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onOpenAlbum?.(track);
+                      }}
+                      className="shrink-0 rounded-md ring-0 transition-transform hover:scale-105"
+                    >
+                      <MediaArtwork
+                        src={track.artworkUrl}
+                        alt={track.title}
+                        kind="music"
+                        className="h-10 w-10 shrink-0 rounded-md"
+                        iconSize={15}
+                      />
+                    </button>
                     <span
                       className={`truncate font-medium ${
                         isCurrent ? 'text-[#06B6D4]' : 'text-[#F1F5F9]'
@@ -470,7 +767,20 @@ const TrackTable: React.FC<TrackTableProps> = ({
                   {track.artist || 'Unknown Artist'}
                 </td>
                 <td className="hidden px-4 py-3 text-xs text-[#94A3B8] lg:table-cell">
-                  {track.album || 'Single'}
+                  {onOpenAlbum ? (
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onOpenAlbum(track);
+                      }}
+                      className="hover:text-[#06B6D4] hover:underline"
+                    >
+                      {track.album || 'Single'}
+                    </button>
+                  ) : (
+                    track.album || 'Single'
+                  )}
                 </td>
                 <td className="font-mono-data px-4 py-3 text-right text-xs text-[#94A3B8]">
                   {track.extension.replace('.', '').toUpperCase()} · {formatBytes(track.sizeBytes)}

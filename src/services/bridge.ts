@@ -6,6 +6,7 @@ import {
   CbzPagesResponse,
   EpubChaptersResponse,
   GrabRequest,
+  HwAccelMode,
   MediaItem,
   MediaProbeResponse,
   MetadataRecord,
@@ -16,6 +17,7 @@ import {
   ServerConfigResponse,
   ServerDirectoryConfig,
   TranscodeQuality,
+  TranscodeTestResponse,
   TranscodingConfig,
 } from '../types/omnigrid';
 
@@ -180,17 +182,32 @@ export async function fetchServerConfig(): Promise<ServerConfigResponse> {
 }
 
 export async function saveServerConfig(
-  config: ServerDirectoryConfig
-): Promise<{ ok: boolean; config: ServerDirectoryConfig; catalog: ServerCatalogResponse }> {
+  config: Partial<ServerDirectoryConfig>
+): Promise<{
+  ok: boolean;
+  config: ServerDirectoryConfig;
+  configPath?: string;
+  catalog: ServerCatalogResponse;
+}> {
   const res = await fetch('/api/server/config', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(config),
   });
-  if (!res.ok) throw new Error(`Failed to save server config (${res.status})`);
+  if (!res.ok) {
+    let message = `Failed to save server config (${res.status})`;
+    try {
+      const err = (await res.json()) as { error?: string };
+      if (err.error) message = err.error;
+    } catch {
+      // Keep status message
+    }
+    throw new Error(message);
+  }
   return (await res.json()) as {
     ok: boolean;
     config: ServerDirectoryConfig;
+    configPath?: string;
     catalog: ServerCatalogResponse;
   };
 }
@@ -225,6 +242,12 @@ function hydrateMediaItem(settings: BridgeSettings, item: MediaItem): MediaItem 
       : undefined,
     artworkUrl: item.artworkUrl
       ? buildBridgeMediaProxyUrl(settings.serverUrl, item.artworkUrl)
+      : undefined,
+    backdropUrl: item.backdropUrl
+      ? buildBridgeMediaProxyUrl(settings.serverUrl, item.backdropUrl)
+      : undefined,
+    logoUrl: item.logoUrl
+      ? buildBridgeMediaProxyUrl(settings.serverUrl, item.logoUrl)
       : undefined,
     subtitleUrl: item.subtitleUrl
       ? buildBridgeMediaProxyUrl(settings.serverUrl, item.subtitleUrl)
@@ -376,6 +399,43 @@ export function buildTranscodeUrl(
     params.set('t', String(Math.floor(options.startTimeSec)));
   }
   return `/api/server/transcode?${params.toString()}`;
+}
+
+export function buildHlsTranscodeUrl(
+  item: MediaItem,
+  options?: {
+    quality?: Exclude<TranscodeQuality, 'direct'>;
+    startTimeSec?: number;
+  }
+): string {
+  const params = new URLSearchParams();
+  if (item.streamUrl.startsWith('/api/server/')) {
+    params.set('id', item.id);
+  } else if (item.originalStreamPath) {
+    params.set('bridgePath', item.originalStreamPath);
+  } else {
+    return item.streamUrl;
+  }
+  if (options?.quality) params.set('quality', options.quality);
+  if (options?.startTimeSec && options.startTimeSec > 0) {
+    params.set('t', String(Math.floor(options.startTimeSec)));
+  }
+  return `/api/server/hls/playlist.m3u8?${params.toString()}`;
+}
+
+export async function testTranscodingDiagnostics(params?: {
+  ffmpegPath?: string;
+  ffprobePath?: string;
+  hwAccel?: HwAccelMode;
+}): Promise<TranscodeTestResponse> {
+  const query = new URLSearchParams();
+  if (params?.ffmpegPath?.trim()) query.set('ffmpegPath', params.ffmpegPath.trim());
+  if (params?.ffprobePath?.trim()) query.set('ffprobePath', params.ffprobePath.trim());
+  if (params?.hwAccel) query.set('hwAccel', params.hwAccel);
+  const qs = query.toString();
+  const res = await fetch(`/api/admin/transcoding/test${qs ? `?${qs}` : ''}`);
+  if (!res.ok) throw new Error(`FFmpeg test failed (${res.status})`);
+  return (await res.json()) as TranscodeTestResponse;
 }
 
 export async function fetchAdminOverview(): Promise<AdminOverviewResponse> {

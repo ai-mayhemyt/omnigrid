@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import Hls from 'hls.js';
 import {
   AlertCircle,
   Captions,
@@ -20,7 +21,12 @@ import {
   TranscodeQuality,
   TranscodingConfig,
 } from '../types/omnigrid';
-import { buildTranscodeUrl, identifyMetadata, probeMediaItem } from '../services/bridge';
+import {
+  buildHlsTranscodeUrl,
+  buildTranscodeUrl,
+  identifyMetadata,
+  probeMediaItem,
+} from '../services/bridge';
 import { formatBytes, formatDuration, groupCinemaByFolder } from '../utils/format';
 
 interface VideoTheaterModalProps {
@@ -28,6 +34,7 @@ interface VideoTheaterModalProps {
   playlistItems: MediaItem[];
   progressMap: Record<string, PlaybackProgress>;
   transcodingConfig?: TranscodingConfig;
+  initialQuality?: TranscodeQuality;
   onSelectVideo: (item: MediaItem | null) => void;
   onSaveProgress: (progress: PlaybackProgress) => void;
   onMetadataUpdated?: (itemId: string, patch: Partial<MediaItem>) => void;
@@ -40,6 +47,7 @@ export const VideoTheaterModal: React.FC<VideoTheaterModalProps> = ({
   playlistItems,
   progressMap,
   transcodingConfig,
+  initialQuality,
   onSelectVideo,
   onSaveProgress,
   onMetadataUpdated,
@@ -49,7 +57,7 @@ export const VideoTheaterModal: React.FC<VideoTheaterModalProps> = ({
   const [localSubUrl, setLocalSubUrl] = useState<string | null>(null);
   const [muted, setMuted] = useState(false);
 
-  // FFmpeg Transcode & Probe state
+  // FFmpeg HLS / fMP4 Transcode & Probe state
   const [streamMode, setStreamMode] = useState<TranscodeQuality>('direct');
   const [seekOffsetSec, setSeekOffsetSec] = useState(0);
   const [probeInfo, setProbeInfo] = useState<MediaProbeResponse | null>(null);
@@ -64,6 +72,8 @@ export const VideoTheaterModal: React.FC<VideoTheaterModalProps> = ({
   const [identifyMsg, setIdentifyMsg] = useState<string | null>(null);
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const hlsRef = useRef<Hls | null>(null);
+  const hlsFallbackMp4Ref = useRef(false);
   const subInputRef = useRef<HTMLInputElement | null>(null);
 
   const activeGroup = useMemo(() => {
@@ -72,10 +82,10 @@ export const VideoTheaterModal: React.FC<VideoTheaterModalProps> = ({
     return groups.find((g) => g.items.some((i) => i.id === activeVideo.id)) || null;
   }, [activeVideo, playlistItems]);
 
+  // Always expose Stream Quality / HLS Transcode for server & bridge videos
   const canTranscode = Boolean(
     activeVideo &&
       !activeVideo.isLocal &&
-      transcodingConfig?.enabled !== false &&
       (activeVideo.streamUrl.startsWith('/api/server/') || activeVideo.originalStreamPath)
   );
 
@@ -88,6 +98,7 @@ export const VideoTheaterModal: React.FC<VideoTheaterModalProps> = ({
     setShowIdentify(false);
     setIdentifyMsg(null);
     setSeekOffsetSec(0);
+    hlsFallbackMp4Ref.current = false;
 
     if (!activeVideo) return;
     setIdentifyQuery(activeVideo.title);
@@ -97,13 +108,19 @@ export const VideoTheaterModal: React.FC<VideoTheaterModalProps> = ({
     const resumeSec = saved && saved.positionSec > 5 ? Math.floor(saved.positionSec) : 0;
 
     const ext = activeVideo.extension.toLowerCase();
-    const preferredQuality = transcodingConfig?.defaultQuality || 'direct';
+    const preferredQuality =
+      initialQuality && initialQuality !== 'direct'
+        ? initialQuality
+        : transcodingConfig?.defaultQuality || 'direct';
 
-    if (!activeVideo.isLocal && transcodingConfig?.enabled !== false) {
+    if (!activeVideo.isLocal) {
       if (preferredQuality !== 'direct') {
         setStreamMode(preferredQuality);
         if (resumeSec > 0) setSeekOffsetSec(resumeSec);
-      } else if (INCOMPATIBLE_VIDEO_EXTS.has(ext) && transcodingConfig?.autoTranscodeUnsupported !== false) {
+      } else if (
+        INCOMPATIBLE_VIDEO_EXTS.has(ext) &&
+        transcodingConfig?.autoTranscodeUnsupported !== false
+      ) {
         setStreamMode('720p');
         setAutoFallbackAttempted(true);
         if (resumeSec > 0) setSeekOffsetSec(resumeSec);
@@ -131,7 +148,79 @@ export const VideoTheaterModal: React.FC<VideoTheaterModalProps> = ({
     } else {
       setStreamMode('direct');
     }
-  }, [activeVideo?.id]);
+  }, [activeVideo?.id, initialQuality]);
+
+  const isTranscoding = streamMode !== 'direct' && canTranscode;
+
+  // Bind Direct Play OR HLS (Safari Native + hls.js) / MP4 Transcode stream cleanly to <video>
+  useEffect(() => {
+    const el = videoRef.current;
+    if (!el || !activeVideo) return;
+
+    if (hlsRef.current) {
+      hlsRef.current.destroy();
+      hlsRef.current = null;
+    }
+
+    if (!isTranscoding) {
+      hlsFallbackMp4Ref.current = false;
+      el.src = activeVideo.streamUrl;
+      el.play().catch(() => {});
+      return;
+    }
+
+    const hlsUrl = buildHlsTranscodeUrl(activeVideo, {
+      quality: streamMode as Exclude<TranscodeQuality, 'direct'>,
+      startTimeSec: seekOffsetSec,
+    });
+    const mp4Url = buildTranscodeUrl(activeVideo, {
+      kind: 'video',
+      quality: streamMode as Exclude<TranscodeQuality, 'direct'>,
+      startTimeSec: seekOffsetSec,
+    });
+
+    if (!hlsFallbackMp4Ref.current && el.canPlayType('application/vnd.apple.mpegurl')) {
+      // Native Safari / iPadOS / iOS HLS playback
+      el.src = hlsUrl;
+      el.play().catch(() => {});
+    } else if (!hlsFallbackMp4Ref.current && Hls.isSupported()) {
+      const hls = new Hls({
+        enableWorker: true,
+        lowLatencyMode: false,
+      });
+      hlsRef.current = hls;
+      hls.loadSource(hlsUrl);
+      hls.attachMedia(el);
+      hls.on(Hls.Events.MANIFEST_PARSED, () => {
+        el.play().catch(() => {});
+      });
+      hls.on(Hls.Events.ERROR, (_event, data) => {
+        if (data.fatal) {
+          hls.destroy();
+          hlsRef.current = null;
+          if (!hlsFallbackMp4Ref.current) {
+            hlsFallbackMp4Ref.current = true;
+            el.src = mp4Url;
+            el.play().catch(() => {});
+          } else {
+            setPlaybackError(
+              'FFmpeg transcode failed. Run "Test FFmpeg & AMD 3000G" in Admin Dashboard → Transcoding.'
+            );
+          }
+        }
+      });
+    } else {
+      el.src = mp4Url;
+      el.play().catch(() => {});
+    }
+
+    return () => {
+      if (hlsRef.current) {
+        hlsRef.current.destroy();
+        hlsRef.current = null;
+      }
+    };
+  }, [activeVideo?.id, activeVideo?.streamUrl, isTranscoding, streamMode, seekOffsetSec]);
 
   // Restore position on direct play metadata load
   useEffect(() => {
@@ -196,15 +285,6 @@ export const VideoTheaterModal: React.FC<VideoTheaterModalProps> = ({
 
   if (!activeVideo) return null;
 
-  const isTranscoding = streamMode !== 'direct' && canTranscode;
-  const activeVideoSrc = isTranscoding
-    ? buildTranscodeUrl(activeVideo, {
-        kind: 'video',
-        quality: streamMode as Exclude<TranscodeQuality, 'direct'>,
-        startTimeSec: seekOffsetSec,
-      })
-    : activeVideo.streamUrl;
-
   const activeTrackUrl = localSubUrl || activeVideo.subtitleUrl;
 
   const handleTimeUpdate = () => {
@@ -238,9 +318,20 @@ export const VideoTheaterModal: React.FC<VideoTheaterModalProps> = ({
       setStreamMode('720p');
       return;
     }
+    if (isTranscoding && !hlsFallbackMp4Ref.current && videoRef.current) {
+      hlsFallbackMp4Ref.current = true;
+      setPlaybackError(null);
+      videoRef.current.src = buildTranscodeUrl(activeVideo, {
+        kind: 'video',
+        quality: streamMode as Exclude<TranscodeQuality, 'direct'>,
+        startTimeSec: seekOffsetSec,
+      });
+      videoRef.current.play().catch(() => {});
+      return;
+    }
     setPlaybackError(
       isTranscoding
-        ? 'FFmpeg transcode failed. Verify FFmpeg is installed on your host in Admin Dashboard → Transcoding.'
+        ? 'FFmpeg transcode failed. Verify FFmpeg & AMD 3000G VAAPI/CPU setup in Admin Dashboard → Transcoding.'
         : 'Browser could not decode this video format directly. Switch Stream Profile to Transcode 720p or download.'
     );
   };
@@ -267,15 +358,26 @@ export const VideoTheaterModal: React.FC<VideoTheaterModalProps> = ({
         searchQuery: identifyQuery.trim(),
       });
       if (res.record) {
+        const ts = Date.now();
+        const isServer = activeVideo.streamUrl.startsWith('/api/server/');
         onMetadataUpdated?.(activeVideo.id, {
           title: res.record.title || activeVideo.title,
           year: res.record.year || activeVideo.year,
           description: res.record.overview || activeVideo.description,
+          tagline: res.record.tagline || activeVideo.tagline,
+          runtimeMin: res.record.runtimeMin || activeVideo.runtimeMin,
+          cast: res.record.cast || activeVideo.cast,
           genres: res.record.genres || activeVideo.genres,
           rating: res.record.rating || activeVideo.rating,
-          artworkUrl: activeVideo.streamUrl.startsWith('/api/server/')
-            ? `/api/server/artwork?id=${encodeURIComponent(activeVideo.id)}&t=${Date.now()}`
+          artworkUrl: isServer
+            ? `/api/server/artwork?id=${encodeURIComponent(activeVideo.id)}&t=${ts}`
             : res.record.posterUrl || activeVideo.artworkUrl,
+          backdropUrl: isServer
+            ? `/api/server/artwork?id=${encodeURIComponent(activeVideo.id)}&variant=backdrop&t=${ts}`
+            : res.record.backdropUrl || activeVideo.backdropUrl,
+          logoUrl: isServer
+            ? `/api/server/artwork?id=${encodeURIComponent(activeVideo.id)}&variant=logo&t=${ts}`
+            : res.record.logoUrl || activeVideo.logoUrl,
         });
         setIdentifyMsg(`Matched via ${res.record.provider || 'Metadata Provider'}.`);
         setShowIdentify(false);
@@ -317,7 +419,7 @@ export const VideoTheaterModal: React.FC<VideoTheaterModalProps> = ({
             )}
           </div>
           <p className="font-mono-data truncate text-xs text-[#94A3B8]">
-            {isTranscoding ? `Transcoding ${streamMode}` : 'Direct Play'}
+            {isTranscoding ? `HLS Transcoding ${streamMode}` : 'Direct Play'}
             {probeInfo?.videoCodec ? ` · ${probeInfo.videoCodec.toUpperCase()}` : ''}
             {probeInfo?.audioCodec ? `/${probeInfo.audioCodec.toUpperCase()}` : ''}
             {` · ${formatBytes(activeVideo.sizeBytes)}`}
@@ -335,6 +437,7 @@ export const VideoTheaterModal: React.FC<VideoTheaterModalProps> = ({
                   const next = e.target.value as TranscodeQuality;
                   const currentElPos = videoRef.current?.currentTime || 0;
                   const currentAbs = isTranscoding ? seekOffsetSec + currentElPos : currentElPos;
+                  hlsFallbackMp4Ref.current = false;
                   setPlaybackError(null);
                   if (next !== 'direct') {
                     setSeekOffsetSec(Math.floor(currentAbs));
@@ -346,10 +449,10 @@ export const VideoTheaterModal: React.FC<VideoTheaterModalProps> = ({
                 className="h-8 rounded-lg border border-[#1E293B] bg-[#111622] px-2 font-mono-data text-xs text-[#F1F5F9]"
               >
                 <option value="direct">Auto (Direct Play)</option>
-                <option value="1080p">Transcode 1080p</option>
-                <option value="720p">Transcode 720p</option>
-                <option value="480p">Transcode 480p</option>
-                <option value="original">Original Transcode</option>
+                <option value="1080p">Transcode 1080p (HLS)</option>
+                <option value="720p">Transcode 720p (HLS)</option>
+                <option value="480p">Transcode 480p (HLS)</option>
+                <option value="original">Original Transcode (HLS)</option>
               </select>
             </div>
           )}
@@ -508,8 +611,7 @@ export const VideoTheaterModal: React.FC<VideoTheaterModalProps> = ({
 
           <video
             ref={videoRef}
-            key={activeVideoSrc}
-            src={activeVideoSrc}
+            key={activeVideo.id}
             controls
             autoPlay
             playsInline
@@ -537,7 +639,10 @@ export const VideoTheaterModal: React.FC<VideoTheaterModalProps> = ({
                     min={0}
                     max={Math.floor(totalKnownDuration)}
                     value={seekOffsetSec}
-                    onChange={(e) => setSeekOffsetSec(Number(e.target.value))}
+                    onChange={(e) => {
+                      hlsFallbackMp4Ref.current = false;
+                      setSeekOffsetSec(Number(e.target.value));
+                    }}
                     className="h-1 flex-1 cursor-pointer accent-[#38BDF8]"
                     aria-label="Seek transcoded stream position"
                   />

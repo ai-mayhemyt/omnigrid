@@ -1,0 +1,553 @@
+import React, { useEffect, useMemo, useState } from 'react';
+import {
+  ArrowLeft,
+  BookOpen,
+  Cpu,
+  Download,
+  Headphones,
+  Play,
+  RefreshCw,
+  Search,
+  Tv,
+  X,
+} from 'lucide-react';
+import {
+  MediaItem,
+  MediaProbeResponse,
+  PlaybackProgress,
+  TranscodeQuality,
+  TranscodingConfig,
+} from '../types/omnigrid';
+import { identifyMetadata, probeMediaItem } from '../services/bridge';
+import { formatBytes, formatDuration, getParentFolder } from '../utils/format';
+import { MediaArtwork } from './MediaArtwork';
+
+interface MediaDetailModalProps {
+  item: MediaItem | null;
+  allItems: MediaItem[];
+  progressMap: Record<string, PlaybackProgress>;
+  transcodingConfig?: TranscodingConfig;
+  onClose: () => void;
+  onPlayVideo: (item: MediaItem, quality: TranscodeQuality) => void;
+  onOpenBookOrAudio: (item: MediaItem) => void;
+  onSelectSuggestion: (item: MediaItem) => void;
+  onMetadataUpdated?: (itemId: string, patch: Partial<MediaItem>) => void;
+}
+
+export const MediaDetailModal: React.FC<MediaDetailModalProps> = ({
+  item,
+  allItems,
+  progressMap,
+  transcodingConfig,
+  onClose,
+  onPlayVideo,
+  onOpenBookOrAudio,
+  onSelectSuggestion,
+  onMetadataUpdated,
+}) => {
+  const [selectedQuality, setSelectedQuality] = useState<TranscodeQuality>('direct');
+  const [probeInfo, setProbeInfo] = useState<MediaProbeResponse | null>(null);
+  const [logoFailed, setLogoFailed] = useState(false);
+
+  // Identify / Fix Match state
+  const [showIdentify, setShowIdentify] = useState(false);
+  const [identifyQuery, setIdentifyQuery] = useState('');
+  const [identifyYear, setIdentifyYear] = useState('');
+  const [identifying, setIdentifying] = useState(false);
+  const [identifyMsg, setIdentifyMsg] = useState<string | null>(null);
+
+  useEffect(() => {
+    setLogoFailed(false);
+    setShowIdentify(false);
+    setIdentifyMsg(null);
+    setProbeInfo(null);
+
+    if (!item) return;
+    setIdentifyQuery(item.title);
+    setIdentifyYear(item.year ? String(item.year) : '');
+    setSelectedQuality(transcodingConfig?.defaultQuality || 'direct');
+
+    if (item.kind === 'cinema' && !item.isLocal) {
+      let cancelled = false;
+      probeMediaItem(item).then((info) => {
+        if (!cancelled && info) {
+          setProbeInfo(info);
+        }
+      });
+      return () => {
+        cancelled = true;
+      };
+    }
+  }, [item?.id, transcodingConfig?.defaultQuality]);
+
+  useEffect(() => {
+    if (!item) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [item, onClose]);
+
+  const folderEpisodes = useMemo(() => {
+    if (!item || item.kind !== 'cinema') return [];
+    const targetFolder = getParentFolder(item.relativePath || item.filename);
+    if (targetFolder === 'Library Root') return [];
+    return allItems
+      .filter(
+        (other) =>
+          other.kind === 'cinema' &&
+          getParentFolder(other.relativePath || other.filename) === targetFolder
+      )
+      .sort((a, b) => a.title.localeCompare(b.title, undefined, { numeric: true }));
+  }, [item, allItems]);
+
+  const suggestedItems = useMemo(() => {
+    if (!item) return [];
+    const myGenres = new Set((item.genres || []).map((g) => g.toLowerCase()));
+    return allItems
+      .filter((other) => other.id !== item.id && other.kind === item.kind)
+      .map((other) => {
+        let score = 0;
+        if (other.sourceLibrary && other.sourceLibrary === item.sourceLibrary) score += 2;
+        for (const g of other.genres || []) {
+          if (myGenres.has(g.toLowerCase())) score += 3;
+        }
+        if (other.year && item.year && String(other.year) === String(item.year)) score += 1;
+        if (other.artworkUrl) score += 1;
+        return { other, score };
+      })
+      .sort((a, b) => b.score - a.score)
+      .slice(0, 10)
+      .map((entry) => entry.other);
+  }, [item, allItems]);
+
+  if (!item) return null;
+
+  const isVideo = item.kind === 'cinema';
+  const isAudiobook = item.kind === 'audiobook' || item.extension.toLowerCase() === '.m4b';
+  const savedProgress = progressMap[item.id];
+  const hasResume = Boolean(savedProgress && savedProgress.positionSec > 5);
+
+  const heroBackdrop =
+    item.backdropUrl ||
+    item.artworkUrl ||
+    '/src/assets/images/cinema_backdrop_obsidian_1796330621296.jpg';
+
+  const runtimeLabel = item.runtimeMin
+    ? `${item.runtimeMin} min`
+    : probeInfo?.durationSec
+    ? formatDuration(probeInfo.durationSec)
+    : null;
+
+  const handleIdentifySubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!identifyQuery.trim()) return;
+    setIdentifying(true);
+    setIdentifyMsg(null);
+    try {
+      const res = await identifyMetadata({
+        kind: item.kind,
+        sourceLibrary: item.sourceLibrary,
+        title: item.title,
+        year: identifyYear.trim() || item.year,
+        relativePath: item.relativePath,
+        searchQuery: identifyQuery.trim(),
+      });
+      if (res.record) {
+        const ts = Date.now();
+        const isServer = item.streamUrl.startsWith('/api/server/');
+        onMetadataUpdated?.(item.id, {
+          title: res.record.title || item.title,
+          year: res.record.year || item.year,
+          description: res.record.overview || item.description,
+          tagline: res.record.tagline || item.tagline,
+          runtimeMin: res.record.runtimeMin || item.runtimeMin,
+          cast: res.record.cast || item.cast,
+          genres: res.record.genres || item.genres,
+          rating: res.record.rating || item.rating,
+          artworkUrl: isServer
+            ? `/api/server/artwork?id=${encodeURIComponent(item.id)}&t=${ts}`
+            : res.record.posterUrl || item.artworkUrl,
+          backdropUrl: isServer
+            ? `/api/server/artwork?id=${encodeURIComponent(item.id)}&variant=backdrop&t=${ts}`
+            : res.record.backdropUrl || item.backdropUrl,
+          logoUrl: isServer
+            ? `/api/server/artwork?id=${encodeURIComponent(item.id)}&variant=logo&t=${ts}`
+            : res.record.logoUrl || item.logoUrl,
+        });
+        setLogoFailed(false);
+        setIdentifyMsg(`Matched via ${res.record.provider || 'Metadata Provider'}.`);
+        setShowIdentify(false);
+      } else {
+        setIdentifyMsg('No match found. Try a shorter title.');
+      }
+    } catch (err) {
+      setIdentifyMsg(err instanceof Error ? err.message : 'Identify failed.');
+    } finally {
+      setIdentifying(false);
+    }
+  };
+
+  return (
+    <div
+      className="fixed inset-0 z-50 overflow-y-auto bg-[#07090F] text-[#F1F5F9]"
+      role="dialog"
+      aria-modal="true"
+      aria-label={`Details: ${item.title}`}
+    >
+      {/* Full-Bleed Jellyfin Backdrop Hero */}
+      <div className="relative min-h-[420px] w-full overflow-hidden border-b border-[#1E293B] md:min-h-[480px]">
+        <img
+          src={heroBackdrop}
+          alt=""
+          aria-hidden="true"
+          referrerPolicy="no-referrer"
+          className="absolute inset-0 h-full w-full object-cover opacity-45"
+        />
+        <div className="absolute inset-0 bg-gradient-to-r from-[#07090F] via-[#07090F]/82 to-[#07090F]/35" />
+        <div className="absolute inset-0 bg-gradient-to-t from-[#07090F] via-transparent to-[#07090F]/55" />
+
+        {/* Top Bar */}
+        <div className="relative z-10 mx-auto flex max-w-7xl items-center justify-between gap-4 px-5 py-4 lg:px-10">
+          <button
+            type="button"
+            onClick={onClose}
+            className="inline-flex items-center gap-2 rounded-full border border-white/15 bg-black/50 px-4 py-1.5 text-xs font-medium text-white backdrop-blur-md hover:bg-white/10"
+          >
+            <ArrowLeft size={15} />
+            Back to Library
+          </button>
+
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Close Detail Page"
+            className="flex h-9 w-9 items-center justify-center rounded-full border border-white/15 bg-black/50 text-[#CBD5E1] backdrop-blur-md hover:bg-white/10 hover:text-white"
+          >
+            <X size={16} />
+          </button>
+        </div>
+
+        {/* Hero Content */}
+        <div className="relative z-10 mx-auto flex max-w-7xl flex-col gap-7 px-5 pt-4 pb-10 md:flex-row md:items-end lg:px-10">
+          {/* Poster */}
+          <div className="w-40 shrink-0 sm:w-48 md:w-56">
+            <MediaArtwork
+              src={item.artworkUrl}
+              alt={item.title}
+              kind={item.kind}
+              aspectClass={
+                item.sourceLibrary === 'tv' || item.sourceLibrary === 'youtube'
+                  ? 'aspect-video'
+                  : 'aspect-[2/3]'
+              }
+              className="rounded-xl border border-white/15 shadow-2xl"
+              iconSize={40}
+            />
+          </div>
+
+          {/* Info & Primary Actions */}
+          <div className="min-w-0 flex-1 space-y-4">
+            {/* Netflix-Style Logo or Fallback Title */}
+            {item.logoUrl && !logoFailed ? (
+              <img
+                src={item.logoUrl}
+                alt={item.title}
+                referrerPolicy="no-referrer"
+                onError={() => setLogoFailed(true)}
+                className="max-h-24 w-auto max-w-md object-contain object-left drop-shadow-2xl md:max-h-32"
+              />
+            ) : (
+              <h1
+                className="font-display text-3xl font-extrabold tracking-tight text-white md:text-5xl"
+                style={{ textWrap: 'balance' }}
+              >
+                {item.title}
+              </h1>
+            )}
+
+            {/* Metadata Line */}
+            <p className="font-mono-data flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs text-[#CBD5E1] md:text-sm">
+              {[
+                item.year ? String(item.year) : null,
+                runtimeLabel,
+                item.rating ? `★ ${item.rating}` : null,
+                item.genres?.slice(0, 3).join(', ') || null,
+                item.extension.replace('.', '').toUpperCase(),
+                formatBytes(item.sizeBytes),
+              ]
+                .filter(Boolean)
+                .join(' · ')}
+            </p>
+
+            {item.tagline && (
+              <p className="text-sm italic text-[#94A3B8]">&ldquo;{item.tagline}&rdquo;</p>
+            )}
+
+            {item.description ? (
+              <p className="max-w-3xl text-sm leading-relaxed text-[#E2E8F0]">
+                {item.description}
+              </p>
+            ) : (
+              <p className="font-mono-data text-xs text-[#94A3B8]">{item.relativePath}</p>
+            )}
+
+            {item.cast && item.cast.length > 0 && (
+              <p className="text-xs text-[#94A3B8]">
+                <span className="font-semibold text-[#CBD5E1]">Starring:</span>{' '}
+                {item.cast.join(', ')}
+              </p>
+            )}
+
+            {/* Primary Controls */}
+            <div className="flex flex-wrap items-center gap-3 pt-2">
+              <button
+                type="button"
+                onClick={() => {
+                  if (isVideo) onPlayVideo(item, selectedQuality);
+                  else onOpenBookOrAudio(item);
+                }}
+                className="inline-flex h-11 items-center gap-2 rounded-lg bg-white px-6 text-sm font-semibold text-[#07090F] transition-transform hover:scale-[1.02] hover:bg-[#E2E8F0] whitespace-nowrap shrink-0"
+              >
+                {isVideo ? (
+                  <Play size={16} fill="currentColor" />
+                ) : isAudiobook ? (
+                  <Headphones size={16} />
+                ) : (
+                  <BookOpen size={16} />
+                )}
+                {isVideo
+                  ? hasResume
+                    ? `Resume · ${formatDuration(savedProgress!.positionSec)}`
+                    : 'Play'
+                  : isAudiobook
+                  ? 'Listen'
+                  : 'Open Reader'}
+              </button>
+
+              {isVideo && !item.isLocal && (
+                <div className="flex h-11 items-center gap-2 rounded-lg border border-white/15 bg-black/45 px-3 backdrop-blur-md">
+                  <Cpu size={14} className="text-[#38BDF8]" />
+                  <select
+                    aria-label="Stream Quality"
+                    value={selectedQuality}
+                    onChange={(e) => setSelectedQuality(e.target.value as TranscodeQuality)}
+                    className="bg-transparent font-mono-data text-xs text-white focus:outline-none"
+                  >
+                    <option value="direct" className="bg-[#0A0D14]">
+                      Auto (Direct / HLS Fallback)
+                    </option>
+                    <option value="1080p" className="bg-[#0A0D14]">
+                      HLS Transcode 1080p
+                    </option>
+                    <option value="720p" className="bg-[#0A0D14]">
+                      HLS Transcode 720p
+                    </option>
+                    <option value="480p" className="bg-[#0A0D14]">
+                      HLS Transcode 480p
+                    </option>
+                  </select>
+                </div>
+              )}
+
+              {!item.isLocal && (
+                <button
+                  type="button"
+                  onClick={() => setShowIdentify((v) => !v)}
+                  className="inline-flex h-11 items-center gap-1.5 rounded-lg border border-white/15 bg-black/45 px-4 text-xs font-medium text-[#F1F5F9] backdrop-blur-md hover:bg-white/10 whitespace-nowrap shrink-0"
+                >
+                  <Search size={14} />
+                  Identify
+                </button>
+              )}
+
+              {(item.downloadUrl || (!item.isLocal && item.streamUrl)) && (
+                <a
+                  href={item.downloadUrl || item.streamUrl}
+                  download={item.filename}
+                  className="inline-flex h-11 items-center gap-1.5 rounded-lg border border-white/15 bg-black/45 px-4 text-xs font-medium text-[#F1F5F9] backdrop-blur-md hover:bg-white/10 whitespace-nowrap shrink-0"
+                >
+                  <Download size={14} />
+                  Download
+                </a>
+              )}
+            </div>
+
+            {probeInfo?.available && (
+              <p className="font-mono-data text-[11px] text-[#94A3B8]">
+                Media Info ·{' '}
+                {[
+                  probeInfo.videoCodec ? `Video ${probeInfo.videoCodec.toUpperCase()}` : null,
+                  probeInfo.width && probeInfo.height
+                    ? `${probeInfo.width}×${probeInfo.height}`
+                    : null,
+                  probeInfo.audioCodec ? `Audio ${probeInfo.audioCodec.toUpperCase()}` : null,
+                  probeInfo.bitrateKbps ? `${probeInfo.bitrateKbps} kbps` : null,
+                  probeInfo.needsTranscode ? 'Recommended: HLS Transcode 720p' : 'Direct Play Ready',
+                ]
+                  .filter(Boolean)
+                  .join(' · ')}
+              </p>
+            )}
+          </div>
+        </div>
+      </div>
+
+      {/* Inline Identify Bar */}
+      {showIdentify && (
+        <div className="border-b border-[#1E293B] bg-[#0B0F18]">
+          <form
+            onSubmit={handleIdentifySubmit}
+            className="mx-auto flex max-w-7xl flex-wrap items-center gap-3 px-5 py-3.5 lg:px-10"
+          >
+            <span className="text-xs font-medium text-[#94A3B8]">Fix Match / Identify:</span>
+            <input
+              type="text"
+              value={identifyQuery}
+              onChange={(e) => setIdentifyQuery(e.target.value)}
+              placeholder="Exact movie, series, or title name..."
+              className="h-9 min-w-[220px] flex-1 rounded-lg border border-[#1E293B] bg-[#111622] px-3 text-xs text-[#F1F5F9]"
+            />
+            <input
+              type="text"
+              value={identifyYear}
+              onChange={(e) => setIdentifyYear(e.target.value)}
+              placeholder="Year"
+              className="h-9 w-24 rounded-lg border border-[#1E293B] bg-[#111622] px-3 font-mono-data text-xs text-[#F1F5F9]"
+            />
+            <button
+              type="submit"
+              disabled={identifying}
+              className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-[#2563EB] px-4 text-xs font-medium text-white hover:bg-[#1D4ED8] disabled:opacity-50"
+            >
+              <RefreshCw size={12} className={identifying ? 'animate-spin' : ''} />
+              {identifying ? 'Searching...' : 'Search & Apply'}
+            </button>
+            {identifyMsg && <span className="text-xs text-emerald-300">{identifyMsg}</span>}
+          </form>
+        </div>
+      )}
+
+      {/* Body Sections: Episodes / Folder List & More Like This */}
+      <div className="mx-auto max-w-7xl space-y-10 px-5 py-8 lg:px-10">
+        {folderEpisodes.length > 1 && (
+          <section className="space-y-4">
+            <div className="flex items-center gap-2">
+              <Tv size={17} className="text-[#38BDF8]" />
+              <h2 className="font-display text-lg font-bold text-[#F1F5F9]">
+                Episodes &amp; Related Files ({folderEpisodes.length})
+              </h2>
+            </div>
+            <div className="divide-y divide-[#1E293B] overflow-hidden rounded-xl border border-[#1E293B] bg-[#111622]">
+              {folderEpisodes.map((ep, idx) => {
+                const isCurrent = ep.id === item.id;
+                const epProg = progressMap[ep.id];
+                const epPct =
+                  epProg && epProg.durationSec > 0
+                    ? Math.min(100, Math.round((epProg.positionSec / epProg.durationSec) * 100))
+                    : 0;
+
+                return (
+                  <div
+                    key={ep.id}
+                    className={`flex items-center justify-between gap-4 px-4 py-3 ${
+                      isCurrent ? 'bg-[#2563EB]/12' : 'hover:bg-white/[0.03]'
+                    }`}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => onSelectSuggestion(ep)}
+                      className="flex min-w-0 flex-1 items-center gap-4 text-left"
+                    >
+                      <span className="font-mono-data w-6 shrink-0 text-xs text-[#94A3B8]">
+                        {idx + 1}
+                      </span>
+                      <div className="relative h-14 w-24 shrink-0 overflow-hidden rounded-lg border border-[#1E293B] bg-[#0A0D14]">
+                        <MediaArtwork
+                          src={ep.artworkUrl}
+                          alt={ep.title}
+                          kind="cinema"
+                          aspectClass="aspect-video"
+                          iconSize={16}
+                        />
+                        {epPct > 0 && (
+                          <div className="absolute right-0 bottom-0 left-0 h-1 bg-black/60">
+                            <div className="h-full bg-[#2563EB]" style={{ width: `${epPct}%` }} />
+                          </div>
+                        )}
+                      </div>
+                      <div className="min-w-0">
+                        <p
+                          className={`truncate text-sm font-medium ${
+                            isCurrent ? 'text-[#38BDF8]' : 'text-[#F1F5F9]'
+                          }`}
+                        >
+                          {ep.title}
+                        </p>
+                        <p className="font-mono-data truncate text-xs text-[#94A3B8]">
+                          {ep.extension.replace('.', '').toUpperCase()} · {formatBytes(ep.sizeBytes)}
+                        </p>
+                      </div>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => onPlayVideo(ep, selectedQuality)}
+                      className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-[#2563EB] px-3.5 text-xs font-medium text-white hover:bg-[#1D4ED8] whitespace-nowrap shrink-0"
+                    >
+                      <Play size={13} fill="currentColor" />
+                      Play
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          </section>
+        )}
+
+        {suggestedItems.length > 0 && (
+          <section className="space-y-4">
+            <h2 className="font-display text-lg font-bold text-[#F1F5F9]">More Like This</h2>
+            <div className="flex gap-4 overflow-x-auto pb-2">
+              {suggestedItems.map((sug) => {
+                const aspectClass =
+                  sug.sourceLibrary === 'tv' || sug.sourceLibrary === 'youtube'
+                    ? 'aspect-video'
+                    : 'aspect-[2/3]';
+                const widthClass =
+                  sug.sourceLibrary === 'tv' || sug.sourceLibrary === 'youtube' ? 'w-56' : 'w-40';
+                return (
+                  <button
+                    key={sug.id}
+                    type="button"
+                    onClick={() => onSelectSuggestion(sug)}
+                    className={`group ${widthClass} shrink-0 text-left`}
+                  >
+                    <div className="overflow-hidden rounded-xl border border-[#1E293B] bg-[#111622]">
+                      <MediaArtwork
+                        src={sug.artworkUrl}
+                        alt={sug.title}
+                        kind={sug.kind}
+                        aspectClass={aspectClass}
+                        className="transition-transform duration-300 group-hover:scale-105"
+                      />
+                    </div>
+                    <p className="mt-2 truncate text-sm font-medium text-[#F1F5F9] group-hover:text-white">
+                      {sug.title}
+                    </p>
+                    <p className="font-mono-data truncate text-xs text-[#94A3B8]">
+                      {[sug.year ? String(sug.year) : null, sug.rating ? `★ ${sug.rating}` : null]
+                        .filter(Boolean)
+                        .join(' · ') || sug.extension.replace('.', '').toUpperCase()}
+                    </p>
+                  </button>
+                );
+              })}
+            </div>
+          </section>
+        )}
+      </div>
+    </div>
+  );
+};

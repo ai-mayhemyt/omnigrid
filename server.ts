@@ -1026,7 +1026,7 @@ async function startServer() {
     enabled: boolean;
     ffmpegPath: string;
     ffprobePath: string;
-    hwAccel: 'none' | 'nvenc' | 'qsv' | 'vaapi' | 'videotoolbox';
+    hwAccel: 'none' | 'vaapi' | 'amf' | 'nvenc' | 'qsv' | 'videotoolbox';
     defaultQuality: 'direct' | 'original' | '1080p' | '720p' | '480p';
     preset: 'ultrafast' | 'superfast' | 'veryfast' | 'fast' | 'medium';
     audioBitrate: '128k' | '192k' | '256k' | '320k';
@@ -1070,10 +1070,14 @@ async function startServer() {
     artist?: string;
     album?: string;
     overview?: string;
+    tagline?: string;
+    runtimeMin?: number;
+    cast?: string[];
     genres?: string[];
     rating?: string;
     posterUrl?: string;
     backdropUrl?: string;
+    logoUrl?: string;
     provider: string;
     updatedAt: number;
   }
@@ -1098,11 +1102,17 @@ async function startServer() {
     album?: string;
     year?: string | number;
     overview?: string;
+    tagline?: string;
+    runtimeMin?: number;
+    cast?: string[];
     genres?: string[];
     rating?: string;
     artworkPath?: string;
+    backdropPath?: string;
+    logoPath?: string;
     posterUrl?: string;
     backdropUrl?: string;
+    logoUrl?: string;
     subtitlePath?: string;
     lyricsPath?: string;
     extension: string;
@@ -1212,8 +1222,101 @@ async function startServer() {
     },
   ];
 
-  const CONFIG_FILE_PATH = path.resolve(__dirname, 'omnigrid-config.json');
-  const METADATA_CACHE_PATH = path.resolve(__dirname, 'metadata-cache.json');
+  function resolvePersistentDataDir(): string {
+    const candidates = [
+      (process.env.OMNIGRID_DATA_DIR || '').trim(),
+      process.platform === 'win32'
+        ? path.join(
+            process.env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming'),
+            'OmniGrid'
+          )
+        : path.join(os.homedir(), '.omnigrid'),
+      __dirname,
+      path.join(os.tmpdir(), 'omnigrid'),
+    ].filter(Boolean);
+
+    for (const dir of candidates) {
+      try {
+        fs.mkdirSync(dir, { recursive: true });
+        fs.accessSync(dir, fs.constants.W_OK);
+        return dir;
+      } catch {
+        // Try next writable location
+      }
+    }
+    return __dirname;
+  }
+
+  function writeJsonAtomic(filePath: string, data: unknown, backupPath?: string): void {
+    const dir = path.dirname(filePath);
+    fs.mkdirSync(dir, { recursive: true });
+    if (backupPath && fs.existsSync(filePath)) {
+      try {
+        const existingRaw = fs.readFileSync(filePath, 'utf8');
+        JSON.parse(existingRaw);
+        const tmpBak = `${backupPath}.tmp.${process.pid}`;
+        fs.writeFileSync(tmpBak, existingRaw, 'utf8');
+        fs.renameSync(tmpBak, backupPath);
+      } catch {
+        // Ignore invalid existing file when creating backup
+      }
+    }
+    const serialized = JSON.stringify(data, null, 2);
+    const tmpPath = `${filePath}.tmp.${process.pid}.${Date.now()}`;
+    fs.writeFileSync(tmpPath, serialized, 'utf8');
+    fs.renameSync(tmpPath, filePath);
+  }
+
+  const DATA_DIR = resolvePersistentDataDir();
+  const CONFIG_FILE_PATH = path.join(DATA_DIR, 'omnigrid-config.json');
+  const CONFIG_BACKUP_PATH = path.join(DATA_DIR, 'omnigrid-config.json.bak');
+  const METADATA_CACHE_PATH = path.join(DATA_DIR, 'metadata-cache.json');
+
+  function migrateLegacyDataFiles(): void {
+    const legacyConfigCandidates = [
+      path.resolve(__dirname, 'omnigrid-config.json'),
+      path.resolve(process.cwd(), 'omnigrid-config.json'),
+    ];
+    if (!fs.existsSync(CONFIG_FILE_PATH)) {
+      for (const candidate of legacyConfigCandidates) {
+        if (candidate === CONFIG_FILE_PATH || !fs.existsSync(candidate)) continue;
+        try {
+          const raw = fs.readFileSync(candidate, 'utf8');
+          const parsed = JSON.parse(raw) as unknown;
+          if (parsed && typeof parsed === 'object') {
+            writeJsonAtomic(CONFIG_FILE_PATH, parsed, CONFIG_BACKUP_PATH);
+            console.log(`[OmniGrid] Migrated config from ${candidate} to ${CONFIG_FILE_PATH}`);
+            break;
+          }
+        } catch {
+          // Ignore invalid legacy config
+        }
+      }
+    }
+
+    const legacyCacheCandidates = [
+      path.resolve(__dirname, 'metadata-cache.json'),
+      path.resolve(process.cwd(), 'metadata-cache.json'),
+    ];
+    if (!fs.existsSync(METADATA_CACHE_PATH)) {
+      for (const candidate of legacyCacheCandidates) {
+        if (candidate === METADATA_CACHE_PATH || !fs.existsSync(candidate)) continue;
+        try {
+          const raw = fs.readFileSync(candidate, 'utf8');
+          const parsed = JSON.parse(raw) as unknown;
+          if (parsed && typeof parsed === 'object') {
+            writeJsonAtomic(METADATA_CACHE_PATH, parsed);
+            break;
+          }
+        } catch {
+          // Ignore invalid legacy cache
+        }
+      }
+    }
+  }
+  migrateLegacyDataFiles();
+  console.log(`[OmniGrid] Persistent config path: ${CONFIG_FILE_PATH}`);
+
   const serverFileIndex = new Map<string, IndexedServerFile>();
   const activeStreamSessions = new Map<string, ActiveStreamSession>();
   const metadataCache = new Map<string, MetadataRecord>();
@@ -1244,28 +1347,51 @@ async function startServer() {
         for (const [k, v] of metadataCache.entries()) {
           obj[k] = v;
         }
-        fs.writeFileSync(METADATA_CACHE_PATH, JSON.stringify(obj, null, 2), 'utf8');
+        writeJsonAtomic(METADATA_CACHE_PATH, obj);
       } catch {
         // Ignore write error
       }
     }, 800);
   }
 
-  function mergePluginsWithDefaults(savedPlugins?: PluginConfig[]): PluginConfig[] {
+  function isMaskedSecret(value?: string): boolean {
+    if (!value) return false;
+    return /^[•*]+$/.test(value.trim());
+  }
+
+  function mergePluginsWithDefaults(
+    savedPlugins?: PluginConfig[],
+    fallbackPlugins?: PluginConfig[]
+  ): PluginConfig[] {
     const savedMap = new Map((savedPlugins || []).map((p) => [p.id, p]));
+    const fallbackMap = new Map((fallbackPlugins || []).map((p) => [p.id, p]));
     const merged: PluginConfig[] = DEFAULT_PLUGINS.map((def) => {
       const existing = savedMap.get(def.id);
-      if (!existing) return { ...def };
+      const fallback = fallbackMap.get(def.id);
+      if (!existing) {
+        return fallback ? { ...def, ...fallback } : { ...def };
+      }
+      const resolvedApiKey =
+        existing.apiKey !== undefined && !isMaskedSecret(existing.apiKey)
+          ? existing.apiKey
+          : fallback?.apiKey !== undefined
+            ? fallback.apiKey
+            : def.apiKey;
       return {
         ...def,
         enabled: typeof existing.enabled === 'boolean' ? existing.enabled : def.enabled,
-        apiKey: existing.apiKey !== undefined ? existing.apiKey : def.apiKey,
-        endpointUrl: existing.endpointUrl || def.endpointUrl,
+        apiKey: resolvedApiKey,
+        endpointUrl: existing.endpointUrl || fallback?.endpointUrl || def.endpointUrl,
       };
     });
     for (const p of savedPlugins || []) {
       if (!merged.some((m) => m.id === p.id)) {
-        merged.push(p);
+        const fallback = fallbackMap.get(p.id);
+        merged.push({
+          ...p,
+          apiKey:
+            p.apiKey !== undefined && !isMaskedSecret(p.apiKey) ? p.apiKey : fallback?.apiKey,
+        });
       }
     }
     return merged;
@@ -1289,60 +1415,107 @@ async function startServer() {
     };
   }
 
+  function readParsedConfigFile(filePath: string): Partial<ServerDirectoryConfig> | null {
+    try {
+      if (!fs.existsSync(filePath)) return null;
+      const raw = fs.readFileSync(filePath, 'utf8');
+      if (!raw.trim()) return null;
+      const parsed = JSON.parse(raw) as unknown;
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+      return parsed as Partial<ServerDirectoryConfig>;
+    } catch {
+      return null;
+    }
+  }
+
   function loadServerConfig(): ServerDirectoryConfig {
     const defaults = getDefaultServerConfig();
-    try {
-      if (fs.existsSync(CONFIG_FILE_PATH)) {
-        const raw = fs.readFileSync(CONFIG_FILE_PATH, 'utf8');
-        const parsed = JSON.parse(raw) as Partial<ServerDirectoryConfig>;
-        return {
-          moviesDir: String(parsed.moviesDir ?? defaults.moviesDir).trim(),
-          tvDir: String(parsed.tvDir ?? defaults.tvDir).trim(),
-          youtubeDir: String(parsed.youtubeDir ?? defaults.youtubeDir).trim(),
-          musicDir: String(parsed.musicDir ?? defaults.musicDir).trim(),
-          comicsDir: String(parsed.comicsDir ?? defaults.comicsDir).trim(),
-          booksDir: String(parsed.booksDir ?? defaults.booksDir).trim(),
-          audiobooksDir: String(parsed.audiobooksDir ?? defaults.audiobooksDir).trim(),
-          liveTvM3uUrl: String(parsed.liveTvM3uUrl ?? defaults.liveTvM3uUrl).trim(),
-          liveTvEpgUrl: String(parsed.liveTvEpgUrl ?? defaults.liveTvEpgUrl).trim(),
-          bridgeUrl: String(parsed.bridgeUrl ?? defaults.bridgeUrl ?? '').trim(),
-          bridgeToken: String(parsed.bridgeToken ?? defaults.bridgeToken ?? '').trim(),
-          transcoding: {
-            ...DEFAULT_TRANSCODING_CONFIG,
-            ...(parsed.transcoding || {}),
-          },
-          plugins: mergePluginsWithDefaults(parsed.plugins),
-        };
-      }
-    } catch {
-      // Fall back to defaults
+    const parsed =
+      readParsedConfigFile(CONFIG_FILE_PATH) ?? readParsedConfigFile(CONFIG_BACKUP_PATH);
+    if (!parsed) {
+      return defaults;
     }
-    return defaults;
+    return {
+      moviesDir:
+        parsed.moviesDir !== undefined ? String(parsed.moviesDir).trim() : defaults.moviesDir,
+      tvDir: parsed.tvDir !== undefined ? String(parsed.tvDir).trim() : defaults.tvDir,
+      youtubeDir:
+        parsed.youtubeDir !== undefined ? String(parsed.youtubeDir).trim() : defaults.youtubeDir,
+      musicDir:
+        parsed.musicDir !== undefined ? String(parsed.musicDir).trim() : defaults.musicDir,
+      comicsDir:
+        parsed.comicsDir !== undefined ? String(parsed.comicsDir).trim() : defaults.comicsDir,
+      booksDir:
+        parsed.booksDir !== undefined ? String(parsed.booksDir).trim() : defaults.booksDir,
+      audiobooksDir:
+        parsed.audiobooksDir !== undefined
+          ? String(parsed.audiobooksDir).trim()
+          : defaults.audiobooksDir,
+      liveTvM3uUrl:
+        parsed.liveTvM3uUrl !== undefined
+          ? String(parsed.liveTvM3uUrl).trim()
+          : defaults.liveTvM3uUrl,
+      liveTvEpgUrl:
+        parsed.liveTvEpgUrl !== undefined
+          ? String(parsed.liveTvEpgUrl).trim()
+          : defaults.liveTvEpgUrl,
+      bridgeUrl:
+        parsed.bridgeUrl !== undefined
+          ? String(parsed.bridgeUrl).trim()
+          : defaults.bridgeUrl || '',
+      bridgeToken:
+        parsed.bridgeToken !== undefined
+          ? String(parsed.bridgeToken).trim()
+          : defaults.bridgeToken || '',
+      transcoding: {
+        ...DEFAULT_TRANSCODING_CONFIG,
+        ...(parsed.transcoding || {}),
+      },
+      plugins: mergePluginsWithDefaults(parsed.plugins),
+    };
   }
 
   function saveServerConfig(next: Partial<ServerDirectoryConfig>): ServerDirectoryConfig {
     const current = loadServerConfig();
+    const pickStr = (incoming: unknown, fallback: string) =>
+      incoming !== undefined ? String(incoming).trim() : fallback;
     const merged: ServerDirectoryConfig = {
-      moviesDir: String(next.moviesDir ?? current.moviesDir).trim(),
-      tvDir: String(next.tvDir ?? current.tvDir).trim(),
-      youtubeDir: String(next.youtubeDir ?? current.youtubeDir).trim(),
-      musicDir: String(next.musicDir ?? current.musicDir).trim(),
-      comicsDir: String(next.comicsDir ?? current.comicsDir).trim(),
-      booksDir: String(next.booksDir ?? current.booksDir).trim(),
-      audiobooksDir: String(next.audiobooksDir ?? current.audiobooksDir).trim(),
-      liveTvM3uUrl: String(next.liveTvM3uUrl ?? current.liveTvM3uUrl).trim(),
-      liveTvEpgUrl: String(next.liveTvEpgUrl ?? current.liveTvEpgUrl).trim(),
+      moviesDir: pickStr(next.moviesDir, current.moviesDir),
+      tvDir: pickStr(next.tvDir, current.tvDir),
+      youtubeDir: pickStr(next.youtubeDir, current.youtubeDir),
+      musicDir: pickStr(next.musicDir, current.musicDir),
+      comicsDir: pickStr(next.comicsDir, current.comicsDir),
+      booksDir: pickStr(next.booksDir, current.booksDir),
+      audiobooksDir: pickStr(next.audiobooksDir, current.audiobooksDir),
+      liveTvM3uUrl: pickStr(next.liveTvM3uUrl, current.liveTvM3uUrl),
+      liveTvEpgUrl: pickStr(next.liveTvEpgUrl, current.liveTvEpgUrl),
       bridgeUrl:
         next.bridgeUrl !== undefined ? String(next.bridgeUrl).trim() : current.bridgeUrl,
       bridgeToken:
-        next.bridgeToken !== undefined ? String(next.bridgeToken).trim() : current.bridgeToken,
+        next.bridgeToken !== undefined && !isMaskedSecret(next.bridgeToken)
+          ? String(next.bridgeToken).trim()
+          : current.bridgeToken,
       transcoding: next.transcoding
         ? { ...DEFAULT_TRANSCODING_CONFIG, ...current.transcoding, ...next.transcoding }
         : current.transcoding,
-      plugins: next.plugins ? mergePluginsWithDefaults(next.plugins) : current.plugins,
+      plugins: next.plugins
+        ? mergePluginsWithDefaults(next.plugins, current.plugins)
+        : current.plugins,
     };
-    fs.writeFileSync(CONFIG_FILE_PATH, JSON.stringify(merged, null, 2), 'utf8');
+    writeJsonAtomic(CONFIG_FILE_PATH, merged, CONFIG_BACKUP_PATH);
     return merged;
+  }
+
+  function sanitizeServerConfigResponse(full: ServerDirectoryConfig) {
+    const { bridgeToken: _secret, plugins, ...safeConfig } = full;
+    return {
+      ...safeConfig,
+      plugins: (plugins || []).map((p) => ({
+        ...p,
+        apiKey: p.apiKey ? '••••••••' : '',
+        hasApiKey: Boolean(p.apiKey),
+      })),
+    };
   }
 
   function isPluginEnabled(config: ServerDirectoryConfig, id: string): PluginConfig | undefined {
@@ -1577,6 +1750,7 @@ async function startServer() {
             if (tmdbRes.ok) {
               const td = (await tmdbRes.json()) as {
                 results?: Array<{
+                  id?: number;
                   name?: string;
                   overview?: string;
                   poster_path?: string;
@@ -1587,18 +1761,68 @@ async function startServer() {
               };
               const hit = td.results?.[0];
               if (hit) {
+                let logoUrl: string | undefined;
+                let genres: string[] | undefined;
+                let cast: string[] | undefined;
+                let tagline: string | undefined;
+                let runtimeMin: number | undefined;
+                let bestBackdrop = hit.backdrop_path
+                  ? `https://image.tmdb.org/t/p/w1280${hit.backdrop_path}`
+                  : undefined;
+
+                if (hit.id) {
+                  try {
+                    const detRes = await fetch(
+                      `https://api.themoviedb.org/3/tv/${hit.id}?api_key=${encodeURIComponent(tmdbPlugin.apiKey)}&append_to_response=images,credits&include_image_language=en,null`,
+                      { signal: AbortSignal.timeout(5000) }
+                    );
+                    if (detRes.ok) {
+                      const det = (await detRes.json()) as {
+                        tagline?: string;
+                        episode_run_time?: number[];
+                        genres?: Array<{ name?: string }>;
+                        images?: {
+                          logos?: Array<{ file_path?: string; iso_639_1?: string | null }>;
+                          backdrops?: Array<{ file_path?: string }>;
+                        };
+                        credits?: { cast?: Array<{ name?: string }> };
+                      };
+                      const logos = det.images?.logos || [];
+                      const bestLogo =
+                        logos.find((l) => l.file_path?.endsWith('.png') && l.iso_639_1 === 'en') ||
+                        logos.find((l) => l.file_path?.endsWith('.png')) ||
+                        logos[0];
+                      if (bestLogo?.file_path) {
+                        logoUrl = `https://image.tmdb.org/t/p/w500${bestLogo.file_path}`;
+                      }
+                      if (!bestBackdrop && det.images?.backdrops?.[0]?.file_path) {
+                        bestBackdrop = `https://image.tmdb.org/t/p/w1280${det.images.backdrops[0].file_path}`;
+                      }
+                      genres = det.genres?.map((g) => g.name || '').filter(Boolean);
+                      cast = det.credits?.cast?.slice(0, 8).map((c) => c.name || '').filter(Boolean);
+                      tagline = det.tagline || undefined;
+                      runtimeMin = det.episode_run_time?.[0];
+                    }
+                  } catch {
+                    // Keep search hit data
+                  }
+                }
+
                 const record: MetadataRecord = {
                   cacheKey: params.cacheKey,
                   title: params.title,
                   overview: hit.overview || undefined,
+                  tagline,
+                  runtimeMin,
+                  cast,
+                  genres,
                   year: hit.first_air_date ? hit.first_air_date.slice(0, 4) : effectiveYear,
                   rating: hit.vote_average ? hit.vote_average.toFixed(1) : undefined,
                   posterUrl: hit.poster_path
                     ? `https://image.tmdb.org/t/p/w500${hit.poster_path}`
                     : undefined,
-                  backdropUrl: hit.backdrop_path
-                    ? `https://image.tmdb.org/t/p/w1280${hit.backdrop_path}`
-                    : undefined,
+                  backdropUrl: bestBackdrop,
+                  logoUrl,
                   provider: 'TMDB TV',
                   updatedAt: Date.now(),
                 };
@@ -1617,14 +1841,40 @@ async function startServer() {
             );
             if (tvRes.ok) {
               const show = (await tvRes.json()) as {
+                id?: number;
                 name?: string;
                 summary?: string;
                 genres?: string[];
                 premiered?: string;
+                averageRuntime?: number;
                 rating?: { average?: number | null };
                 image?: { medium?: string; original?: string };
               };
               const poster = show.image?.original || show.image?.medium;
+              let backdrop = poster;
+              let logoUrl: string | undefined;
+
+              if (show.id) {
+                try {
+                  const imgRes = await fetch(
+                    `https://api.tvmaze.com/shows/${show.id}/images`,
+                    { signal: AbortSignal.timeout(4000) }
+                  );
+                  if (imgRes.ok) {
+                    const imgs = (await imgRes.json()) as Array<{
+                      type?: string;
+                      resolutions?: { original?: { url?: string } };
+                    }>;
+                    const bg = imgs.find((i) => i.type === 'background')?.resolutions?.original?.url;
+                    const typ = imgs.find((i) => i.type === 'typography')?.resolutions?.original?.url;
+                    if (bg) backdrop = bg;
+                    if (typ) logoUrl = typ;
+                  }
+                } catch {
+                  // Ignore image lookup failure
+                }
+              }
+
               if (poster || show.summary) {
                 const record: MetadataRecord = {
                   cacheKey: params.cacheKey,
@@ -1633,10 +1883,12 @@ async function startServer() {
                     ? show.summary.replace(/<[^>]+>/g, '').trim()
                     : undefined,
                   genres: show.genres,
+                  runtimeMin: show.averageRuntime || undefined,
                   year: show.premiered ? show.premiered.slice(0, 4) : effectiveYear,
                   rating: show.rating?.average ? String(show.rating.average) : undefined,
                   posterUrl: poster,
-                  backdropUrl: poster,
+                  backdropUrl: backdrop,
+                  logoUrl,
                   provider: 'TVMaze',
                   updatedAt: Date.now(),
                 };
@@ -1705,6 +1957,7 @@ async function startServer() {
             if (tmdbRes.ok) {
               const td = (await tmdbRes.json()) as {
                 results?: Array<{
+                  id?: number;
                   title?: string;
                   overview?: string;
                   poster_path?: string;
@@ -1715,18 +1968,68 @@ async function startServer() {
               };
               const hit = td.results?.[0];
               if (hit) {
+                let logoUrl: string | undefined;
+                let genres: string[] | undefined;
+                let cast: string[] | undefined;
+                let tagline: string | undefined;
+                let runtimeMin: number | undefined;
+                let bestBackdrop = hit.backdrop_path
+                  ? `https://image.tmdb.org/t/p/w1280${hit.backdrop_path}`
+                  : undefined;
+
+                if (hit.id) {
+                  try {
+                    const detRes = await fetch(
+                      `https://api.themoviedb.org/3/movie/${hit.id}?api_key=${encodeURIComponent(tmdbPlugin.apiKey)}&append_to_response=images,credits&include_image_language=en,null`,
+                      { signal: AbortSignal.timeout(5000) }
+                    );
+                    if (detRes.ok) {
+                      const det = (await detRes.json()) as {
+                        tagline?: string;
+                        runtime?: number;
+                        genres?: Array<{ name?: string }>;
+                        images?: {
+                          logos?: Array<{ file_path?: string; iso_639_1?: string | null }>;
+                          backdrops?: Array<{ file_path?: string }>;
+                        };
+                        credits?: { cast?: Array<{ name?: string }> };
+                      };
+                      const logos = det.images?.logos || [];
+                      const bestLogo =
+                        logos.find((l) => l.file_path?.endsWith('.png') && l.iso_639_1 === 'en') ||
+                        logos.find((l) => l.file_path?.endsWith('.png')) ||
+                        logos[0];
+                      if (bestLogo?.file_path) {
+                        logoUrl = `https://image.tmdb.org/t/p/w500${bestLogo.file_path}`;
+                      }
+                      if (!bestBackdrop && det.images?.backdrops?.[0]?.file_path) {
+                        bestBackdrop = `https://image.tmdb.org/t/p/w1280${det.images.backdrops[0].file_path}`;
+                      }
+                      genres = det.genres?.map((g) => g.name || '').filter(Boolean);
+                      cast = det.credits?.cast?.slice(0, 8).map((c) => c.name || '').filter(Boolean);
+                      tagline = det.tagline || undefined;
+                      runtimeMin = det.runtime || undefined;
+                    }
+                  } catch {
+                    // Keep search hit data
+                  }
+                }
+
                 const record: MetadataRecord = {
                   cacheKey: params.cacheKey,
                   title: hit.title || cleanTitle,
                   overview: hit.overview || undefined,
+                  tagline,
+                  runtimeMin,
+                  cast,
+                  genres,
                   year: hit.release_date ? hit.release_date.slice(0, 4) : effectiveYear,
                   rating: hit.vote_average ? hit.vote_average.toFixed(1) : undefined,
                   posterUrl: hit.poster_path
                     ? `https://image.tmdb.org/t/p/w500${hit.poster_path}`
                     : undefined,
-                  backdropUrl: hit.backdrop_path
-                    ? `https://image.tmdb.org/t/p/w1280${hit.backdrop_path}`
-                    : undefined,
+                  backdropUrl: bestBackdrop,
+                  logoUrl,
                   provider: 'TMDB',
                   updatedAt: Date.now(),
                 };
@@ -1962,14 +2265,20 @@ async function startServer() {
     if (preferred) candidates.push(preferred);
     candidates.push(binaryName + ext);
     if (process.platform === 'win32') {
+      const localAppData = process.env.LOCALAPPDATA || '';
+      const userProfile = process.env.USERPROFILE || '';
       candidates.push(
         `C:\\ffmpeg\\bin\\${binaryName}.exe`,
-        `C:\\Program Files\\ffmpeg\\bin\\${binaryName}.exe`
+        `C:\\Program Files\\ffmpeg\\bin\\${binaryName}.exe`,
+        `C:\\ProgramData\\chocolatey\\bin\\${binaryName}.exe`,
+        ...(userProfile ? [`${userProfile}\\scoop\\shims\\${binaryName}.exe`] : []),
+        ...(localAppData ? [`${localAppData}\\Microsoft\\WinGet\\Links\\${binaryName}.exe`] : [])
       );
     } else {
       candidates.push(
         `/usr/bin/${binaryName}`,
         `/usr/local/bin/${binaryName}`,
+        `/snap/bin/${binaryName}`,
         `/opt/homebrew/bin/${binaryName}`
       );
     }
@@ -1986,6 +2295,30 @@ async function startServer() {
       }
     }
     return { path: null, version: null };
+  }
+
+  function detectDriRenderNodes(): Array<{ path: string; writable: boolean }> {
+    if (process.platform !== 'linux') return [];
+    const driDir = '/dev/dri';
+    if (!fs.existsSync(driDir)) return [];
+    try {
+      return fs
+        .readdirSync(driDir)
+        .filter((name) => name.startsWith('renderD'))
+        .map((name) => {
+          const full = path.join(driDir, name);
+          let writable = false;
+          try {
+            fs.accessSync(full, fs.constants.R_OK | fs.constants.W_OK);
+            writable = true;
+          } catch {
+            writable = false;
+          }
+          return { path: full, writable };
+        });
+    } catch {
+      return [];
+    }
   }
 
   const VIDEO_EXTS = new Set(['.mp4', '.mkv', '.webm', '.mov', '.m4v', '.avi', '.wmv', '.flv', '.ts', '.mpg', '.mpeg']);
@@ -2023,6 +2356,28 @@ async function startServer() {
       for (const ext of IMAGE_EXTS) {
         const candidate = path.join(dirPath, `${g}${ext}`);
         if (fs.existsSync(candidate)) return candidate;
+      }
+    }
+    return undefined;
+  }
+
+  function findSidecarBackdrop(dirPath: string, baseName: string): string | undefined {
+    const names = [`${baseName}-fanart`, `${baseName}-backdrop`, 'fanart', 'backdrop'];
+    for (const n of names) {
+      for (const ext of IMAGE_EXTS) {
+        const p = path.join(dirPath, `${n}${ext}`);
+        if (fs.existsSync(p)) return p;
+      }
+    }
+    return undefined;
+  }
+
+  function findSidecarLogo(dirPath: string, baseName: string): string | undefined {
+    const names = [`${baseName}-clearlogo`, `${baseName}-logo`, 'clearlogo', 'logo'];
+    for (const n of names) {
+      for (const ext of ['.png', '.webp', '.jpg']) {
+        const p = path.join(dirPath, `${n}${ext}`);
+        if (fs.existsSync(p)) return p;
       }
     }
     return undefined;
@@ -2102,11 +2457,16 @@ async function startServer() {
       album?: string;
       year?: string | number;
       description?: string;
+      tagline?: string;
+      runtimeMin?: number;
+      cast?: string[];
       genres?: string[];
       rating?: string;
       streamUrl: string;
       downloadUrl: string;
       artworkUrl?: string;
+      backdropUrl?: string;
+      logoUrl?: string;
       subtitleUrl?: string;
       lyricsUrl?: string;
       chaptersUrl?: string;
@@ -2178,6 +2538,8 @@ async function startServer() {
 
         const id = makeServerFileId(fullPath, libraryKey);
         const artworkPath = findSidecarArtwork(currentDir, baseName);
+        const backdropPath = kind === 'cinema' ? findSidecarBackdrop(currentDir, baseName) : undefined;
+        const logoPath = kind === 'cinema' ? findSidecarLogo(currentDir, baseName) : undefined;
         const subtitlePath = kind === 'cinema' ? findSidecarSubtitle(currentDir, baseName) : undefined;
         const lyricsPath = kind === 'music' ? findSidecarLyrics(currentDir, baseName) : undefined;
 
@@ -2186,6 +2548,9 @@ async function startServer() {
         let album: string | undefined;
         let year: string | number | undefined;
         let overview: string | undefined;
+        let tagline: string | undefined;
+        let runtimeMin: number | undefined;
+        let cast: string[] | undefined;
         let genres: string[] | undefined;
         let rating: string | undefined;
         let hasEmbeddedCover = false;
@@ -2257,12 +2622,16 @@ async function startServer() {
           if ((!album || album === 'Single') && cachedMeta.album) album = cachedMeta.album;
           if (!year && cachedMeta.year) year = cachedMeta.year;
           if (!overview && cachedMeta.overview) overview = cachedMeta.overview;
+          if (!tagline && cachedMeta.tagline) tagline = cachedMeta.tagline;
+          if (!runtimeMin && cachedMeta.runtimeMin) runtimeMin = cachedMeta.runtimeMin;
+          if (!cast && cachedMeta.cast) cast = cachedMeta.cast;
           if (!genres && cachedMeta.genres) genres = cachedMeta.genres;
           if (!rating && cachedMeta.rating) rating = cachedMeta.rating;
         }
 
         const posterUrl = cachedMeta?.posterUrl;
         const backdropUrl = cachedMeta?.backdropUrl;
+        const logoUrl = cachedMeta?.logoUrl;
 
         serverFileIndex.set(id, {
           id,
@@ -2274,11 +2643,17 @@ async function startServer() {
           album,
           year,
           overview,
+          tagline,
+          runtimeMin,
+          cast,
           genres,
           rating,
           artworkPath,
+          backdropPath,
+          logoPath,
           posterUrl,
           backdropUrl,
+          logoUrl,
           subtitlePath,
           lyricsPath,
           extension: ext,
@@ -2287,6 +2662,14 @@ async function startServer() {
         const resolvedArtworkUrl =
           artworkPath || hasEmbeddedCover || posterUrl
             ? `/api/server/artwork?id=${encodeURIComponent(id)}`
+            : undefined;
+        const resolvedBackdropUrl =
+          backdropPath || backdropUrl
+            ? `/api/server/artwork?id=${encodeURIComponent(id)}&variant=backdrop`
+            : undefined;
+        const resolvedLogoUrl =
+          logoPath || logoUrl
+            ? `/api/server/artwork?id=${encodeURIComponent(id)}&variant=logo`
             : undefined;
 
         items.push({
@@ -2303,11 +2686,16 @@ async function startServer() {
           album: kind === 'music' ? album || 'Single' : undefined,
           year,
           description: overview,
+          tagline,
+          runtimeMin,
+          cast,
           genres,
           rating,
           streamUrl: `/api/server/stream?id=${encodeURIComponent(id)}`,
           downloadUrl: `/api/server/stream?id=${encodeURIComponent(id)}&download=1`,
           artworkUrl: resolvedArtworkUrl,
+          backdropUrl: resolvedBackdropUrl,
+          logoUrl: resolvedLogoUrl,
           subtitleUrl: subtitlePath
             ? `/api/server/subtitle?id=${encodeURIComponent(id)}`
             : undefined,
@@ -2517,32 +2905,54 @@ async function startServer() {
 
   app.get('/api/server/config', (_req: Request, res: Response) => {
     const full = loadServerConfig();
-    const { bridgeToken: _secret, plugins, ...safeConfig } = full;
     res.json({
-      config: {
-        ...safeConfig,
-        plugins: (plugins || []).map((p) => ({
-          ...p,
-          apiKey: p.apiKey ? '••••••••' : '',
-        })),
-      },
+      config: sanitizeServerConfigResponse(full),
       bridgeConfigured: Boolean(full.bridgeUrl && full.bridgeToken),
       platform: process.platform,
       homedir: os.homedir(),
       cwd: process.cwd(),
+      dataDir: DATA_DIR,
       configPath: CONFIG_FILE_PATH,
     });
   });
 
   app.post('/api/server/config', async (req: Request, res: Response) => {
-    const body = (req.body || {}) as Partial<ServerDirectoryConfig>;
-    // Never overwrite existing server-stored secret bridgeToken if omitted
-    const saved = saveServerConfig(body);
+    const body = (req.body || {}) as Record<string, unknown>;
+    const patch: Partial<ServerDirectoryConfig> = {};
+    const stringKeys: Array<
+      | 'moviesDir'
+      | 'tvDir'
+      | 'youtubeDir'
+      | 'musicDir'
+      | 'comicsDir'
+      | 'booksDir'
+      | 'audiobooksDir'
+      | 'liveTvM3uUrl'
+      | 'liveTvEpgUrl'
+      | 'bridgeUrl'
+    > = [
+      'moviesDir',
+      'tvDir',
+      'youtubeDir',
+      'musicDir',
+      'comicsDir',
+      'booksDir',
+      'audiobooksDir',
+      'liveTvM3uUrl',
+      'liveTvEpgUrl',
+      'bridgeUrl',
+    ];
+    for (const key of stringKeys) {
+      if (typeof body[key] === 'string') {
+        patch[key] = body[key] as string;
+      }
+    }
+    const saved = saveServerConfig(patch);
     const catalog = await scanAllServerLibraries(saved);
-    const { bridgeToken: _secret, ...safeConfig } = saved;
     res.json({
       ok: true,
-      config: safeConfig,
+      config: sanitizeServerConfigResponse(saved),
+      configPath: CONFIG_FILE_PATH,
       catalog,
     });
   });
@@ -2790,11 +3200,16 @@ async function startServer() {
       if (tc.hwAccel === 'nvenc') {
         args.push('-c:v', 'h264_nvenc', '-preset', 'p4');
         if (maxHeight) args.push('-vf', `scale=-2:'min(${maxHeight},ih)'`);
+      } else if (tc.hwAccel === 'amf') {
+        args.push('-c:v', 'h264_amf', '-quality', 'balanced');
+        if (maxHeight) args.push('-vf', `scale=-2:'min(${maxHeight},ih)'`);
       } else if (tc.hwAccel === 'qsv') {
         args.push('-c:v', 'h264_qsv', '-preset', 'veryfast');
         if (maxHeight) args.push('-vf', `scale=-2:'min(${maxHeight},ih)'`);
       } else if (tc.hwAccel === 'vaapi') {
-        args.push('-vaapi_device', '/dev/dri/renderD128');
+        const driNodes = detectDriRenderNodes();
+        const driDevice = driNodes.find((n) => n.writable)?.path || driNodes[0]?.path || '/dev/dri/renderD128';
+        args.push('-vaapi_device', driDevice);
         args.push(
           '-vf',
           maxHeight
@@ -2870,11 +3285,366 @@ async function startServer() {
     proc.stdout.pipe(res);
   });
 
+  // HLS Transcoding Engine (Works natively on iOS/iPadOS Safari AND desktop Chrome/Firefox/Edge via hls.js)
+  const HLS_ROOT_DIR = path.join(os.tmpdir(), 'omnigrid-hls');
+  const hlsJobs = new Map<
+    string,
+    {
+      dir: string;
+      proc?: ReturnType<typeof spawn>;
+      lastAccess: number;
+      readyPromise?: Promise<boolean>;
+      sessionId: string;
+    }
+  >();
+
+  function buildHlsEncoderArgs(
+    hwAccel: TranscodingConfig['hwAccel'],
+    preset: string,
+    maxHeight: number,
+    videoBitrate: string,
+    quality: string
+  ): string[] {
+    const out: string[] = [];
+    if (hwAccel === 'nvenc') {
+      out.push('-c:v', 'h264_nvenc', '-preset', 'p4');
+      if (maxHeight) out.push('-vf', `scale=-2:'min(${maxHeight},ih)'`);
+    } else if (hwAccel === 'amf') {
+      out.push('-c:v', 'h264_amf', '-quality', 'balanced');
+      if (maxHeight) out.push('-vf', `scale=-2:'min(${maxHeight},ih)'`);
+    } else if (hwAccel === 'qsv') {
+      out.push('-c:v', 'h264_qsv', '-preset', 'veryfast');
+      if (maxHeight) out.push('-vf', `scale=-2:'min(${maxHeight},ih)'`);
+    } else if (hwAccel === 'vaapi') {
+      const driNodes = detectDriRenderNodes();
+      const driDevice = driNodes.find((n) => n.writable)?.path || driNodes[0]?.path || '/dev/dri/renderD128';
+      out.push('-vaapi_device', driDevice);
+      out.push(
+        '-vf',
+        maxHeight
+          ? `format=nv12,hwupload,scale_vaapi=-2:'min(${maxHeight},ih)'`
+          : 'format=nv12,hwupload',
+        '-c:v',
+        'h264_vaapi'
+      );
+    } else if (hwAccel === 'videotoolbox') {
+      out.push('-c:v', 'h264_videotoolbox');
+      if (maxHeight) out.push('-vf', `scale=-2:'min(${maxHeight},ih)'`);
+    } else {
+      out.push('-c:v', 'libx264', '-preset', preset || 'veryfast', '-crf', '22', '-pix_fmt', 'yuv420p');
+      if (maxHeight) out.push('-vf', `scale=-2:'min(${maxHeight},ih)'`);
+    }
+    if (quality !== 'original') {
+      out.push('-b:v', videoBitrate, '-maxrate', videoBitrate, '-bufsize', videoBitrate);
+    }
+    return out;
+  }
+
+  function cleanupHlsJob(sessionKey: string) {
+    const job = hlsJobs.get(sessionKey);
+    if (!job) return;
+    hlsJobs.delete(sessionKey);
+    activeStreamSessions.delete(job.sessionId);
+    try {
+      if (job.proc && !job.proc.killed) job.proc.kill('SIGKILL');
+    } catch {
+      // Ignore
+    }
+    try {
+      fs.rmSync(job.dir, { recursive: true, force: true });
+    } catch {
+      // Ignore
+    }
+  }
+
+  // Sweep stale HLS jobs every 2 minutes
+  setInterval(() => {
+    const now = Date.now();
+    for (const [key, job] of hlsJobs.entries()) {
+      if (now - job.lastAccess > 10 * 60 * 1000) {
+        cleanupHlsJob(key);
+      }
+    }
+  }, 120 * 1000).unref();
+
+  app.get('/api/server/hls/playlist.m3u8', async (req: Request, res: Response) => {
+    await ensureServerIndexPopulated();
+    const id = String(req.query.id || '').trim();
+    const bridgePath = String(req.query.bridgePath || '').trim();
+    const quality = String(req.query.quality || '720p');
+    const seekSec = Math.max(0, Number(req.query.t || 0) || 0);
+
+    const config = loadServerConfig();
+    const tc = config.transcoding || DEFAULT_TRANSCODING_CONFIG;
+    const ffmpeg = await resolveBinaryPath(tc.ffmpegPath || '', 'ffmpeg');
+    if (!ffmpeg.path) {
+      res.status(503).json({ error: 'FFmpeg binary is not installed or configured on the server.' });
+      return;
+    }
+
+    let inputTarget = '';
+    let title = 'HLS Transcode';
+    const headerArgs: string[] = [];
+
+    if (id) {
+      const entry = serverFileIndex.get(id);
+      if (!entry || !fs.existsSync(entry.filePath)) {
+        res.status(404).json({ error: 'File not found in server library.' });
+        return;
+      }
+      inputTarget = entry.filePath;
+      title = entry.title;
+    } else if (bridgePath && config.bridgeUrl) {
+      inputTarget = isValidHttpUrl(bridgePath)
+        ? bridgePath
+        : `${config.bridgeUrl.replace(/\/+$/, '')}${bridgePath.startsWith('/') ? bridgePath : `/${bridgePath}`}`;
+      title = path.basename(inputTarget.split('?')[0]) || 'Bridge HLS Transcode';
+      if (config.bridgeToken) {
+        headerArgs.push('-headers', `Authorization: Bearer ${config.bridgeToken}\r\n`);
+      }
+    } else {
+      res.status(400).json({ error: 'id or bridgePath is required.' });
+      return;
+    }
+
+    const sessionKey = crypto
+      .createHash('sha1')
+      .update(`${id || bridgePath}::${quality}::${seekSec}::${tc.hwAccel}`)
+      .digest('hex')
+      .slice(0, 16);
+
+    let job = hlsJobs.get(sessionKey);
+    const playlistPath = path.join(HLS_ROOT_DIR, sessionKey, 'index.m3u8');
+
+    if (!job) {
+      const jobDir = path.join(HLS_ROOT_DIR, sessionKey);
+      fs.mkdirSync(jobDir, { recursive: true });
+      const segPattern = path.join(jobDir, 'seg_%04d.ts');
+      const maxHeight = quality === '1080p' ? 1080 : quality === '480p' ? 480 : quality === '720p' ? 720 : 0;
+      const videoBitrate = quality === '1080p' ? '8000k' : quality === '480p' ? '2000k' : '4000k';
+      const sessionId = `hls_${sessionKey}`;
+
+      const launchFfmpeg = (hwMode: TranscodingConfig['hwAccel']) => {
+        const args: string[] = ['-hide_banner', '-loglevel', 'error', ...headerArgs];
+        if (seekSec > 0) args.push('-ss', String(seekSec));
+        args.push('-i', inputTarget);
+        args.push(...buildHlsEncoderArgs(hwMode, tc.preset || 'veryfast', maxHeight, videoBitrate, quality));
+        args.push(
+          '-c:a',
+          'aac',
+          '-ac',
+          '2',
+          '-b:a',
+          tc.audioBitrate || '192k',
+          '-force_key_frames',
+          'expr:gte(t,n_forced*4)',
+          '-f',
+          'hls',
+          '-hls_time',
+          '4',
+          '-hls_list_size',
+          '0',
+          '-hls_playlist_type',
+          'event',
+          '-hls_segment_filename',
+          segPattern,
+          playlistPath
+        );
+        return spawn(ffmpeg.path!, args, { shell: false });
+      };
+
+      const startJob = (hwMode: TranscodingConfig['hwAccel']) => {
+        const proc = launchFfmpeg(hwMode);
+        const currentJob = {
+          dir: jobDir,
+          proc,
+          lastAccess: Date.now(),
+          sessionId,
+          readyPromise: undefined as Promise<boolean> | undefined,
+        };
+
+        activeStreamSessions.set(sessionId, {
+          id: sessionId,
+          title,
+          mode: 'Transcode',
+          quality: `HLS ${quality} (${hwMode === 'none' ? 'CPU' : hwMode.toUpperCase()})`,
+          clientIp: req.ip || 'client',
+          startedAt: Date.now(),
+          kill: () => cleanupHlsJob(sessionKey),
+        });
+
+        currentJob.readyPromise = new Promise<boolean>((resolve) => {
+          let settled = false;
+          let retriedCpu = false;
+
+          const checkReady = () => {
+            if (settled) return;
+            if (fs.existsSync(playlistPath)) {
+              const txt = fs.readFileSync(playlistPath, 'utf8');
+              if (txt.includes('.ts')) {
+                settled = true;
+                resolve(true);
+                return;
+              }
+            }
+          };
+
+          const poll = setInterval(checkReady, 200);
+          const timeout = setTimeout(() => {
+            clearInterval(poll);
+            if (!settled) {
+              settled = true;
+              resolve(fs.existsSync(playlistPath));
+            }
+          }, 12000);
+
+          proc.on('exit', (code) => {
+            if (!settled && code !== 0 && hwMode !== 'none' && !retriedCpu) {
+              retriedCpu = true;
+              clearInterval(poll);
+              clearTimeout(timeout);
+              // Auto-fallback to CPU libx264 if AMD VAAPI/AMF/NVENC init failed
+              const cpuProc = launchFfmpeg('none');
+              currentJob.proc = cpuProc;
+              const cpuPoll = setInterval(() => {
+                if (fs.existsSync(playlistPath) && fs.readFileSync(playlistPath, 'utf8').includes('.ts')) {
+                  clearInterval(cpuPoll);
+                  if (!settled) {
+                    settled = true;
+                    resolve(true);
+                  }
+                }
+              }, 200);
+              setTimeout(() => {
+                clearInterval(cpuPoll);
+                if (!settled) {
+                  settled = true;
+                  resolve(fs.existsSync(playlistPath));
+                }
+              }, 10000);
+            }
+          });
+        });
+
+        hlsJobs.set(sessionKey, currentJob);
+        return currentJob;
+      };
+
+      job = startJob(tc.hwAccel);
+    }
+
+    job.lastAccess = Date.now();
+    await job.readyPromise;
+
+    if (!fs.existsSync(playlistPath)) {
+      res.status(500).json({ error: 'FFmpeg failed to start HLS transcode.' });
+      return;
+    }
+
+    const rawM3u8 = fs.readFileSync(playlistPath, 'utf8');
+    const rewritten = rawM3u8.replace(
+      /^(seg_\d+\.ts)$/gm,
+      `/api/server/hls/${sessionKey}/$1`
+    );
+    res.setHeader('Content-Type', 'application/vnd.apple.mpegurl');
+    res.setHeader('Cache-Control', 'no-store');
+    res.send(rewritten);
+  });
+
+  app.get('/api/server/hls/:sessionKey/:segment', (req: Request, res: Response) => {
+    const sessionKey = String(req.params.sessionKey || '');
+    const segment = String(req.params.segment || '');
+    if (!/^[a-f0-9]{16}$/.test(sessionKey) || !/^seg_\d{4}\.ts$/.test(segment)) {
+      res.status(400).end();
+      return;
+    }
+    const job = hlsJobs.get(sessionKey);
+    if (job) job.lastAccess = Date.now();
+
+    const segPath = path.join(HLS_ROOT_DIR, sessionKey, segment);
+    if (!fs.existsSync(segPath)) {
+      res.status(404).end();
+      return;
+    }
+
+    const stat = fs.statSync(segPath);
+    const total = stat.size;
+    const range = req.headers.range;
+    if (range) {
+      const m = range.match(/bytes=(\d+)-(\d*)/);
+      if (m) {
+        const start = parseInt(m[1], 10);
+        const end = m[2] ? Math.min(parseInt(m[2], 10), total - 1) : total - 1;
+        res.status(206);
+        res.setHeader('Content-Range', `bytes ${start}-${end}/${total}`);
+        res.setHeader('Accept-Ranges', 'bytes');
+        res.setHeader('Content-Length', end - start + 1);
+        res.setHeader('Content-Type', 'video/mp2t');
+        fs.createReadStream(segPath, { start, end }).pipe(res);
+        return;
+      }
+    }
+    res.setHeader('Accept-Ranges', 'bytes');
+    res.setHeader('Content-Length', total);
+    res.setHeader('Content-Type', 'video/mp2t');
+    fs.createReadStream(segPath).pipe(res);
+  });
+
   app.get('/api/server/artwork', async (req: Request, res: Response) => {
     await ensureServerIndexPopulated();
     const id = String(req.query.id || '').trim();
+    const variant = String(req.query.variant || 'poster').trim();
     const entry = serverFileIndex.get(id);
     if (!entry) {
+      res.status(404).end();
+      return;
+    }
+
+    if (variant === 'logo') {
+      if (entry.logoPath && fs.existsSync(entry.logoPath)) {
+        res.setHeader('Content-Type', getMimeType(path.extname(entry.logoPath)));
+        res.setHeader('Cache-Control', 'public, max-age=3600');
+        fs.createReadStream(entry.logoPath).pipe(res);
+        return;
+      }
+      if (entry.logoUrl && isValidHttpUrl(entry.logoUrl)) {
+        try {
+          const upstream = await fetch(entry.logoUrl, { signal: AbortSignal.timeout(5000) });
+          if (upstream.ok) {
+            res.setHeader('Content-Type', upstream.headers.get('content-type') || 'image/png');
+            res.setHeader('Cache-Control', 'public, max-age=86400');
+            res.send(Buffer.from(await upstream.arrayBuffer()));
+            return;
+          }
+        } catch {
+          // Ignore
+        }
+      }
+      res.status(404).end();
+      return;
+    }
+
+    if (variant === 'backdrop') {
+      if (entry.backdropPath && fs.existsSync(entry.backdropPath)) {
+        res.setHeader('Content-Type', getMimeType(path.extname(entry.backdropPath)));
+        res.setHeader('Cache-Control', 'public, max-age=3600');
+        fs.createReadStream(entry.backdropPath).pipe(res);
+        return;
+      }
+      const bgUrl = entry.backdropUrl || entry.posterUrl;
+      if (bgUrl && isValidHttpUrl(bgUrl)) {
+        try {
+          const upstream = await fetch(bgUrl, { signal: AbortSignal.timeout(5000) });
+          if (upstream.ok) {
+            res.setHeader('Content-Type', upstream.headers.get('content-type') || 'image/jpeg');
+            res.setHeader('Cache-Control', 'public, max-age=86400');
+            res.send(Buffer.from(await upstream.arrayBuffer()));
+            return;
+          }
+        } catch {
+          // Ignore
+        }
+      }
       res.status(404).end();
       return;
     }
@@ -3128,6 +3898,93 @@ async function startServer() {
   app.post('/api/admin/transcoding', (req: Request, res: Response) => {
     const saved = saveServerConfig({ transcoding: req.body });
     res.json({ ok: true, transcoding: saved.transcoding });
+  });
+
+  app.get('/api/admin/transcoding/test', async (req: Request, res: Response) => {
+    const config = loadServerConfig();
+    const customFfmpeg = String(req.query.ffmpegPath || config.transcoding?.ffmpegPath || '').trim();
+    const customFfprobe = String(req.query.ffprobePath || config.transcoding?.ffprobePath || '').trim();
+    const hwAccel = (String(req.query.hwAccel || config.transcoding?.hwAccel || 'none') as TranscodingConfig['hwAccel']);
+
+    const [ffmpeg, ffprobe] = await Promise.all([
+      resolveBinaryPath(customFfmpeg, 'ffmpeg'),
+      resolveBinaryPath(customFfprobe, 'ffprobe'),
+    ]);
+    const driNodes = detectDriRenderNodes();
+
+    let encoderOk = false;
+    let encoderMessage = '';
+    let recommendedHwAccel: TranscodingConfig['hwAccel'] = 'none';
+
+    if (ffmpeg.path) {
+      const testEncoder = async (mode: TranscodingConfig['hwAccel']) => {
+        const testArgs: string[] = ['-hide_banner', '-loglevel', 'error', '-f', 'lavfi', '-i', 'color=c=black:s=320x240:d=0.1'];
+        if (mode === 'vaapi') {
+          const dev = driNodes.find((d) => d.writable)?.path || driNodes[0]?.path || '/dev/dri/renderD128';
+          testArgs.unshift('-vaapi_device', dev);
+          testArgs.push('-vf', 'format=nv12,hwupload', '-c:v', 'h264_vaapi');
+        } else if (mode === 'amf') {
+          testArgs.push('-c:v', 'h264_amf');
+        } else if (mode === 'nvenc') {
+          testArgs.push('-c:v', 'h264_nvenc');
+        } else if (mode === 'qsv') {
+          testArgs.push('-c:v', 'h264_qsv');
+        } else if (mode === 'videotoolbox') {
+          testArgs.push('-c:v', 'h264_videotoolbox');
+        } else {
+          testArgs.push('-c:v', 'libx264', '-preset', 'ultrafast');
+        }
+        testArgs.push('-frames:v', '1', '-f', 'null', '-');
+        await execFileAsync(ffmpeg.path!, testArgs, 5000);
+      };
+
+      try {
+        await testEncoder(hwAccel);
+        encoderOk = true;
+        encoderMessage =
+          hwAccel === 'none'
+            ? `Software libx264 verified using ${ffmpeg.path}.`
+            : `Hardware encoder (${hwAccel.toUpperCase()}) verified and ready.`;
+      } catch (err) {
+        encoderOk = false;
+        encoderMessage = err instanceof Error ? err.message : `Encoder ${hwAccel} test failed.`;
+      }
+
+      if (process.platform === 'linux' && driNodes.some((d) => d.writable)) {
+        try {
+          await testEncoder('vaapi');
+          recommendedHwAccel = 'vaapi';
+        } catch {
+          recommendedHwAccel = 'none';
+        }
+      } else if (process.platform === 'win32') {
+        try {
+          await testEncoder('amf');
+          recommendedHwAccel = 'amf';
+        } catch {
+          recommendedHwAccel = 'none';
+        }
+      }
+    } else {
+      encoderMessage =
+        process.platform === 'win32'
+          ? 'FFmpeg not found. Install FFmpeg to C:\\ffmpeg\\bin\\ffmpeg.exe or winget install Gyan.FFmpeg.'
+          : 'FFmpeg not found. Run: sudo apt update && sudo apt install -y ffmpeg';
+    }
+
+    res.json({
+      platform: process.platform,
+      ffmpegAvailable: Boolean(ffmpeg.path),
+      ffmpegPath: ffmpeg.path,
+      ffmpegVersion: ffmpeg.version,
+      ffprobeAvailable: Boolean(ffprobe.path),
+      ffprobePath: ffprobe.path,
+      driNodes,
+      recommendedHwAccel,
+      testedHwAccel: hwAccel,
+      encoderOk,
+      encoderMessage,
+    });
   });
 
   app.post('/api/admin/bridge', (req: Request, res: Response) => {
