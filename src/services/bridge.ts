@@ -1,4 +1,5 @@
 import {
+  AdminOverviewResponse,
   BridgeSettings,
   BridgeVerifyResponse,
   CatalogResponse,
@@ -6,11 +7,16 @@ import {
   EpubChaptersResponse,
   GrabRequest,
   MediaItem,
+  MediaProbeResponse,
+  MetadataRecord,
+  PluginConfig,
   RadioNowPlaying,
   ServerBrowseResponse,
   ServerCatalogResponse,
   ServerConfigResponse,
   ServerDirectoryConfig,
+  TranscodeQuality,
+  TranscodingConfig,
 } from '../types/omnigrid';
 
 export const DEFAULT_BRIDGE_SETTINGS: BridgeSettings = {
@@ -40,10 +46,32 @@ export function normalizeServerUrl(url: string): string {
   return url.trim().replace(/\/+$/, '');
 }
 
+function isLocalhostUrl(url: string): boolean {
+  try {
+    const parsed = new URL(url);
+    return parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost';
+  } catch {
+    return false;
+  }
+}
+
+function shouldRelayFetch(settings: BridgeSettings, targetUrl: string): boolean {
+  if (settings.useRelay) return true;
+  if (typeof window !== 'undefined') {
+    const browserHost = window.location.hostname;
+    const browserIsLocal = browserHost === '127.0.0.1' || browserHost === 'localhost';
+    if (!browserIsLocal && isLocalhostUrl(targetUrl)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function resolveBridgeUrl(serverUrl: string, pathOrUrl: string): string {
   if (!pathOrUrl) return '';
   if (
     pathOrUrl.startsWith('/api/server/') ||
+    pathOrUrl.startsWith('/api/bridge/') ||
     /^https?:\/\//i.test(pathOrUrl) ||
     pathOrUrl.startsWith('blob:') ||
     pathOrUrl.startsWith('data:')
@@ -55,12 +83,31 @@ export function resolveBridgeUrl(serverUrl: string, pathOrUrl: string): string {
   return pathOrUrl.startsWith('/') ? `${base}${pathOrUrl}` : `${base}/${pathOrUrl}`;
 }
 
+export function buildBridgeMediaProxyUrl(serverUrl: string, pathOrUrl: string): string {
+  if (!pathOrUrl) return '';
+  if (
+    pathOrUrl.startsWith('/api/server/') ||
+    pathOrUrl.startsWith('/api/bridge/media') ||
+    pathOrUrl.startsWith('blob:') ||
+    pathOrUrl.startsWith('data:')
+  ) {
+    return pathOrUrl;
+  }
+  const params = new URLSearchParams();
+  params.set('path', pathOrUrl);
+  const cleanServer = normalizeServerUrl(serverUrl);
+  if (cleanServer) {
+    params.set('server', cleanServer);
+  }
+  return `/api/bridge/media?${params.toString()}`;
+}
+
 async function bridgeFetch<T>(
   settings: BridgeSettings,
   pathOrUrl: string,
   init?: RequestInit
 ): Promise<T> {
-  if (pathOrUrl.startsWith('/api/server/')) {
+  if (pathOrUrl.startsWith('/api/server/') || pathOrUrl.startsWith('/api/admin/')) {
     const res = await fetch(pathOrUrl, init);
     if (!res.ok) {
       let msg = `Request failed (${res.status})`;
@@ -88,7 +135,7 @@ async function bridgeFetch<T>(
     headers.Authorization = `Bearer ${settings.token.trim()}`;
   }
 
-  const endpoint = settings.useRelay
+  const endpoint = shouldRelayFetch(settings, targetUrl)
     ? `/api/bridge/relay?target=${encodeURIComponent(targetUrl)}`
     : targetUrl;
 
@@ -109,6 +156,21 @@ async function bridgeFetch<T>(
   }
 
   return (await response.json()) as T;
+}
+
+export async function saveServerBridgeConfig(url: string, token?: string): Promise<void> {
+  try {
+    await fetch('/api/admin/bridge', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        url: normalizeServerUrl(url),
+        ...(token !== undefined && token.trim() ? { token: token.trim() } : {}),
+      }),
+    });
+  } catch {
+    // Non-fatal if server not reachable
+  }
 }
 
 export async function fetchServerConfig(): Promise<ServerConfigResponse> {
@@ -156,11 +218,20 @@ export async function verifyBridge(settings: BridgeSettings): Promise<BridgeVeri
 function hydrateMediaItem(settings: BridgeSettings, item: MediaItem): MediaItem {
   return {
     ...item,
-    streamUrl: resolveBridgeUrl(settings.serverUrl, item.streamUrl),
-    downloadUrl: item.downloadUrl ? resolveBridgeUrl(settings.serverUrl, item.downloadUrl) : undefined,
-    artworkUrl: item.artworkUrl ? resolveBridgeUrl(settings.serverUrl, item.artworkUrl) : undefined,
-    subtitleUrl: item.subtitleUrl ? resolveBridgeUrl(settings.serverUrl, item.subtitleUrl) : undefined,
-    lyricsUrl: item.lyricsUrl ? resolveBridgeUrl(settings.serverUrl, item.lyricsUrl) : undefined,
+    originalStreamPath: item.originalStreamPath || item.streamUrl,
+    streamUrl: buildBridgeMediaProxyUrl(settings.serverUrl, item.streamUrl),
+    downloadUrl: item.downloadUrl
+      ? buildBridgeMediaProxyUrl(settings.serverUrl, item.downloadUrl)
+      : undefined,
+    artworkUrl: item.artworkUrl
+      ? buildBridgeMediaProxyUrl(settings.serverUrl, item.artworkUrl)
+      : undefined,
+    subtitleUrl: item.subtitleUrl
+      ? buildBridgeMediaProxyUrl(settings.serverUrl, item.subtitleUrl)
+      : undefined,
+    lyricsUrl: item.lyricsUrl
+      ? buildBridgeMediaProxyUrl(settings.serverUrl, item.lyricsUrl)
+      : undefined,
     chaptersUrl: item.chaptersUrl ? resolveBridgeUrl(settings.serverUrl, item.chaptersUrl) : undefined,
     pagesUrl: item.pagesUrl ? resolveBridgeUrl(settings.serverUrl, item.pagesUrl) : undefined,
   };
@@ -183,6 +254,172 @@ export async function fetchCatalog(
     books: (raw.books || []).map((i) => hydrateMediaItem(settings, i)),
     radio: raw.radio || [],
   };
+}
+
+export async function enrichMetadataBatch(
+  items: MediaItem[]
+): Promise<Record<string, MetadataRecord>> {
+  if (items.length === 0) return {};
+  try {
+    const res = await fetch('/api/metadata/enrich-batch', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        items: items.slice(0, 60).map((i) => ({
+          id: i.id,
+          kind: i.kind,
+          sourceLibrary: i.sourceLibrary,
+          title: i.title,
+          artist: i.artist,
+          album: i.album,
+          year: i.year,
+          relativePath: i.relativePath,
+        })),
+      }),
+    });
+    if (!res.ok) return {};
+    const data = (await res.json()) as { enriched?: Record<string, MetadataRecord> };
+    return data.enriched || {};
+  } catch {
+    return {};
+  }
+}
+
+export async function refreshAllMetadata(
+  force = false,
+  clear = false
+): Promise<{
+  ok: boolean;
+  refreshed: number;
+  cachedTotal: number;
+  catalog: ServerCatalogResponse;
+}> {
+  const res = await fetch('/api/metadata/refresh', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ force, clear }),
+  });
+  if (!res.ok) throw new Error(`Metadata refresh failed (${res.status})`);
+  return (await res.json()) as {
+    ok: boolean;
+    refreshed: number;
+    cachedTotal: number;
+    catalog: ServerCatalogResponse;
+  };
+}
+
+export async function identifyMetadata(payload: {
+  kind: string;
+  sourceLibrary?: string;
+  title: string;
+  artist?: string;
+  album?: string;
+  year?: string | number;
+  relativePath?: string;
+  searchQuery?: string;
+}): Promise<{
+  ok: boolean;
+  record: MetadataRecord | null;
+  catalog: ServerCatalogResponse;
+}> {
+  const res = await fetch('/api/metadata/identify', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) throw new Error(`Identify metadata failed (${res.status})`);
+  return (await res.json()) as {
+    ok: boolean;
+    record: MetadataRecord | null;
+    catalog: ServerCatalogResponse;
+  };
+}
+
+export async function probeMediaItem(item: MediaItem): Promise<MediaProbeResponse | null> {
+  if (item.isLocal) return null;
+  try {
+    const params = new URLSearchParams();
+    if (item.streamUrl.startsWith('/api/server/')) {
+      params.set('id', item.id);
+    } else if (item.originalStreamPath) {
+      params.set('bridgePath', item.originalStreamPath);
+    } else {
+      return null;
+    }
+    const res = await fetch(`/api/server/probe?${params.toString()}`);
+    if (!res.ok) return null;
+    return (await res.json()) as MediaProbeResponse;
+  } catch {
+    return null;
+  }
+}
+
+export function buildTranscodeUrl(
+  item: MediaItem,
+  options?: {
+    quality?: Exclude<TranscodeQuality, 'direct'>;
+    kind?: 'video' | 'audio';
+    startTimeSec?: number;
+  }
+): string {
+  const params = new URLSearchParams();
+  if (item.streamUrl.startsWith('/api/server/')) {
+    params.set('id', item.id);
+  } else if (item.originalStreamPath) {
+    params.set('bridgePath', item.originalStreamPath);
+  } else {
+    return item.streamUrl;
+  }
+  if (options?.kind) params.set('kind', options.kind);
+  if (options?.quality) params.set('quality', options.quality);
+  if (options?.startTimeSec && options.startTimeSec > 0) {
+    params.set('t', String(Math.floor(options.startTimeSec)));
+  }
+  return `/api/server/transcode?${params.toString()}`;
+}
+
+export async function fetchAdminOverview(): Promise<AdminOverviewResponse> {
+  const res = await fetch('/api/admin/overview');
+  if (!res.ok) throw new Error(`Failed to load Admin Dashboard (${res.status})`);
+  return (await res.json()) as AdminOverviewResponse;
+}
+
+export async function saveTranscodingConfig(
+  transcoding: TranscodingConfig
+): Promise<{ ok: boolean; transcoding: TranscodingConfig }> {
+  const res = await fetch('/api/admin/transcoding', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(transcoding),
+  });
+  if (!res.ok) throw new Error(`Failed to save transcoding settings (${res.status})`);
+  return (await res.json()) as { ok: boolean; transcoding: TranscodingConfig };
+}
+
+export async function savePluginConfig(
+  plugin: Partial<PluginConfig> & { id: string }
+): Promise<{ ok: boolean; plugins: PluginConfig[] }> {
+  const res = await fetch('/api/admin/plugins', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(plugin),
+  });
+  if (!res.ok) throw new Error(`Failed to update plugin (${res.status})`);
+  return (await res.json()) as { ok: boolean; plugins: PluginConfig[] };
+}
+
+export async function deleteCustomPlugin(
+  id: string
+): Promise<{ ok: boolean; plugins: PluginConfig[] }> {
+  const res = await fetch(`/api/admin/plugins/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+  });
+  if (!res.ok) throw new Error(`Failed to delete plugin (${res.status})`);
+  return (await res.json()) as { ok: boolean; plugins: PluginConfig[] };
+}
+
+export async function killActiveSession(id: string): Promise<void> {
+  await fetch(`/api/admin/sessions/${encodeURIComponent(id)}/kill`, { method: 'POST' });
 }
 
 export async function fetchRadioNowPlaying(
@@ -267,10 +504,7 @@ export function buildCbzPageImageUrl(
     const parsed = new URL(resolveBridgeUrl(settings.serverUrl, item.pagesUrl));
     parsed.pathname = parsed.pathname.replace(/\/pages\/?$/, '/page');
     parsed.searchParams.set('page', String(pageIndex));
-    const directUrl = parsed.toString();
-    return settings.useRelay
-      ? `/api/bridge/relay?target=${encodeURIComponent(directUrl)}`
-      : directUrl;
+    return buildBridgeMediaProxyUrl(settings.serverUrl, parsed.toString());
   } catch {
     return '';
   }
@@ -283,14 +517,14 @@ export async function fetchLyricsText(
   if (item.localLyricsText) return item.localLyricsText;
   if (!item.lyricsUrl) return null;
 
-  if (item.lyricsUrl.startsWith('/api/server/')) {
+  if (item.lyricsUrl.startsWith('/api/server/') || item.lyricsUrl.startsWith('/api/bridge/media')) {
     const res = await fetch(item.lyricsUrl);
     if (!res.ok) return null;
     return await res.text();
   }
 
   const targetUrl = resolveBridgeUrl(settings.serverUrl, item.lyricsUrl);
-  const endpoint = settings.useRelay
+  const endpoint = shouldRelayFetch(settings, targetUrl)
     ? `/api/bridge/relay?target=${encodeURIComponent(targetUrl)}`
     : targetUrl;
 

@@ -13,6 +13,7 @@ import {
   RefreshCw,
   Search,
   Settings,
+  Shield,
   Tv,
   X,
   Youtube,
@@ -32,16 +33,21 @@ import {
   ReadingProgress,
   ServerCatalogResponse,
   ServerDirectoryConfig,
+  TranscodingConfig,
   YouTubeChannel,
 } from './types/omnigrid';
 import {
+  buildTranscodeUrl,
   DEFAULT_BRIDGE_SETTINGS,
   DEFAULT_SERVER_CONFIG,
+  enrichMetadataBatch,
   fetchCatalog,
   fetchLyricsText,
   fetchRadioNowPlaying,
   fetchServerCatalog,
   fetchServerConfig,
+  refreshAllMetadata,
+  saveServerBridgeConfig,
   saveServerConfig,
   verifyBridge,
 } from './services/bridge';
@@ -61,6 +67,7 @@ import { RadioView } from './components/RadioView';
 import { LibraryView } from './components/LibraryView';
 import { YouTubeView } from './components/YouTubeView';
 import { RemoteGrabView } from './components/RemoteGrabView';
+import { AdminDashboardView } from './components/AdminDashboardView';
 import { SettingsView } from './components/SettingsView';
 import { PersistentAudioDock } from './components/PersistentAudioDock';
 import { VideoTheaterModal } from './components/VideoTheaterModal';
@@ -147,6 +154,11 @@ export default function App() {
   const [serverPlatform, setServerPlatform] = useState<string>('linux');
   const [serverConfigPath, setServerConfigPath] = useState<string>('omnigrid-config.json');
   const [serverCatalog, setServerCatalog] = useState<ServerCatalogResponse | null>(null);
+  const [transcodingConfig, setTranscodingConfig] = useState<TranscodingConfig | undefined>(undefined);
+  const [bridgeMetadataMap, setBridgeMetadataMap] = useState<
+    Record<string, Partial<MediaItem>>
+  >({});
+  const [isRefreshingMetadata, setIsRefreshingMetadata] = useState(false);
   const [isSavingServerConfig, setIsSavingServerConfig] = useState(false);
   const [serverSaveMessage, setServerSaveMessage] = useState<string | null>(null);
 
@@ -179,6 +191,7 @@ export default function App() {
 
   // Unified Audio Engine State (Music, Live Radio, Audiobooks)
   const audioRef = useRef<HTMLAudioElement | null>(null);
+  const audioTranscodedRef = useRef<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const [audioSession, setAudioSession] = useState<ActiveAudioSession | null>(null);
@@ -224,24 +237,52 @@ export default function App() {
     localStorage.setItem(STORAGE_KEYS.LIVE_TV_PROGRAMS, JSON.stringify(liveTvPrograms));
   }, [liveTvPrograms]);
 
-  const syncBridge = useCallback(async (settingsToUse: BridgeSettings) => {
-    if (!settingsToUse.serverUrl.trim()) return;
-    setIsSyncing(true);
-    setConnectionError(null);
-    try {
-      const verify = await verifyBridge(settingsToUse);
-      setConnectedServer(verify);
-      const cat = await fetchCatalog(settingsToUse, 'all', 250);
-      setCatalog(cat);
-    } catch (err) {
-      setConnectedServer(null);
-      setConnectionError(
-        err instanceof Error ? err.message : 'Unable to connect to MediaGrabber server.'
-      );
-    } finally {
-      setIsSyncing(false);
-    }
+  const applyEnrichmentToBridge = useCallback(async (cat: CatalogResponse) => {
+    const candidates = [...(cat.cinema || []), ...(cat.music || []), ...(cat.books || []), ...(cat.audiobooks || [])];
+    if (candidates.length === 0) return;
+    const enriched = await enrichMetadataBatch(candidates);
+    if (Object.keys(enriched).length === 0) return;
+    setBridgeMetadataMap((prev) => {
+      const next = { ...prev };
+      for (const [id, rec] of Object.entries(enriched)) {
+        next[id] = {
+          title: rec.title,
+          artist: rec.artist,
+          album: rec.album,
+          year: rec.year,
+          description: rec.overview,
+          genres: rec.genres,
+          rating: rec.rating,
+          artworkUrl: rec.posterUrl,
+        };
+      }
+      return next;
+    });
   }, []);
+
+  const syncBridge = useCallback(
+    async (settingsToUse: BridgeSettings) => {
+      if (!settingsToUse.serverUrl.trim()) return;
+      setIsSyncing(true);
+      setConnectionError(null);
+      try {
+        await saveServerBridgeConfig(settingsToUse.serverUrl, settingsToUse.token);
+        const verify = await verifyBridge(settingsToUse);
+        setConnectedServer(verify);
+        const cat = await fetchCatalog(settingsToUse, 'all', 250);
+        setCatalog(cat);
+        applyEnrichmentToBridge(cat);
+      } catch (err) {
+        setConnectedServer(null);
+        setConnectionError(
+          err instanceof Error ? err.message : 'Unable to connect to MediaGrabber server.'
+        );
+      } finally {
+        setIsSyncing(false);
+      }
+    },
+    [applyEnrichmentToBridge]
+  );
 
   const syncLiveTvSources = useCallback(async (m3uUrl: string, epgUrl: string) => {
     const cleanM3u = m3uUrl.trim();
@@ -304,6 +345,15 @@ export default function App() {
         setServerConfig(res.config);
         setServerPlatform(res.platform);
         setServerConfigPath(res.configPath);
+        if (res.config.transcoding) {
+          setTranscodingConfig(res.config.transcoding);
+        }
+        if (res.config.bridgeUrl && !bridgeSettings.serverUrl) {
+          setBridgeSettings((prev) => ({
+            ...prev,
+            serverUrl: res.config.bridgeUrl || prev.serverUrl,
+          }));
+        }
         if (res.config.liveTvM3uUrl || res.config.liveTvEpgUrl) {
           setBridgeSettings((prev) => ({
             ...prev,
@@ -328,6 +378,21 @@ export default function App() {
       syncLiveTvSources(bridgeSettings.liveTvM3uUrl, bridgeSettings.liveTvEpgUrl);
     }
   }, []);
+
+  const handleRefreshAllMetadata = useCallback(async () => {
+    setIsRefreshingMetadata(true);
+    try {
+      const res = await refreshAllMetadata(false, false);
+      setServerCatalog(res.catalog);
+      if (catalog) {
+        await applyEnrichmentToBridge(catalog);
+      }
+    } catch {
+      // Ignore transient error
+    } finally {
+      setIsRefreshingMetadata(false);
+    }
+  }, [applyEnrichmentToBridge, catalog]);
 
   const handleSaveServerConfig = async (next: ServerDirectoryConfig) => {
     setIsSavingServerConfig(true);
@@ -376,15 +441,41 @@ export default function App() {
     connectedServer?.libraries?.youtube ||
     'YouTube';
 
-  const dedupeById = (lists: MediaItem[][]): MediaItem[] => {
-    const map = new Map<string, MediaItem>();
-    for (const list of lists) {
-      for (const item of list) {
-        if (!map.has(item.id)) map.set(item.id, item);
+  const dedupeById = useCallback(
+    (lists: MediaItem[][]): MediaItem[] => {
+      const map = new Map<string, MediaItem>();
+      for (const list of lists) {
+        for (const item of list) {
+          if (!map.has(item.id)) {
+            const patch = bridgeMetadataMap[item.id];
+            if (patch) {
+              map.set(item.id, {
+                ...item,
+                title: patch.title || item.title,
+                artist:
+                  item.artist && item.artist !== 'Unknown Artist' && item.artist !== 'Local Library'
+                    ? item.artist
+                    : patch.artist || item.artist,
+                album:
+                  item.album && item.album !== 'Single' && item.album !== 'Singles'
+                    ? item.album
+                    : patch.album || item.album,
+                year: item.year || patch.year,
+                description: item.description || patch.description,
+                genres: item.genres?.length ? item.genres : patch.genres,
+                rating: item.rating || patch.rating,
+                artworkUrl: item.artworkUrl || patch.artworkUrl,
+              });
+            } else {
+              map.set(item.id, item);
+            }
+          }
+        }
       }
-    }
-    return Array.from(map.values());
-  };
+      return Array.from(map.values());
+    },
+    [bridgeMetadataMap]
+  );
 
   // Merge Server Directories + MediaGrabber catalog + Browser local files
   const cinemaItems = useMemo(
@@ -396,7 +487,7 @@ export default function App() {
         catalog?.cinema || [],
         localItems.filter((i) => i.kind === 'cinema'),
       ]),
-    [serverCatalog, catalog, localItems]
+    [serverCatalog, catalog, localItems, dedupeById]
   );
   const musicItems = useMemo(
     () =>
@@ -405,7 +496,7 @@ export default function App() {
         catalog?.music || [],
         localItems.filter((i) => i.kind === 'music'),
       ]),
-    [serverCatalog, catalog, localItems]
+    [serverCatalog, catalog, localItems, dedupeById]
   );
   const audiobookItems = useMemo(
     () =>
@@ -414,7 +505,7 @@ export default function App() {
         catalog?.audiobooks || [],
         localItems.filter((i) => i.kind === 'audiobook'),
       ]),
-    [serverCatalog, catalog, localItems]
+    [serverCatalog, catalog, localItems, dedupeById]
   );
   const bookItems = useMemo(
     () =>
@@ -424,7 +515,7 @@ export default function App() {
         catalog?.books || [],
         localItems.filter((i) => i.kind === 'book'),
       ]),
-    [serverCatalog, catalog, localItems]
+    [serverCatalog, catalog, localItems, dedupeById]
   );
 
   const serverTotalCount = serverCatalog
@@ -531,7 +622,18 @@ export default function App() {
 
       const el = audioRef.current;
       if (el) {
-        el.src = track.streamUrl;
+        audioTranscodedRef.current = null;
+        const ext = track.extension.toLowerCase();
+        const needsAudioTranscode =
+          !track.isLocal &&
+          transcodingConfig?.enabled !== false &&
+          (ext === '.wma' || ext === '.alac' || ext === '.ape');
+        el.src = needsAudioTranscode
+          ? buildTranscodeUrl(track, { kind: 'audio' })
+          : track.streamUrl;
+        if (needsAudioTranscode) {
+          audioTranscodedRef.current = track.id;
+        }
         el.playbackRate = track.kind === 'audiobook' ? audiobookRate : 1;
         const saved = progressMap[track.id];
         el.onloadedmetadata = () => {
@@ -737,6 +839,7 @@ export default function App() {
     { id: 'books', label: 'Books & Audio', icon: <BookOpen size={18} />, accent: '#8B5CF6' },
     { id: 'radio', label: 'Live Radio', icon: <Radio size={18} />, accent: '#F59E0B' },
     { id: 'grab', label: 'Remote Grab', icon: <DownloadCloud size={18} />, accent: '#2563EB' },
+    { id: 'admin', label: 'Admin Dashboard', icon: <Shield size={18} />, accent: '#10B981' },
     { id: 'settings', label: 'Settings', icon: <Settings size={18} />, accent: '#94A3B8' },
   ];
 
@@ -849,6 +952,22 @@ export default function App() {
           } else {
             setIsAudioPlaying(false);
             updateMediaSessionPlaybackState('paused');
+          }
+        }}
+        onError={() => {
+          const el = audioRef.current;
+          const item = audioSession?.item;
+          if (
+            el &&
+            item &&
+            !item.isLocal &&
+            audioSession?.mode !== 'radio' &&
+            transcodingConfig?.enabled !== false &&
+            audioTranscodedRef.current !== item.id
+          ) {
+            audioTranscodedRef.current = item.id;
+            el.src = buildTranscodeUrl(item, { kind: 'audio' });
+            el.play().catch(() => {});
           }
         }}
       />
@@ -1172,9 +1291,11 @@ export default function App() {
               mode={activePillar}
               items={activePillar === 'movies' ? movieItems : tvShowItems}
               progressMap={progressMap}
+              isRefreshingMetadata={isRefreshingMetadata}
               onSelectVideo={setActiveVideo}
               onOpenLocalFiles={() => fileInputRef.current?.click()}
               onGoToSettings={() => setActivePillar('settings')}
+              onRefreshMetadata={handleRefreshAllMetadata}
             />
           )}
 
@@ -1244,6 +1365,7 @@ export default function App() {
               isPlaying={audioSession?.mode === 'music' && isAudioPlaying}
               currentTime={audioSession?.mode === 'music' ? audioCurrentTime : 0}
               lyricsText={activeLyricsText}
+              isRefreshingMetadata={isRefreshingMetadata}
               onPlayTrack={(track, queue) => startTrack(track, queue)}
               onTogglePlay={toggleAudioPlay}
               onSeekTo={handleSeekAudio}
@@ -1251,6 +1373,7 @@ export default function App() {
                 setLyricsCache((prev) => ({ ...prev, [trackId]: text }))
               }
               onOpenLocalFiles={() => fileInputRef.current?.click()}
+              onRefreshMetadata={handleRefreshAllMetadata}
             />
           )}
 
@@ -1309,6 +1432,14 @@ export default function App() {
             />
           )}
 
+          {activePillar === 'admin' && (
+            <AdminDashboardView
+              onServerCatalogUpdated={(updatedCatalog) => setServerCatalog(updatedCatalog)}
+              onRescanAll={() => syncAllCatalogs(bridgeSettings)}
+              onTranscodingSaved={(tc) => setTranscodingConfig(tc)}
+            />
+          )}
+
           {activePillar === 'settings' && (
             <SettingsView
               settings={bridgeSettings}
@@ -1341,8 +1472,17 @@ export default function App() {
         activeVideo={activeVideo}
         playlistItems={cinemaItems}
         progressMap={progressMap}
+        transcodingConfig={transcodingConfig}
         onSelectVideo={setActiveVideo}
         onSaveProgress={handleSaveProgress}
+        onMetadataUpdated={(itemId, patch) => {
+          setActiveVideo((prev) => (prev && prev.id === itemId ? { ...prev, ...patch } : prev));
+          setBridgeMetadataMap((prev) => ({
+            ...prev,
+            [itemId]: { ...(prev[itemId] || {}), ...patch },
+          }));
+          syncServerDirectories();
+        }}
       />
 
       {/* Persistent Audio Dock */}

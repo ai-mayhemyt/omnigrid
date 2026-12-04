@@ -6,6 +6,7 @@ import {
   Music2,
   Pause,
   Play,
+  RefreshCw,
   Search,
 } from 'lucide-react';
 import { LrcLine, MediaItem } from '../types/omnigrid';
@@ -18,11 +19,13 @@ interface MusicViewProps {
   isPlaying: boolean;
   currentTime: number;
   lyricsText: string | null;
+  isRefreshingMetadata?: boolean;
   onPlayTrack: (track: MediaItem, queue: MediaItem[]) => void;
   onTogglePlay: () => void;
   onSeekTo: (timeSec: number) => void;
   onAttachLocalLyrics: (trackId: string, text: string) => void;
   onOpenLocalFiles: () => void;
+  onRefreshMetadata?: () => void;
 }
 
 export const MusicView: React.FC<MusicViewProps> = ({
@@ -31,11 +34,13 @@ export const MusicView: React.FC<MusicViewProps> = ({
   isPlaying,
   currentTime,
   lyricsText,
+  isRefreshingMetadata = false,
   onPlayTrack,
   onTogglePlay,
   onSeekTo,
   onAttachLocalLyrics,
   onOpenLocalFiles,
+  onRefreshMetadata,
 }) => {
   const [search, setSearch] = useState('');
   const [tab, setTab] = useState<'albums' | 'tracks' | 'lyrics'>('albums');
@@ -49,7 +54,8 @@ export const MusicView: React.FC<MusicViewProps> = ({
       (t) =>
         t.title.toLowerCase().includes(q) ||
         (t.artist || '').toLowerCase().includes(q) ||
-        (t.album || '').toLowerCase().includes(q)
+        (t.album || '').toLowerCase().includes(q) ||
+        (t.genres || []).some((g) => g.toLowerCase().includes(q))
     );
   }, [tracks, search]);
 
@@ -82,6 +88,9 @@ export const MusicView: React.FC<MusicViewProps> = ({
     onAttachLocalLyrics(activeTrack.id, text);
   };
 
+  const selectedAlbumYear = selectedAlbum?.tracks.find((t) => t.year)?.year;
+  const selectedAlbumGenre = selectedAlbum?.tracks.find((t) => t.genres?.length)?.genres?.[0];
+
   return (
     <div className="space-y-6 pb-10">
       {/* Header & Controls */}
@@ -89,11 +98,24 @@ export const MusicView: React.FC<MusicViewProps> = ({
         <div>
           <h1 className="font-display text-2xl font-bold text-[#F1F5F9]">Music Studio</h1>
           <p className="text-xs text-[#94A3B8]">
-            {tracks.length} tracks · Lossless & MP3 playback with synchronized `.lrc` lyrics
+            {tracks.length} tracks · Embedded ID3/FLAC cover art, online scrapers & synced `.lrc`
+            lyrics
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-3">
+          {onRefreshMetadata && tracks.length > 0 && (
+            <button
+              type="button"
+              disabled={isRefreshingMetadata}
+              onClick={onRefreshMetadata}
+              className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-[#1E293B] bg-[#111622] px-3 text-xs font-medium text-[#F1F5F9] hover:bg-[#161D2D] disabled:opacity-50 whitespace-nowrap shrink-0"
+            >
+              <RefreshCw size={13} className={isRefreshingMetadata ? 'animate-spin' : ''} />
+              {isRefreshingMetadata ? 'Fetching Art...' : 'Fetch Covers & Tags'}
+            </button>
+          )}
+
           <div className="relative">
             <Search
               size={15}
@@ -119,7 +141,7 @@ export const MusicView: React.FC<MusicViewProps> = ({
                 }}
                 className={`rounded-md px-3 py-1 text-xs font-medium capitalize transition-colors whitespace-nowrap shrink-0 ${
                   tab === t
-                    ? 'bg-[#06B6D4] text-[#07090F] font-semibold'
+                    ? 'bg-[#06B6D4] font-semibold text-[#07090F]'
                     : 'text-[#94A3B8] hover:text-[#F1F5F9]'
                 }`}
               >
@@ -140,8 +162,8 @@ export const MusicView: React.FC<MusicViewProps> = ({
             Music Studio is ready
           </h2>
           <p className="mt-2 max-w-md text-sm text-[#94A3B8]">
-            Connect MediaGrabber to stream `.flac`, `.mp3`, `.m4a`, `.opus`, `.ogg`, or `.wav`
-            files with `.lrc` lyrics, or load local audio files directly.
+            Set your Music server folder in Settings or connect MediaGrabber to stream `.flac`,
+            `.mp3`, `.m4a`, `.opus`, `.ogg`, or `.wav` files with cover art and `.lrc` lyrics.
           </p>
           <button
             type="button"
@@ -165,9 +187,7 @@ export const MusicView: React.FC<MusicViewProps> = ({
               >
                 <div className="relative overflow-hidden rounded-xl border border-[#1E293B] bg-[#111622]">
                   <MediaArtwork
-                    src={
-                      album.artworkUrl || '/src/assets/images/studio_vinyl_deck_1796330623023.jpg'
-                    }
+                    src={album.artworkUrl}
                     alt={album.album}
                     kind="music"
                     aspectClass="aspect-square"
@@ -190,7 +210,7 @@ export const MusicView: React.FC<MusicViewProps> = ({
         </div>
       ) : tab === 'albums' && selectedAlbum ? (
         <div className="space-y-6">
-          {/* Spotify/Tidal-style Atmospheric Album Hero */}
+          {/* Atmospheric Album Hero */}
           <div className="relative overflow-hidden rounded-2xl border border-[#1E293B] bg-[#0B111C]">
             <img
               src={
@@ -199,14 +219,12 @@ export const MusicView: React.FC<MusicViewProps> = ({
               }
               alt=""
               aria-hidden="true"
+              referrerPolicy="no-referrer"
               className="absolute inset-0 h-full w-full scale-110 object-cover opacity-20 blur-2xl"
             />
             <div className="relative z-10 flex flex-col gap-6 p-6 sm:flex-row sm:items-end md:p-8">
               <MediaArtwork
-                src={
-                  selectedAlbum.artworkUrl ||
-                  '/src/assets/images/studio_vinyl_deck_1796330623023.jpg'
-                }
+                src={selectedAlbum.artworkUrl}
                 alt={selectedAlbum.album}
                 kind="music"
                 className="h-40 w-40 shrink-0 rounded-xl shadow-2xl"
@@ -223,7 +241,14 @@ export const MusicView: React.FC<MusicViewProps> = ({
                   {selectedAlbum.album}
                 </h2>
                 <p className="text-sm text-[#CBD5E1]">
-                  {selectedAlbum.artist} · {selectedAlbum.tracks.length} tracks
+                  {[
+                    selectedAlbum.artist,
+                    selectedAlbumYear ? String(selectedAlbumYear) : null,
+                    selectedAlbumGenre || null,
+                    `${selectedAlbum.tracks.length} tracks`,
+                  ]
+                    .filter(Boolean)
+                    .join(' · ')}
                 </p>
                 <div className="pt-2">
                   <button
@@ -256,7 +281,7 @@ export const MusicView: React.FC<MusicViewProps> = ({
           onTogglePlay={onTogglePlay}
         />
       ) : (
-        /* Apple Music / Spotify Style Synchronized Lyrics Theater */
+        /* Synchronized Lyrics Theater */
         <div className="relative overflow-hidden rounded-2xl border border-[#1E293B] bg-[#0B111C] p-6 md:p-8">
           <img
             src={
@@ -265,15 +290,13 @@ export const MusicView: React.FC<MusicViewProps> = ({
             }
             alt=""
             aria-hidden="true"
+            referrerPolicy="no-referrer"
             className="absolute inset-0 h-full w-full scale-110 object-cover opacity-15 blur-3xl"
           />
           <div className="relative z-10 grid grid-cols-1 gap-8 lg:grid-cols-12">
             <div className="space-y-4 lg:col-span-4">
               <MediaArtwork
-                src={
-                  activeTrack?.artworkUrl ||
-                  '/src/assets/images/studio_vinyl_deck_1796330623023.jpg'
-                }
+                src={activeTrack?.artworkUrl}
                 alt={activeTrack?.title || 'Music Studio'}
                 kind="music"
                 className="rounded-2xl shadow-2xl"

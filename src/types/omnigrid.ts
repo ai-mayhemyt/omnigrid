@@ -9,6 +9,7 @@ export type PillarId =
   | 'books'
   | 'radio'
   | 'grab'
+  | 'admin'
   | 'settings';
 
 export type MediaKind = 'cinema' | 'music' | 'audiobook' | 'book';
@@ -57,7 +58,10 @@ export interface MediaItem {
   album?: string;
   year?: string | number;
   description?: string;
+  genres?: string[];
+  rating?: string;
   streamUrl: string;
+  originalStreamPath?: string;
   downloadUrl?: string;
   artworkUrl?: string;
   subtitleUrl?: string;
@@ -70,6 +74,102 @@ export interface MediaItem {
   localLyricsText?: string;
 }
 
+export type HwAccelMode = 'none' | 'nvenc' | 'qsv' | 'vaapi' | 'videotoolbox';
+export type TranscodeQuality = 'direct' | 'original' | '1080p' | '720p' | '480p';
+
+export interface TranscodingConfig {
+  enabled: boolean;
+  autoTranscodeUnsupported: boolean;
+  ffmpegPath: string;
+  ffprobePath: string;
+  hwAccel: HwAccelMode;
+  defaultQuality: TranscodeQuality;
+  preset: 'ultrafast' | 'superfast' | 'veryfast' | 'fast' | 'medium';
+  audioBitrate: '128k' | '192k' | '256k' | '320k';
+}
+
+export interface PluginConfig {
+  id: string;
+  name: string;
+  version: string;
+  author: string;
+  category: 'metadata' | 'subtitles' | 'transcoder' | 'live' | string;
+  description: string;
+  enabled: boolean;
+  builtIn?: boolean;
+  supports: string[];
+  apiKey?: string;
+  hasApiKey?: boolean;
+  endpointUrl?: string;
+}
+
+export interface ActiveStreamSession {
+  id: string;
+  title: string;
+  mode: 'Direct Play' | 'Transcode' | 'Bridge Proxy' | string;
+  quality: string;
+  clientIp: string;
+  startedAt: number;
+}
+
+export interface AdminOverviewResponse {
+  system: {
+    hostname: string;
+    platform: string;
+    arch: string;
+    cpus: number;
+    totalMemMb: number;
+    freeMemMb: number;
+    uptimeSec: number;
+    nodeVersion: string;
+    port: number;
+    configPath: string;
+  };
+  ffmpeg: {
+    available: boolean;
+    ffmpegPath: string | null;
+    ffmpegVersion: string | null;
+    ffprobeAvailable: boolean;
+    ffprobePath: string | null;
+  };
+  transcoding: TranscodingConfig;
+  plugins: PluginConfig[];
+  activeSessions: ActiveStreamSession[];
+  metadataCacheCount: number;
+  indexedFilesCount: number;
+  bridge: {
+    url: string;
+    configured: boolean;
+  };
+}
+
+export interface MediaProbeResponse {
+  available: boolean;
+  durationSec: number;
+  bitrateKbps?: number;
+  container?: string;
+  videoCodec?: string | null;
+  audioCodec?: string | null;
+  width?: number | null;
+  height?: number | null;
+  needsTranscode: boolean;
+}
+
+export interface MetadataRecord {
+  cacheKey: string;
+  title: string;
+  artist?: string;
+  album?: string;
+  overview?: string;
+  year?: string;
+  genres?: string[];
+  rating?: string;
+  posterUrl?: string;
+  backdropUrl?: string;
+  provider?: string;
+  updatedAt: number;
+}
+
 export interface ServerDirectoryConfig {
   moviesDir: string;
   tvDir: string;
@@ -80,10 +180,14 @@ export interface ServerDirectoryConfig {
   audiobooksDir: string;
   liveTvM3uUrl: string;
   liveTvEpgUrl: string;
+  bridgeUrl?: string;
+  transcoding?: TranscodingConfig;
+  plugins?: PluginConfig[];
 }
 
 export interface ServerConfigResponse {
   config: ServerDirectoryConfig;
+  bridgeConfigured?: boolean;
   platform: string;
   homedir: string;
   cwd: string;
@@ -287,5 +391,3 @@ export interface LiveTvProgram {
   startMs: number;
   stopMs: number;
 }
-
-

@@ -1,12 +1,15 @@
 import 'dotenv/config';
+import { execFile, spawn } from 'child_process';
 import crypto from 'crypto';
 import express, { Request, Response } from 'express';
 import fs from 'fs';
 import http from 'http';
 import https from 'https';
 import JSZip from 'jszip';
+import { parseFile } from 'music-metadata';
 import os from 'os';
 import path from 'path';
+import { Readable } from 'stream';
 import { fileURLToPath } from 'url';
 import { createServer as createViteServer } from 'vite';
 
@@ -1017,8 +1020,33 @@ async function startServer() {
   });
 
   // ---------------------------------------------------------------------------
-  // OmniGrid Server-Side Library Directories (Linux & Windows) & Media Scanner
+  // OmniGrid Server-Side Config, Metadata Engine, FFmpeg Transcoding & Plugins
   // ---------------------------------------------------------------------------
+  interface TranscodingConfig {
+    enabled: boolean;
+    ffmpegPath: string;
+    ffprobePath: string;
+    hwAccel: 'none' | 'nvenc' | 'qsv' | 'vaapi' | 'videotoolbox';
+    defaultQuality: 'direct' | 'original' | '1080p' | '720p' | '480p';
+    preset: 'ultrafast' | 'superfast' | 'veryfast' | 'fast' | 'medium';
+    audioBitrate: '128k' | '192k' | '256k' | '320k';
+    autoTranscodeUnsupported: boolean;
+  }
+
+  interface PluginConfig {
+    id: string;
+    name: string;
+    version: string;
+    author: string;
+    category: 'metadata' | 'subtitles' | 'transcoder' | 'webhook';
+    description: string;
+    enabled: boolean;
+    builtIn?: boolean;
+    supports?: string[];
+    apiKey?: string;
+    endpointUrl?: string;
+  }
+
   interface ServerDirectoryConfig {
     moviesDir: string;
     tvDir: string;
@@ -1029,19 +1057,219 @@ async function startServer() {
     audiobooksDir: string;
     liveTvM3uUrl: string;
     liveTvEpgUrl: string;
+    bridgeUrl?: string;
+    bridgeToken?: string;
+    transcoding?: TranscodingConfig;
+    plugins?: PluginConfig[];
+  }
+
+  interface MetadataRecord {
+    cacheKey: string;
+    title: string;
+    year?: string | number;
+    artist?: string;
+    album?: string;
+    overview?: string;
+    genres?: string[];
+    rating?: string;
+    posterUrl?: string;
+    backdropUrl?: string;
+    provider: string;
+    updatedAt: number;
+  }
+
+  interface ActiveStreamSession {
+    id: string;
+    title: string;
+    mode: 'Direct Play' | 'Transcode' | 'Bridge Proxy';
+    quality: string;
+    clientIp: string;
+    startedAt: number;
+    kill?: () => void;
   }
 
   interface IndexedServerFile {
     id: string;
     filePath: string;
+    libraryKey: string;
+    kind: 'cinema' | 'music' | 'book' | 'audiobook';
+    title: string;
+    artist?: string;
+    album?: string;
+    year?: string | number;
+    overview?: string;
+    genres?: string[];
+    rating?: string;
     artworkPath?: string;
+    posterUrl?: string;
+    backdropUrl?: string;
     subtitlePath?: string;
     lyricsPath?: string;
     extension: string;
   }
 
+  const DEFAULT_TRANSCODING_CONFIG: TranscodingConfig = {
+    enabled: true,
+    ffmpegPath: (process.env.FFMPEG_PATH || '').trim(),
+    ffprobePath: (process.env.FFPROBE_PATH || '').trim(),
+    hwAccel: 'none',
+    defaultQuality: 'direct',
+    preset: 'veryfast',
+    audioBitrate: '192k',
+    autoTranscodeUnsupported: true,
+  };
+
+  const DEFAULT_PLUGINS: PluginConfig[] = [
+    {
+      id: 'embedded-tags',
+      name: 'Embedded Tag & NFO Reader',
+      version: '3.0.0',
+      author: 'OmniGrid Core',
+      category: 'metadata',
+      description: 'Reads ID3, FLAC, MP4/M4B tags, embedded album art, and Kodi/Jellyfin .nfo XML files.',
+      enabled: true,
+      builtIn: true,
+      supports: ['movies', 'tv', 'music', 'audiobooks'],
+    },
+    {
+      id: 'itunes-media',
+      name: 'Apple iTunes Film & Music Lookup',
+      version: '3.0.0',
+      author: 'OmniGrid Core',
+      category: 'metadata',
+      description: 'Zero-key artwork, posters, release years, and overviews for movies and music tracks/albums.',
+      enabled: true,
+      builtIn: true,
+      supports: ['movies', 'music', 'audiobooks'],
+    },
+    {
+      id: 'tvmaze-shows',
+      name: 'TVMaze Series & Episode Guide',
+      version: '3.0.0',
+      author: 'OmniGrid Core',
+      category: 'metadata',
+      description: 'Zero-key TV show posters, series descriptions, ratings, and genre metadata.',
+      enabled: true,
+      builtIn: true,
+      supports: ['tv'],
+    },
+    {
+      id: 'musicbrainz-cover',
+      name: 'MusicBrainz & Cover Art Archive',
+      version: '3.0.0',
+      author: 'OmniGrid Core',
+      category: 'metadata',
+      description: 'Fallback album cover art and release matching via MusicBrainz & Cover Art Archive.',
+      enabled: true,
+      builtIn: true,
+      supports: ['music'],
+    },
+    {
+      id: 'openlibrary-books',
+      name: 'Open Library Books & Comics',
+      version: '3.0.0',
+      author: 'OmniGrid Core',
+      category: 'metadata',
+      description: 'Zero-key book covers, comic artwork, authors, and descriptions via Open Library.',
+      enabled: true,
+      builtIn: true,
+      supports: ['books', 'comics'],
+    },
+    {
+      id: 'tmdb-movies',
+      name: 'TMDB (The Movie Database)',
+      version: '3.0.0',
+      author: 'OmniGrid Core',
+      category: 'metadata',
+      description: 'High-resolution cinema posters, backdrops, cast, and ratings (optional TMDB API Key).',
+      enabled: true,
+      builtIn: true,
+      supports: ['movies', 'tv'],
+      apiKey: (process.env.TMDB_API_KEY || '').trim(),
+    },
+    {
+      id: 'omdb-ratings',
+      name: 'OMDb / IMDb Metadata',
+      version: '3.0.0',
+      author: 'OmniGrid Core',
+      category: 'metadata',
+      description: 'IMDb posters and scores using an optional OMDb API key.',
+      enabled: false,
+      builtIn: true,
+      supports: ['movies', 'tv'],
+      apiKey: (process.env.OMDB_API_KEY || '').trim(),
+    },
+    {
+      id: 'anilist-anime',
+      name: 'AniList Anime Metadata',
+      version: '3.0.0',
+      author: 'OmniGrid Core',
+      category: 'metadata',
+      description: 'Anime series posters, banners, and synopses from AniList GraphQL.',
+      enabled: true,
+      builtIn: true,
+      supports: ['tv', 'movies', 'comics'],
+    },
+  ];
+
   const CONFIG_FILE_PATH = path.resolve(__dirname, 'omnigrid-config.json');
+  const METADATA_CACHE_PATH = path.resolve(__dirname, 'metadata-cache.json');
   const serverFileIndex = new Map<string, IndexedServerFile>();
+  const activeStreamSessions = new Map<string, ActiveStreamSession>();
+  const metadataCache = new Map<string, MetadataRecord>();
+  const pendingMetadataFetches = new Map<string, Promise<MetadataRecord | null>>();
+
+  function loadMetadataCacheFromDisk() {
+    try {
+      if (fs.existsSync(METADATA_CACHE_PATH)) {
+        const raw = fs.readFileSync(METADATA_CACHE_PATH, 'utf8');
+        const parsed = JSON.parse(raw) as Record<string, MetadataRecord>;
+        for (const [k, v] of Object.entries(parsed)) {
+          if (v && v.cacheKey) metadataCache.set(k, v);
+        }
+      }
+    } catch {
+      // Ignore corrupt cache
+    }
+  }
+  loadMetadataCacheFromDisk();
+
+  let saveCacheTimer: NodeJS.Timeout | null = null;
+  function scheduleSaveMetadataCache() {
+    if (saveCacheTimer) return;
+    saveCacheTimer = setTimeout(() => {
+      saveCacheTimer = null;
+      try {
+        const obj: Record<string, MetadataRecord> = {};
+        for (const [k, v] of metadataCache.entries()) {
+          obj[k] = v;
+        }
+        fs.writeFileSync(METADATA_CACHE_PATH, JSON.stringify(obj, null, 2), 'utf8');
+      } catch {
+        // Ignore write error
+      }
+    }, 800);
+  }
+
+  function mergePluginsWithDefaults(savedPlugins?: PluginConfig[]): PluginConfig[] {
+    const savedMap = new Map((savedPlugins || []).map((p) => [p.id, p]));
+    const merged: PluginConfig[] = DEFAULT_PLUGINS.map((def) => {
+      const existing = savedMap.get(def.id);
+      if (!existing) return { ...def };
+      return {
+        ...def,
+        enabled: typeof existing.enabled === 'boolean' ? existing.enabled : def.enabled,
+        apiKey: existing.apiKey !== undefined ? existing.apiKey : def.apiKey,
+        endpointUrl: existing.endpointUrl || def.endpointUrl,
+      };
+    });
+    for (const p of savedPlugins || []) {
+      if (!merged.some((m) => m.id === p.id)) {
+        merged.push(p);
+      }
+    }
+    return merged;
+  }
 
   function getDefaultServerConfig(): ServerDirectoryConfig {
     return {
@@ -1054,6 +1282,10 @@ async function startServer() {
       audiobooksDir: (process.env.OMNIGRID_AUDIOBOOKS_DIR || '').trim(),
       liveTvM3uUrl: (process.env.OMNIGRID_LIVETV_M3U || '').trim(),
       liveTvEpgUrl: (process.env.OMNIGRID_LIVETV_EPG || '').trim(),
+      bridgeUrl: (process.env.MEDIAGRABBER_URL || '').trim(),
+      bridgeToken: (process.env.MEDIAGRABBER_TOKEN || '').trim(),
+      transcoding: { ...DEFAULT_TRANSCODING_CONFIG },
+      plugins: mergePluginsWithDefaults(),
     };
   }
 
@@ -1073,6 +1305,13 @@ async function startServer() {
           audiobooksDir: String(parsed.audiobooksDir ?? defaults.audiobooksDir).trim(),
           liveTvM3uUrl: String(parsed.liveTvM3uUrl ?? defaults.liveTvM3uUrl).trim(),
           liveTvEpgUrl: String(parsed.liveTvEpgUrl ?? defaults.liveTvEpgUrl).trim(),
+          bridgeUrl: String(parsed.bridgeUrl ?? defaults.bridgeUrl ?? '').trim(),
+          bridgeToken: String(parsed.bridgeToken ?? defaults.bridgeToken ?? '').trim(),
+          transcoding: {
+            ...DEFAULT_TRANSCODING_CONFIG,
+            ...(parsed.transcoding || {}),
+          },
+          plugins: mergePluginsWithDefaults(parsed.plugins),
         };
       }
     } catch {
@@ -1093,13 +1332,664 @@ async function startServer() {
       audiobooksDir: String(next.audiobooksDir ?? current.audiobooksDir).trim(),
       liveTvM3uUrl: String(next.liveTvM3uUrl ?? current.liveTvM3uUrl).trim(),
       liveTvEpgUrl: String(next.liveTvEpgUrl ?? current.liveTvEpgUrl).trim(),
+      bridgeUrl:
+        next.bridgeUrl !== undefined ? String(next.bridgeUrl).trim() : current.bridgeUrl,
+      bridgeToken:
+        next.bridgeToken !== undefined ? String(next.bridgeToken).trim() : current.bridgeToken,
+      transcoding: next.transcoding
+        ? { ...DEFAULT_TRANSCODING_CONFIG, ...current.transcoding, ...next.transcoding }
+        : current.transcoding,
+      plugins: next.plugins ? mergePluginsWithDefaults(next.plugins) : current.plugins,
     };
     fs.writeFileSync(CONFIG_FILE_PATH, JSON.stringify(merged, null, 2), 'utf8');
     return merged;
   }
 
-  const VIDEO_EXTS = new Set(['.mp4', '.mkv', '.webm', '.mov', '.m4v']);
-  const AUDIO_EXTS = new Set(['.mp3', '.flac', '.m4a', '.opus', '.ogg', '.wav', '.aac']);
+  function isPluginEnabled(config: ServerDirectoryConfig, id: string): PluginConfig | undefined {
+    return (config.plugins || []).find((p) => p.id === id && p.enabled);
+  }
+
+  function parseTitleAndYear(rawBaseName: string): { cleanTitle: string; year?: string } {
+    const noBracketIds = rawBaseName
+      .replace(/\[[A-Za-z0-9_-]{11}\]/g, '')
+      .replace(/\b(1080p|720p|480p|2160p|4k|bluray|bdrip|webrip|web-dl|hdrip|x264|x265|hevc|aac|dts|ac3|h\.264|h\.265)\b/gi, ' ')
+      .replace(/[._]+/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+
+    const yearMatch = noBracketIds.match(/\((\d{4})\)|\b((?:19|20)\d{2})\b/);
+    const year = yearMatch?.[1] || yearMatch?.[2];
+    const cleanTitle = noBracketIds
+      .replace(/\(\d{4}\)/g, '')
+      .replace(/\b(?:19|20)\d{2}\b/, '')
+      .replace(/\s*-\s*$/, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+
+    return {
+      cleanTitle: cleanTitle || rawBaseName,
+      year,
+    };
+  }
+
+  function extractSeriesName(relativePath: string, title: string): string {
+    const parts = relativePath.replace(/\\/g, '/').split('/').filter(Boolean);
+    if (parts.length >= 3) {
+      const parent = parts[parts.length - 2];
+      if (/^(season|s\d+|specials)/i.test(parent)) {
+        return parts[parts.length - 3].replace(/\(\d{4}\)/g, '').trim();
+      }
+      return parent.replace(/\(\d{4}\)/g, '').trim();
+    }
+    if (parts.length === 2 && !/^(season|s\d+)/i.test(parts[0])) {
+      return parts[0].replace(/\(\d{4}\)/g, '').trim();
+    }
+    return title.replace(/\b(s\d{1,2}e\d{1,3}|\d{1,2}x\d{2}).*$/i, '').trim();
+  }
+
+  function normalizeArtistTrackString(raw: string): { artist?: string; trackTitle: string } {
+    const cleaned = raw.replace(/^\d{1,3}[\s._-]+/, '').trim();
+    const parts = cleaned.split(/\s+-\s+/);
+    if (parts.length >= 2) {
+      return {
+        artist: parts[0].trim(),
+        trackTitle: parts.slice(1).join(' - ').trim(),
+      };
+    }
+    return { trackTitle: cleaned || raw };
+  }
+
+  function makeMetadataCacheKey(params: {
+    kind: string;
+    libraryKey?: string;
+    title: string;
+    artist?: string;
+    album?: string;
+    year?: string | number;
+    relativePath?: string;
+  }): string {
+    if (params.libraryKey === 'tv') {
+      const show = extractSeriesName(params.relativePath || '', params.title);
+      return `tv::${show.toLowerCase()}`;
+    }
+    if (params.kind === 'music' || params.libraryKey === 'music') {
+      const artist = (params.artist || '').trim().toLowerCase();
+      const album = (params.album || '').trim().toLowerCase();
+      if (album && album !== 'singles' && album !== 'single') {
+        return `music_album::${artist}::${album}`;
+      }
+      return `music_track::${artist}::${params.title.toLowerCase()}`;
+    }
+    const { cleanTitle, year } = parseTitleAndYear(params.title);
+    return `${params.libraryKey || params.kind}::${cleanTitle.toLowerCase()}::${year || params.year || ''}`;
+  }
+
+  async function resolveOnlineMetadata(
+    params: {
+      cacheKey: string;
+      kind: string;
+      libraryKey?: string;
+      title: string;
+      artist?: string;
+      album?: string;
+      year?: string | number;
+      relativePath?: string;
+    },
+    config: ServerDirectoryConfig,
+    forceRefresh = false
+  ): Promise<MetadataRecord | null> {
+    if (!forceRefresh) {
+      const cached = metadataCache.get(params.cacheKey);
+      if (cached) return cached;
+    }
+
+    const inflight = pendingMetadataFetches.get(params.cacheKey);
+    if (inflight && !forceRefresh) return inflight;
+
+    const task = (async (): Promise<MetadataRecord | null> => {
+      const lib = params.libraryKey || (params.kind === 'music' ? 'music' : params.kind === 'book' ? 'books' : 'movies');
+      const { cleanTitle, year: parsedYear } = parseTitleAndYear(params.title);
+      const effectiveYear = params.year ? String(params.year) : parsedYear;
+
+      try {
+        // 1. MUSIC / AUDIOBOOK METADATA (iTunes + MusicBrainz/CoverArtArchive)
+        if (lib === 'music' || params.kind === 'music' || lib === 'audiobooks' || params.kind === 'audiobook') {
+          const itunesPlugin = isPluginEnabled(config, 'itunes-media');
+          const mbPlugin = isPluginEnabled(config, 'musicbrainz-cover');
+          const { artist: inferredArtist, trackTitle } = normalizeArtistTrackString(cleanTitle);
+          const artist =
+            params.artist && params.artist !== 'Unknown Artist' && params.artist !== 'Local Library'
+              ? params.artist
+              : inferredArtist || '';
+          const album =
+            params.album && params.album !== 'Singles' && params.album !== 'Single'
+              ? params.album
+              : '';
+
+          const queryParts = [artist, album || trackTitle].filter(Boolean).join(' ').trim();
+          if (itunesPlugin && queryParts.length >= 2) {
+            const entity = album ? 'album' : 'song';
+            const res = await fetch(
+              `https://itunes.apple.com/search?term=${encodeURIComponent(queryParts)}&media=music&entity=${entity}&limit=5`,
+              { signal: AbortSignal.timeout(5000) }
+            );
+            if (res.ok) {
+              const data = (await res.json()) as {
+                results?: Array<{
+                  artistName?: string;
+                  collectionName?: string;
+                  trackName?: string;
+                  artworkUrl100?: string;
+                  primaryGenreName?: string;
+                  releaseDate?: string;
+                }>;
+              };
+              const trackLower = trackTitle.toLowerCase();
+              const artistLower = artist.toLowerCase();
+              const bestHit =
+                data.results?.find(
+                  (r) =>
+                    Boolean(r.artworkUrl100) &&
+                    (!artistLower || (r.artistName || '').toLowerCase().includes(artistLower)) &&
+                    (!trackLower ||
+                      (r.trackName || '').toLowerCase().includes(trackLower) ||
+                      (r.collectionName || '').toLowerCase().includes(album.toLowerCase()))
+                ) ||
+                data.results?.find(
+                  (r) =>
+                    Boolean(r.artworkUrl100) &&
+                    (!artistLower || (r.artistName || '').toLowerCase().includes(artistLower))
+                ) ||
+                data.results?.find((r) => Boolean(r.artworkUrl100));
+
+              if (bestHit?.artworkUrl100) {
+                const highRes = bestHit.artworkUrl100.replace(/\/\d+x\d+bb\./, '/600x600bb.');
+                const record: MetadataRecord = {
+                  cacheKey: params.cacheKey,
+                  title: params.title,
+                  artist: artist || bestHit.artistName || undefined,
+                  album: album || bestHit.collectionName || undefined,
+                  year: bestHit.releaseDate ? bestHit.releaseDate.slice(0, 4) : effectiveYear,
+                  genres: bestHit.primaryGenreName ? [bestHit.primaryGenreName] : undefined,
+                  posterUrl: highRes,
+                  provider: 'Apple iTunes',
+                  updatedAt: Date.now(),
+                };
+                metadataCache.set(params.cacheKey, record);
+                scheduleSaveMetadataCache();
+                return record;
+              }
+            }
+          }
+
+          if (mbPlugin && queryParts.length >= 2) {
+            const mbUrl = `https://musicbrainz.org/ws/2/release/?query=${encodeURIComponent(queryParts)}&fmt=json&limit=3`;
+            const mbRes = await fetch(mbUrl, {
+              headers: { 'User-Agent': 'OmniGrid/3.0 (self-hosted media server)' },
+              signal: AbortSignal.timeout(5000),
+            });
+            if (mbRes.ok) {
+              const mbData = (await mbRes.json()) as {
+                releases?: Array<{
+                  id?: string;
+                  title?: string;
+                  date?: string;
+                  'artist-credit'?: Array<{ name?: string }>;
+                }>;
+              };
+              const rel = mbData.releases?.[0];
+              if (rel?.id) {
+                const caaRes = await fetch(
+                  `https://coverartarchive.org/release/${rel.id}/front-500`,
+                  { method: 'HEAD', signal: AbortSignal.timeout(4000) }
+                ).catch(() => null);
+                const record: MetadataRecord = {
+                  cacheKey: params.cacheKey,
+                  title: params.title,
+                  artist: rel['artist-credit']?.[0]?.name || artist || undefined,
+                  album: rel.title || album || undefined,
+                  year: rel.date ? rel.date.slice(0, 4) : effectiveYear,
+                  posterUrl: caaRes?.ok
+                    ? `https://coverartarchive.org/release/${rel.id}/front-500`
+                    : undefined,
+                  provider: 'MusicBrainz',
+                  updatedAt: Date.now(),
+                };
+                if (record.posterUrl || record.artist) {
+                  metadataCache.set(params.cacheKey, record);
+                  scheduleSaveMetadataCache();
+                  return record;
+                }
+              }
+            }
+          }
+        }
+
+        // 2. TV SHOWS METADATA (TVMaze + TMDB + AniList)
+        if (lib === 'tv') {
+          const seriesName = extractSeriesName(params.relativePath || '', cleanTitle);
+          const tmdbPlugin = isPluginEnabled(config, 'tmdb-movies');
+          if (tmdbPlugin?.apiKey) {
+            const tmdbRes = await fetch(
+              `https://api.themoviedb.org/3/search/tv?api_key=${encodeURIComponent(tmdbPlugin.apiKey)}&query=${encodeURIComponent(seriesName)}`,
+              { signal: AbortSignal.timeout(5000) }
+            );
+            if (tmdbRes.ok) {
+              const td = (await tmdbRes.json()) as {
+                results?: Array<{
+                  name?: string;
+                  overview?: string;
+                  poster_path?: string;
+                  backdrop_path?: string;
+                  first_air_date?: string;
+                  vote_average?: number;
+                }>;
+              };
+              const hit = td.results?.[0];
+              if (hit) {
+                const record: MetadataRecord = {
+                  cacheKey: params.cacheKey,
+                  title: params.title,
+                  overview: hit.overview || undefined,
+                  year: hit.first_air_date ? hit.first_air_date.slice(0, 4) : effectiveYear,
+                  rating: hit.vote_average ? hit.vote_average.toFixed(1) : undefined,
+                  posterUrl: hit.poster_path
+                    ? `https://image.tmdb.org/t/p/w500${hit.poster_path}`
+                    : undefined,
+                  backdropUrl: hit.backdrop_path
+                    ? `https://image.tmdb.org/t/p/w1280${hit.backdrop_path}`
+                    : undefined,
+                  provider: 'TMDB TV',
+                  updatedAt: Date.now(),
+                };
+                metadataCache.set(params.cacheKey, record);
+                scheduleSaveMetadataCache();
+                return record;
+              }
+            }
+          }
+
+          const tvmazePlugin = isPluginEnabled(config, 'tvmaze-shows');
+          if (tvmazePlugin && seriesName.length >= 2) {
+            const tvRes = await fetch(
+              `https://api.tvmaze.com/singlesearch/shows?q=${encodeURIComponent(seriesName)}`,
+              { signal: AbortSignal.timeout(5000) }
+            );
+            if (tvRes.ok) {
+              const show = (await tvRes.json()) as {
+                name?: string;
+                summary?: string;
+                genres?: string[];
+                premiered?: string;
+                rating?: { average?: number | null };
+                image?: { medium?: string; original?: string };
+              };
+              const poster = show.image?.original || show.image?.medium;
+              if (poster || show.summary) {
+                const record: MetadataRecord = {
+                  cacheKey: params.cacheKey,
+                  title: params.title,
+                  overview: show.summary
+                    ? show.summary.replace(/<[^>]+>/g, '').trim()
+                    : undefined,
+                  genres: show.genres,
+                  year: show.premiered ? show.premiered.slice(0, 4) : effectiveYear,
+                  rating: show.rating?.average ? String(show.rating.average) : undefined,
+                  posterUrl: poster,
+                  backdropUrl: poster,
+                  provider: 'TVMaze',
+                  updatedAt: Date.now(),
+                };
+                metadataCache.set(params.cacheKey, record);
+                scheduleSaveMetadataCache();
+                return record;
+              }
+            }
+          }
+        }
+
+        // 3. BOOKS & COMICS METADATA (Open Library)
+        if (lib === 'books' || lib === 'comics' || params.kind === 'book') {
+          const openLibPlugin = isPluginEnabled(config, 'openlibrary-books');
+          if (openLibPlugin && cleanTitle.length >= 2) {
+            const olRes = await fetch(
+              `https://openlibrary.org/search.json?title=${encodeURIComponent(cleanTitle)}&limit=5`,
+              { signal: AbortSignal.timeout(5000) }
+            );
+            if (olRes.ok) {
+              const olData = (await olRes.json()) as {
+                docs?: Array<{
+                  title?: string;
+                  author_name?: string[];
+                  first_publish_year?: number;
+                  cover_i?: number;
+                  subject?: string[];
+                }>;
+              };
+              const doc = olData.docs?.find((d) => Boolean(d.cover_i)) || olData.docs?.[0];
+              if (doc) {
+                const record: MetadataRecord = {
+                  cacheKey: params.cacheKey,
+                  title: params.title,
+                  artist: doc.author_name?.[0] || params.artist,
+                  year: doc.first_publish_year ? String(doc.first_publish_year) : effectiveYear,
+                  genres: doc.subject?.slice(0, 3),
+                  posterUrl: doc.cover_i
+                    ? `https://covers.openlibrary.org/b/id/${doc.cover_i}-L.jpg`
+                    : undefined,
+                  provider: 'Open Library',
+                  updatedAt: Date.now(),
+                };
+                if (record.posterUrl || record.artist) {
+                  metadataCache.set(params.cacheKey, record);
+                  scheduleSaveMetadataCache();
+                  return record;
+                }
+              }
+            }
+          }
+        }
+
+        // 4. MOVIES METADATA (TMDB -> OMDb -> iTunes Movie Search fallback)
+        if (lib === 'movies' || params.kind === 'cinema') {
+          // Skip scraping random youtube filenames unless explicitly triggered
+          if (lib === 'youtube') return null;
+
+          const tmdbPlugin = isPluginEnabled(config, 'tmdb-movies');
+          if (tmdbPlugin?.apiKey && cleanTitle.length >= 2) {
+            const yrParam = effectiveYear ? `&year=${encodeURIComponent(effectiveYear)}` : '';
+            const tmdbRes = await fetch(
+              `https://api.themoviedb.org/3/search/movie?api_key=${encodeURIComponent(tmdbPlugin.apiKey)}&query=${encodeURIComponent(cleanTitle)}${yrParam}`,
+              { signal: AbortSignal.timeout(5000) }
+            );
+            if (tmdbRes.ok) {
+              const td = (await tmdbRes.json()) as {
+                results?: Array<{
+                  title?: string;
+                  overview?: string;
+                  poster_path?: string;
+                  backdrop_path?: string;
+                  release_date?: string;
+                  vote_average?: number;
+                }>;
+              };
+              const hit = td.results?.[0];
+              if (hit) {
+                const record: MetadataRecord = {
+                  cacheKey: params.cacheKey,
+                  title: hit.title || cleanTitle,
+                  overview: hit.overview || undefined,
+                  year: hit.release_date ? hit.release_date.slice(0, 4) : effectiveYear,
+                  rating: hit.vote_average ? hit.vote_average.toFixed(1) : undefined,
+                  posterUrl: hit.poster_path
+                    ? `https://image.tmdb.org/t/p/w500${hit.poster_path}`
+                    : undefined,
+                  backdropUrl: hit.backdrop_path
+                    ? `https://image.tmdb.org/t/p/w1280${hit.backdrop_path}`
+                    : undefined,
+                  provider: 'TMDB',
+                  updatedAt: Date.now(),
+                };
+                metadataCache.set(params.cacheKey, record);
+                scheduleSaveMetadataCache();
+                return record;
+              }
+            }
+          }
+
+          const omdbPlugin = isPluginEnabled(config, 'omdb-ratings');
+          if (omdbPlugin?.apiKey && cleanTitle.length >= 2) {
+            const yrParam = effectiveYear ? `&y=${encodeURIComponent(effectiveYear)}` : '';
+            const omdbRes = await fetch(
+              `https://www.omdbapi.com/?apikey=${encodeURIComponent(omdbPlugin.apiKey)}&t=${encodeURIComponent(cleanTitle)}${yrParam}`,
+              { signal: AbortSignal.timeout(5000) }
+            );
+            if (omdbRes.ok) {
+              const om = (await omdbRes.json()) as {
+                Response?: string;
+                Title?: string;
+                Year?: string;
+                Plot?: string;
+                Genre?: string;
+                Poster?: string;
+                imdbRating?: string;
+              };
+              if (om.Response === 'True') {
+                const record: MetadataRecord = {
+                  cacheKey: params.cacheKey,
+                  title: om.Title || cleanTitle,
+                  overview: om.Plot && om.Plot !== 'N/A' ? om.Plot : undefined,
+                  year: om.Year || effectiveYear,
+                  genres: om.Genre && om.Genre !== 'N/A' ? om.Genre.split(',').map((g) => g.trim()) : undefined,
+                  rating: om.imdbRating && om.imdbRating !== 'N/A' ? om.imdbRating : undefined,
+                  posterUrl: om.Poster && om.Poster !== 'N/A' ? om.Poster : undefined,
+                  provider: 'OMDb',
+                  updatedAt: Date.now(),
+                };
+                metadataCache.set(params.cacheKey, record);
+                scheduleSaveMetadataCache();
+                return record;
+              }
+            }
+          }
+
+          const itunesPlugin = isPluginEnabled(config, 'itunes-media');
+          if (itunesPlugin && cleanTitle.length >= 2) {
+            const itRes = await fetch(
+              `https://itunes.apple.com/search?term=${encodeURIComponent(cleanTitle)}&media=movie&limit=8`,
+              { signal: AbortSignal.timeout(5000) }
+            );
+            if (itRes.ok) {
+              const itData = (await itRes.json()) as {
+                results?: Array<{
+                  trackName?: string;
+                  releaseDate?: string;
+                  artworkUrl100?: string;
+                  longDescription?: string;
+                  shortDescription?: string;
+                  primaryGenreName?: string;
+                  artistName?: string;
+                }>;
+              };
+              const candidates = itData.results || [];
+              let best = candidates[0];
+              if (effectiveYear && candidates.length > 1) {
+                const yearMatchHit = candidates.find(
+                  (c) => c.releaseDate && c.releaseDate.startsWith(effectiveYear)
+                );
+                if (yearMatchHit) best = yearMatchHit;
+              }
+              if (best?.artworkUrl100) {
+                const poster = best.artworkUrl100.replace(/\/\d+x\d+bb\./, '/600x600bb.');
+                const record: MetadataRecord = {
+                  cacheKey: params.cacheKey,
+                  title: best.trackName || cleanTitle,
+                  overview: best.longDescription || best.shortDescription || undefined,
+                  year: best.releaseDate ? best.releaseDate.slice(0, 4) : effectiveYear,
+                  genres: best.primaryGenreName ? [best.primaryGenreName] : undefined,
+                  artist: best.artistName || undefined,
+                  posterUrl: poster,
+                  backdropUrl: poster,
+                  provider: 'Apple iTunes',
+                  updatedAt: Date.now(),
+                };
+                metadataCache.set(params.cacheKey, record);
+                scheduleSaveMetadataCache();
+                return record;
+              }
+            }
+
+            // Zero-key IMDb Suggestion + Wikipedia Extract fallback (catches classic & upcoming titles missing from iTunes)
+            const slug = cleanTitle
+              .toLowerCase()
+              .replace(/[^a-z0-9]+/g, '_')
+              .replace(/^_+|_+$/g, '');
+            const firstChar = slug[0] || 'a';
+            if (slug.length >= 2) {
+              const [imdbRes, wikiRes] = await Promise.all([
+                fetch(
+                  `https://v3.sg.media-imdb.com/suggestion/${encodeURIComponent(firstChar)}/${encodeURIComponent(slug)}.json`,
+                  { signal: AbortSignal.timeout(5000) }
+                ).catch(() => null),
+                fetch(
+                  `https://en.wikipedia.org/w/api.php?action=query&generator=search&gsrsearch=${encodeURIComponent(`${cleanTitle} ${effectiveYear || ''} film`.trim())}&gsrlimit=2&prop=extracts&exintro=1&explaintext=1&exsentences=3&format=json`,
+                  { signal: AbortSignal.timeout(5000) }
+                ).catch(() => null),
+              ]);
+
+              let posterUrl: string | undefined;
+              let matchedTitle = cleanTitle;
+              let matchedYear = effectiveYear;
+              let matchedCast: string | undefined;
+
+              if (imdbRes?.ok) {
+                const imdbData = (await imdbRes.json()) as {
+                  d?: Array<{
+                    l?: string;
+                    y?: number;
+                    qid?: string;
+                    s?: string;
+                    i?: { imageUrl?: string };
+                  }>;
+                };
+                const items = (imdbData.d || []).filter((x) => Boolean(x.i?.imageUrl));
+                const bestImdb =
+                  (effectiveYear
+                    ? items.find((x) => String(x.y || '') === String(effectiveYear))
+                    : undefined) ||
+                  items.find((x) => x.qid === 'movie' || x.qid === 'tvMovie' || x.qid === 'tvSeries') ||
+                  items[0];
+                if (bestImdb) {
+                  posterUrl = bestImdb.i?.imageUrl;
+                  matchedTitle = bestImdb.l || cleanTitle;
+                  matchedYear = bestImdb.y ? String(bestImdb.y) : effectiveYear;
+                  matchedCast = bestImdb.s;
+                }
+              }
+
+              let overview: string | undefined;
+              if (wikiRes?.ok) {
+                const wikiData = (await wikiRes.json()) as {
+                  query?: { pages?: Record<string, { title?: string; extract?: string }> };
+                };
+                const pages = Object.values(wikiData.query?.pages || {});
+                const bestPage = pages.find((p) => Boolean(p.extract));
+                if (bestPage?.extract) {
+                  overview = bestPage.extract.trim();
+                }
+              }
+
+              if (posterUrl || overview) {
+                const record: MetadataRecord = {
+                  cacheKey: params.cacheKey,
+                  title: matchedTitle,
+                  overview: overview || (matchedCast ? `Starring ${matchedCast}` : undefined),
+                  year: matchedYear,
+                  artist: matchedCast,
+                  posterUrl,
+                  backdropUrl: posterUrl,
+                  provider: 'IMDb / Wikipedia',
+                  updatedAt: Date.now(),
+                };
+                metadataCache.set(params.cacheKey, record);
+                scheduleSaveMetadataCache();
+                return record;
+              }
+            }
+          }
+        }
+      } catch {
+        // Ignore transient network errors
+      }
+      return null;
+    })();
+
+    pendingMetadataFetches.set(params.cacheKey, task);
+    try {
+      return await task;
+    } finally {
+      pendingMetadataFetches.delete(params.cacheKey);
+    }
+  }
+
+  let metadataBgRunning = false;
+  function triggerBackgroundMetadataEnrichment(
+    items: Array<{
+      cacheKey: string;
+      kind: string;
+      libraryKey: string;
+      title: string;
+      artist?: string;
+      album?: string;
+      year?: string | number;
+      relativePath: string;
+    }>,
+    config: ServerDirectoryConfig
+  ) {
+    if (metadataBgRunning) return;
+    const missing = items.filter((i) => !metadataCache.has(i.cacheKey) && i.libraryKey !== 'youtube');
+    if (missing.length === 0) return;
+
+    metadataBgRunning = true;
+    (async () => {
+      const seenKeys = new Set<string>();
+      for (const item of missing) {
+        if (seenKeys.has(item.cacheKey)) continue;
+        seenKeys.add(item.cacheKey);
+        if (seenKeys.size > 60) break;
+        await resolveOnlineMetadata(item, config, false);
+        await new Promise((r) => setTimeout(r, 150));
+      }
+      metadataBgRunning = false;
+    })().catch(() => {
+      metadataBgRunning = false;
+    });
+  }
+
+  // FFmpeg / FFprobe Cross-Platform Binary Detector
+  function execFileAsync(bin: string, args: string[], timeoutMs = 6000): Promise<{ stdout: string; stderr: string }> {
+    return new Promise((resolve, reject) => {
+      execFile(bin, args, { timeout: timeoutMs }, (err, stdout, stderr) => {
+        if (err) reject(err);
+        else resolve({ stdout: String(stdout || ''), stderr: String(stderr || '') });
+      });
+    });
+  }
+
+  async function resolveBinaryPath(preferred: string, binaryName: 'ffmpeg' | 'ffprobe'): Promise<{ path: string | null; version: string | null }> {
+    const ext = process.platform === 'win32' ? '.exe' : '';
+    const candidates: string[] = [];
+    if (preferred) candidates.push(preferred);
+    candidates.push(binaryName + ext);
+    if (process.platform === 'win32') {
+      candidates.push(
+        `C:\\ffmpeg\\bin\\${binaryName}.exe`,
+        `C:\\Program Files\\ffmpeg\\bin\\${binaryName}.exe`
+      );
+    } else {
+      candidates.push(
+        `/usr/bin/${binaryName}`,
+        `/usr/local/bin/${binaryName}`,
+        `/opt/homebrew/bin/${binaryName}`
+      );
+    }
+
+    for (const candidate of candidates) {
+      if (!candidate) continue;
+      if (path.isAbsolute(candidate) && !fs.existsSync(candidate)) continue;
+      try {
+        const { stdout } = await execFileAsync(candidate, ['-version'], 3000);
+        const firstLine = stdout.split(/\r?\n/)[0]?.trim() || binaryName;
+        return { path: candidate, version: firstLine };
+      } catch {
+        // Try next candidate
+      }
+    }
+    return { path: null, version: null };
+  }
+
+  const VIDEO_EXTS = new Set(['.mp4', '.mkv', '.webm', '.mov', '.m4v', '.avi', '.wmv', '.flv', '.ts', '.mpg', '.mpeg']);
+  const AUDIO_EXTS = new Set(['.mp3', '.flac', '.m4a', '.opus', '.ogg', '.wav', '.aac', '.wma', '.alac']);
   const COMIC_EXTS = new Set(['.cbz', '.cbr']);
   const BOOK_EXTS = new Set(['.epub', '.pdf', '.mobi', '.azw3', '.cbz', '.cbr']);
   const AUDIOBOOK_EXTS = new Set(['.m4b', '.mp3', '.m4a', '.opus', '.ogg']);
@@ -1128,7 +2018,7 @@ async function startServer() {
       const exact = path.join(dirPath, `${baseName}${ext}`);
       if (fs.existsSync(exact)) return exact;
     }
-    const genericNames = ['cover', 'folder', 'poster', 'thumbnail', 'thumb'];
+    const genericNames = ['cover', 'folder', 'poster', 'thumbnail', 'thumb', 'albumart'];
     for (const g of genericNames) {
       for (const ext of IMAGE_EXTS) {
         const candidate = path.join(dirPath, `${g}${ext}`);
@@ -1136,6 +2026,40 @@ async function startServer() {
       }
     }
     return undefined;
+  }
+
+  function findSidecarNfo(
+    dirPath: string,
+    baseName: string,
+    libraryKey: string
+  ): { title?: string; overview?: string; year?: string; rating?: string; genres?: string[] } | null {
+    const candidates = [
+      path.join(dirPath, `${baseName}.nfo`),
+      path.join(dirPath, libraryKey === 'tv' ? 'tvshow.nfo' : 'movie.nfo'),
+    ];
+    for (const nfoPath of candidates) {
+      if (!fs.existsSync(nfoPath)) continue;
+      try {
+        const xml = fs.readFileSync(nfoPath, 'utf8');
+        const tag = (name: string) =>
+          decodeXmlEntities(
+            xml.match(new RegExp(`<${name}[^>]*>([\\s\\S]*?)<\\/${name}>`, 'i'))?.[1]?.trim() || ''
+          );
+        const genres = [...xml.matchAll(/<genre[^>]*>([\s\S]*?)<\/genre>/gi)]
+          .map((m) => decodeXmlEntities(m[1].trim()))
+          .filter(Boolean);
+        return {
+          title: tag('title') || undefined,
+          overview: tag('plot') || tag('outline') || undefined,
+          year: tag('year') || undefined,
+          rating: tag('rating') || undefined,
+          genres: genres.length > 0 ? genres : undefined,
+        };
+      } catch {
+        // Ignore broken NFO
+      }
+    }
+    return null;
   }
 
   function findSidecarSubtitle(dirPath: string, baseName: string): string | undefined {
@@ -1157,11 +2081,12 @@ async function startServer() {
     return fs.existsSync(full) ? full : undefined;
   }
 
-  function scanDirectoryLibrary(
+  async function scanDirectoryLibrary(
     rootDir: string,
     libraryKey: 'movies' | 'tv' | 'youtube' | 'music' | 'comics' | 'books' | 'audiobooks',
     allowedExts: Set<string>,
-    kind: 'cinema' | 'music' | 'book' | 'audiobook'
+    kind: 'cinema' | 'music' | 'book' | 'audiobook',
+    config: ServerDirectoryConfig
   ) {
     const items: Array<{
       id: string;
@@ -1175,6 +2100,10 @@ async function startServer() {
       title: string;
       artist?: string;
       album?: string;
+      year?: string | number;
+      description?: string;
+      genres?: string[];
+      rating?: string;
       streamUrl: string;
       downloadUrl: string;
       artworkUrl?: string;
@@ -1182,6 +2111,7 @@ async function startServer() {
       lyricsUrl?: string;
       chaptersUrl?: string;
       pagesUrl?: string;
+      _cacheKey?: string;
     }> = [];
 
     if (!rootDir) return { items, error: undefined as string | undefined };
@@ -1201,6 +2131,7 @@ async function startServer() {
       return { items, error: `Not a directory: ${resolvedRoot}` };
     }
 
+    const useEmbeddedTags = Boolean(isPluginEnabled(config, 'embedded-tags'));
     const rootFolderName = path.basename(resolvedRoot) || libraryKey;
     const queue: string[] = [resolvedRoot];
     const MAX_ITEMS = 1500;
@@ -1250,14 +2181,113 @@ async function startServer() {
         const subtitlePath = kind === 'cinema' ? findSidecarSubtitle(currentDir, baseName) : undefined;
         const lyricsPath = kind === 'music' ? findSidecarLyrics(currentDir, baseName) : undefined;
 
+        let title = baseName;
+        let artist: string | undefined;
+        let album: string | undefined;
+        let year: string | number | undefined;
+        let overview: string | undefined;
+        let genres: string[] | undefined;
+        let rating: string | undefined;
+        let hasEmbeddedCover = false;
+
+        if (kind === 'music' || kind === 'audiobook') {
+          const folderSplit = parentFolder?.includes(' - ')
+            ? parentFolder.split(' - ').map((s) => s.trim())
+            : null;
+          artist =
+            grandparentFolder ||
+            (folderSplit && folderSplit[0]) ||
+            (relParts.length === 2 ? undefined : undefined) ||
+            undefined;
+          album = (folderSplit && folderSplit.slice(1).join(' - ')) || parentFolder || 'Single';
+
+          if (useEmbeddedTags && items.length < 400) {
+            try {
+              const meta = await parseFile(fullPath, { skipCovers: false });
+              if (meta.common.title) title = meta.common.title;
+              if (meta.common.artist) artist = meta.common.artist;
+              else if (meta.common.albumArtist) artist = meta.common.albumArtist;
+              if (meta.common.album) album = meta.common.album;
+              if (meta.common.year) year = meta.common.year;
+              if (meta.common.genres?.length) genres = meta.common.genres;
+              if (meta.common.picture && meta.common.picture.length > 0) {
+                hasEmbeddedCover = true;
+              }
+            } catch {
+              // Ignore unreadable audio headers
+            }
+          }
+
+          if (!artist) {
+            const parsedTrack = normalizeArtistTrackString(baseName);
+            if (parsedTrack.artist) {
+              artist = parsedTrack.artist;
+              if (title === baseName) title = parsedTrack.trackTitle;
+            }
+          }
+        } else if (libraryKey === 'youtube') {
+          artist = parentFolder;
+        } else if (kind === 'cinema') {
+          const parsed = parseTitleAndYear(baseName);
+          year = parsed.year;
+          if (useEmbeddedTags) {
+            const nfo = findSidecarNfo(currentDir, baseName, libraryKey);
+            if (nfo) {
+              if (nfo.title) title = nfo.title;
+              if (nfo.overview) overview = nfo.overview;
+              if (nfo.year) year = nfo.year;
+              if (nfo.rating) rating = nfo.rating;
+              if (nfo.genres) genres = nfo.genres;
+            }
+          }
+        }
+
+        const cacheKey = makeMetadataCacheKey({
+          kind,
+          libraryKey,
+          title,
+          artist,
+          album,
+          year,
+          relativePath,
+        });
+        const cachedMeta = metadataCache.get(cacheKey);
+        if (cachedMeta) {
+          if (!artist && cachedMeta.artist) artist = cachedMeta.artist;
+          if ((!album || album === 'Single') && cachedMeta.album) album = cachedMeta.album;
+          if (!year && cachedMeta.year) year = cachedMeta.year;
+          if (!overview && cachedMeta.overview) overview = cachedMeta.overview;
+          if (!genres && cachedMeta.genres) genres = cachedMeta.genres;
+          if (!rating && cachedMeta.rating) rating = cachedMeta.rating;
+        }
+
+        const posterUrl = cachedMeta?.posterUrl;
+        const backdropUrl = cachedMeta?.backdropUrl;
+
         serverFileIndex.set(id, {
           id,
           filePath: fullPath,
+          libraryKey,
+          kind,
+          title,
+          artist,
+          album,
+          year,
+          overview,
+          genres,
+          rating,
           artworkPath,
+          posterUrl,
+          backdropUrl,
           subtitlePath,
           lyricsPath,
           extension: ext,
         });
+
+        const resolvedArtworkUrl =
+          artworkPath || hasEmbeddedCover || posterUrl
+            ? `/api/server/artwork?id=${encodeURIComponent(id)}`
+            : undefined;
 
         items.push({
           id,
@@ -1268,19 +2298,16 @@ async function startServer() {
           relativePath,
           sizeBytes: fileStat.size,
           modifiedAt: fileStat.mtime.toISOString(),
-          title: baseName,
-          artist:
-            kind === 'music'
-              ? grandparentFolder || parentFolder || 'Local Library'
-              : kind === 'audiobook' || libraryKey === 'youtube'
-              ? parentFolder
-              : undefined,
-          album: kind === 'music' ? parentFolder || 'Singles' : undefined,
+          title,
+          artist: artist || (kind === 'music' ? 'Unknown Artist' : undefined),
+          album: kind === 'music' ? album || 'Single' : undefined,
+          year,
+          description: overview,
+          genres,
+          rating,
           streamUrl: `/api/server/stream?id=${encodeURIComponent(id)}`,
           downloadUrl: `/api/server/stream?id=${encodeURIComponent(id)}&download=1`,
-          artworkUrl: artworkPath
-            ? `/api/server/artwork?id=${encodeURIComponent(id)}`
-            : undefined,
+          artworkUrl: resolvedArtworkUrl,
           subtitleUrl: subtitlePath
             ? `/api/server/subtitle?id=${encodeURIComponent(id)}`
             : undefined,
@@ -1289,6 +2316,7 @@ async function startServer() {
             ext === '.epub' ? `/api/server/epub/chapters?id=${encodeURIComponent(id)}` : undefined,
           pagesUrl:
             ext === '.cbz' ? `/api/server/cbz/pages?id=${encodeURIComponent(id)}` : undefined,
+          _cacheKey: cacheKey,
         });
       }
     }
@@ -1297,20 +2325,17 @@ async function startServer() {
     return { items, error: undefined as string | undefined };
   }
 
-  function scanAllServerLibraries(config: ServerDirectoryConfig) {
+  async function scanAllServerLibraries(config: ServerDirectoryConfig) {
     serverFileIndex.clear();
-    const moviesRes = scanDirectoryLibrary(config.moviesDir, 'movies', VIDEO_EXTS, 'cinema');
-    const tvRes = scanDirectoryLibrary(config.tvDir, 'tv', VIDEO_EXTS, 'cinema');
-    const ytRes = scanDirectoryLibrary(config.youtubeDir, 'youtube', VIDEO_EXTS, 'cinema');
-    const musicRes = scanDirectoryLibrary(config.musicDir, 'music', AUDIO_EXTS, 'music');
-    const comicsRes = scanDirectoryLibrary(config.comicsDir, 'comics', COMIC_EXTS, 'book');
-    const booksRes = scanDirectoryLibrary(config.booksDir, 'books', BOOK_EXTS, 'book');
-    const audioRes = scanDirectoryLibrary(
-      config.audiobooksDir,
-      'audiobooks',
-      AUDIOBOOK_EXTS,
-      'audiobook'
-    );
+    const [moviesRes, tvRes, ytRes, musicRes, comicsRes, booksRes, audioRes] = await Promise.all([
+      scanDirectoryLibrary(config.moviesDir, 'movies', VIDEO_EXTS, 'cinema', config),
+      scanDirectoryLibrary(config.tvDir, 'tv', VIDEO_EXTS, 'cinema', config),
+      scanDirectoryLibrary(config.youtubeDir, 'youtube', VIDEO_EXTS, 'cinema', config),
+      scanDirectoryLibrary(config.musicDir, 'music', AUDIO_EXTS, 'music', config),
+      scanDirectoryLibrary(config.comicsDir, 'comics', COMIC_EXTS, 'book', config),
+      scanDirectoryLibrary(config.booksDir, 'books', BOOK_EXTS, 'book', config),
+      scanDirectoryLibrary(config.audiobooksDir, 'audiobooks', AUDIOBOOK_EXTS, 'audiobook', config),
+    ]);
 
     const errors: Record<string, string> = {};
     if (moviesRes.error) errors.moviesDir = moviesRes.error;
@@ -1321,15 +2346,40 @@ async function startServer() {
     if (booksRes.error) errors.booksDir = booksRes.error;
     if (audioRes.error) errors.audiobooksDir = audioRes.error;
 
+    // Kick off non-blocking online metadata enrichment for items not yet cached
+    const bgCandidates = [
+      ...moviesRes.items,
+      ...tvRes.items,
+      ...musicRes.items,
+      ...comicsRes.items,
+      ...booksRes.items,
+      ...audioRes.items,
+    ]
+      .filter((i) => Boolean(i._cacheKey))
+      .map((i) => ({
+        cacheKey: i._cacheKey!,
+        kind: i.kind,
+        libraryKey: i.sourceLibrary,
+        title: i.title,
+        artist: i.artist,
+        album: i.album,
+        year: i.year,
+        relativePath: i.relativePath,
+      }));
+    triggerBackgroundMetadataEnrichment(bgCandidates, config);
+
+    const stripInternal = <T extends { _cacheKey?: string }>(arr: T[]) =>
+      arr.map(({ _cacheKey: _unused, ...rest }) => rest);
+
     return {
       generatedAt: new Date().toISOString(),
-      movies: moviesRes.items,
-      tvShows: tvRes.items,
-      youtube: ytRes.items,
-      music: musicRes.items,
-      comics: comicsRes.items,
-      books: booksRes.items,
-      audiobooks: audioRes.items,
+      movies: stripInternal(moviesRes.items),
+      tvShows: stripInternal(tvRes.items),
+      youtube: stripInternal(ytRes.items),
+      music: stripInternal(musicRes.items),
+      comics: stripInternal(comicsRes.items),
+      books: stripInternal(booksRes.items),
+      audiobooks: stripInternal(audioRes.items),
       counts: {
         movies: moviesRes.items.length,
         tvShows: tvRes.items.length,
@@ -1343,9 +2393,9 @@ async function startServer() {
     };
   }
 
-  function ensureServerIndexPopulated() {
+  async function ensureServerIndexPopulated() {
     if (serverFileIndex.size === 0) {
-      scanAllServerLibraries(loadServerConfig());
+      await scanAllServerLibraries(loadServerConfig());
     }
   }
 
@@ -1360,6 +2410,8 @@ async function startServer() {
         return 'video/x-matroska';
       case '.mov':
         return 'video/quicktime';
+      case '.avi':
+        return 'video/x-msvideo';
       case '.mp3':
         return 'audio/mpeg';
       case '.flac':
@@ -1387,9 +2439,94 @@ async function startServer() {
     }
   }
 
+  // Streaming MediaGrabber Bridge Media Proxy (handles HTTP 206 Range seeking, Auth Bearer, & remote LAN/Tailscale hosts)
+  app.get('/api/bridge/media', async (req: Request, res: Response) => {
+    const rawPathOrUrl = String(req.query.path || req.query.url || '').trim();
+    if (!rawPathOrUrl) {
+      res.status(400).json({ error: 'path query parameter required.' });
+      return;
+    }
+
+    const config = loadServerConfig();
+    const baseBridge = (String(req.query.server || '') || config.bridgeUrl || '').trim().replace(/\/+$/, '');
+    let targetUrl = rawPathOrUrl;
+    if (!isValidHttpUrl(targetUrl)) {
+      if (!baseBridge || !isValidHttpUrl(baseBridge)) {
+        res.status(400).json({ error: 'MediaGrabber upstream server URL is not configured on server.' });
+        return;
+      }
+      targetUrl = rawPathOrUrl.startsWith('/') ? `${baseBridge}${rawPathOrUrl}` : `${baseBridge}/${rawPathOrUrl}`;
+    }
+
+    const sessionId = `br_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    const controller = new AbortController();
+    activeStreamSessions.set(sessionId, {
+      id: sessionId,
+      title: path.basename(targetUrl.split('?')[0]) || 'Bridge Media Stream',
+      mode: 'Bridge Proxy',
+      quality: 'Direct Proxy',
+      clientIp: req.ip || 'client',
+      startedAt: Date.now(),
+      kill: () => controller.abort(),
+    });
+    req.on('close', () => {
+      activeStreamSessions.delete(sessionId);
+      controller.abort();
+    });
+
+    try {
+      const headers: Record<string, string> = {};
+      if (config.bridgeToken) {
+        headers.Authorization = `Bearer ${config.bridgeToken}`;
+      }
+      if (req.headers.range) {
+        headers.Range = String(req.headers.range);
+      }
+
+      const upstreamRes = await fetch(targetUrl, {
+        headers,
+        signal: controller.signal,
+      });
+
+      res.status(upstreamRes.status);
+      for (const h of ['content-type', 'content-length', 'content-range', 'accept-ranges', 'content-disposition', 'cache-control']) {
+        const val = upstreamRes.headers.get(h);
+        if (val) res.setHeader(h, val);
+      }
+
+      if (!upstreamRes.body) {
+        res.end();
+        activeStreamSessions.delete(sessionId);
+        return;
+      }
+
+      const nodeStream = Readable.fromWeb(upstreamRes.body as unknown as import('stream/web').ReadableStream);
+      nodeStream.on('error', () => {
+        activeStreamSessions.delete(sessionId);
+        if (!res.headersSent) res.status(502).end();
+      });
+      nodeStream.on('end', () => {
+        activeStreamSessions.delete(sessionId);
+      });
+      nodeStream.pipe(res);
+    } catch {
+      activeStreamSessions.delete(sessionId);
+      if (!res.headersSent) res.status(502).json({ error: 'Unable to stream from upstream MediaGrabber.' });
+    }
+  });
+
   app.get('/api/server/config', (_req: Request, res: Response) => {
+    const full = loadServerConfig();
+    const { bridgeToken: _secret, plugins, ...safeConfig } = full;
     res.json({
-      config: loadServerConfig(),
+      config: {
+        ...safeConfig,
+        plugins: (plugins || []).map((p) => ({
+          ...p,
+          apiKey: p.apiKey ? '••••••••' : '',
+        })),
+      },
+      bridgeConfigured: Boolean(full.bridgeUrl && full.bridgeToken),
       platform: process.platform,
       homedir: os.homedir(),
       cwd: process.cwd(),
@@ -1397,13 +2534,15 @@ async function startServer() {
     });
   });
 
-  app.post('/api/server/config', (req: Request, res: Response) => {
+  app.post('/api/server/config', async (req: Request, res: Response) => {
     const body = (req.body || {}) as Partial<ServerDirectoryConfig>;
+    // Never overwrite existing server-stored secret bridgeToken if omitted
     const saved = saveServerConfig(body);
-    const catalog = scanAllServerLibraries(saved);
+    const catalog = await scanAllServerLibraries(saved);
+    const { bridgeToken: _secret, ...safeConfig } = saved;
     res.json({
       ok: true,
-      config: saved,
+      config: safeConfig,
       catalog,
     });
   });
@@ -1417,7 +2556,7 @@ async function startServer() {
       { label: 'App Dir', path: process.cwd() },
     ];
     if (process.platform === 'win32') {
-      for (const letter of ['C', 'D', 'E', 'F']) {
+      for (const letter of ['C', 'D', 'E', 'F', 'G']) {
         const drive = `${letter}:\\`;
         if (fs.existsSync(drive)) {
           roots.push({ label: `${letter}:`, path: drive });
@@ -1456,14 +2595,14 @@ async function startServer() {
     }
   });
 
-  app.get('/api/server/catalog', (_req: Request, res: Response) => {
+  app.get('/api/server/catalog', async (_req: Request, res: Response) => {
     const config = loadServerConfig();
-    const catalog = scanAllServerLibraries(config);
+    const catalog = await scanAllServerLibraries(config);
     res.json(catalog);
   });
 
-  app.get('/api/server/stream', (req: Request, res: Response) => {
-    ensureServerIndexPopulated();
+  app.get('/api/server/stream', async (req: Request, res: Response) => {
+    await ensureServerIndexPopulated();
     const id = String(req.query.id || '').trim();
     const isDownload = String(req.query.download || '') === '1';
     const entry = serverFileIndex.get(id);
@@ -1476,6 +2615,19 @@ async function startServer() {
     const total = stat.size;
     const mime = getMimeType(entry.extension);
 
+    const sessionId = `dir_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    activeStreamSessions.set(sessionId, {
+      id: sessionId,
+      title: entry.title || path.basename(entry.filePath),
+      mode: 'Direct Play',
+      quality: 'Original',
+      clientIp: req.ip || 'client',
+      startedAt: Date.now(),
+    });
+    const cleanup = () => activeStreamSessions.delete(sessionId);
+    req.on('close', cleanup);
+    res.on('finish', cleanup);
+
     if (isDownload) {
       res.setHeader(
         'Content-Disposition',
@@ -1487,12 +2639,14 @@ async function startServer() {
     if (range) {
       const match = range.match(/bytes=(\d+)-(\d*)/);
       if (!match) {
+        cleanup();
         res.status(416).setHeader('Content-Range', `bytes */${total}`).end();
         return;
       }
       const start = parseInt(match[1], 10);
       const end = match[2] ? Math.min(parseInt(match[2], 10), total - 1) : total - 1;
       if (start >= total || end >= total || start > end) {
+        cleanup();
         res.status(416).setHeader('Content-Range', `bytes */${total}`).end();
         return;
       }
@@ -1512,21 +2666,265 @@ async function startServer() {
     fs.createReadStream(entry.filePath).pipe(res);
   });
 
-  app.get('/api/server/artwork', (req: Request, res: Response) => {
-    ensureServerIndexPopulated();
+  // FFprobe Inspector (detect codecs, resolution, duration, and whether browser needs transcoding)
+  app.get('/api/server/probe', async (req: Request, res: Response) => {
+    await ensureServerIndexPopulated();
+    const id = String(req.query.id || '').trim();
+    const bridgePath = String(req.query.bridgePath || '').trim();
+    const config = loadServerConfig();
+    const ffprobe = await resolveBinaryPath(config.transcoding?.ffprobePath || '', 'ffprobe');
+    if (!ffprobe.path) {
+      res.json({ available: false, durationSec: 0, needsTranscode: false });
+      return;
+    }
+
+    let inputTarget = '';
+    let headersArgs: string[] = [];
+    if (id) {
+      const entry = serverFileIndex.get(id);
+      if (!entry || !fs.existsSync(entry.filePath)) {
+        res.status(404).json({ error: 'File not found.' });
+        return;
+      }
+      inputTarget = entry.filePath;
+    } else if (bridgePath && config.bridgeUrl) {
+      inputTarget = isValidHttpUrl(bridgePath)
+        ? bridgePath
+        : `${config.bridgeUrl.replace(/\/+$/, '')}${bridgePath.startsWith('/') ? bridgePath : `/${bridgePath}`}`;
+      if (config.bridgeToken) {
+        headersArgs = ['-headers', `Authorization: Bearer ${config.bridgeToken}\r\n`];
+      }
+    } else {
+      res.status(400).json({ error: 'id or bridgePath required.' });
+      return;
+    }
+
+    try {
+      const { stdout } = await execFileAsync(
+        ffprobe.path,
+        [...headersArgs, '-v', 'quiet', '-print_format', 'json', '-show_format', '-show_streams', inputTarget],
+        8000
+      );
+      const parsed = JSON.parse(stdout) as {
+        format?: { duration?: string; bit_rate?: string; format_name?: string };
+        streams?: Array<{ codec_type?: string; codec_name?: string; width?: number; height?: number }>;
+      };
+      const vStream = parsed.streams?.find((s) => s.codec_type === 'video');
+      const aStream = parsed.streams?.find((s) => s.codec_type === 'audio');
+      const vCodec = (vStream?.codec_name || '').toLowerCase();
+      const aCodec = (aStream?.codec_name || '').toLowerCase();
+      const unsafeVideo = Boolean(vCodec && !['h264', 'vp8', 'vp9', 'av1'].includes(vCodec));
+      const unsafeAudio = Boolean(aCodec && !['aac', 'mp3', 'opus', 'vorbis', 'flac', 'pcm_s16le'].includes(aCodec));
+
+      res.json({
+        available: true,
+        durationSec: Number(parsed.format?.duration || 0),
+        bitrateKbps: parsed.format?.bit_rate ? Math.round(Number(parsed.format.bit_rate) / 1000) : 0,
+        container: parsed.format?.format_name || '',
+        videoCodec: vCodec || null,
+        audioCodec: aCodec || null,
+        width: vStream?.width || null,
+        height: vStream?.height || null,
+        needsTranscode: unsafeVideo || unsafeAudio,
+      });
+    } catch {
+      res.json({ available: true, durationSec: 0, needsTranscode: false });
+    }
+  });
+
+  // Real-time FFmpeg Transcoder (supports local server files + authenticated MediaGrabber streams, CPU + GPU hwaccel, & seeking via ?t=seconds)
+  app.get('/api/server/transcode', async (req: Request, res: Response) => {
+    await ensureServerIndexPopulated();
+    const id = String(req.query.id || '').trim();
+    const bridgePath = String(req.query.bridgePath || '').trim();
+    const kind = String(req.query.kind || 'video') === 'audio' ? 'audio' : 'video';
+    const quality = String(req.query.quality || '720p');
+    const seekSec = Math.max(0, Number(req.query.t || 0) || 0);
+
+    const config = loadServerConfig();
+    const tc = config.transcoding || DEFAULT_TRANSCODING_CONFIG;
+    const ffmpeg = await resolveBinaryPath(tc.ffmpegPath || '', 'ffmpeg');
+    if (!ffmpeg.path) {
+      res.status(503).json({ error: 'FFmpeg binary is not installed or configured on the server.' });
+      return;
+    }
+
+    let inputTarget = '';
+    let title = 'Transcoded Stream';
+    const headerArgs: string[] = [];
+
+    if (id) {
+      const entry = serverFileIndex.get(id);
+      if (!entry || !fs.existsSync(entry.filePath)) {
+        res.status(404).json({ error: 'File not found in server library.' });
+        return;
+      }
+      inputTarget = entry.filePath;
+      title = entry.title;
+    } else if (bridgePath && config.bridgeUrl) {
+      inputTarget = isValidHttpUrl(bridgePath)
+        ? bridgePath
+        : `${config.bridgeUrl.replace(/\/+$/, '')}${bridgePath.startsWith('/') ? bridgePath : `/${bridgePath}`}`;
+      title = path.basename(inputTarget.split('?')[0]) || 'Bridge Transcode';
+      if (config.bridgeToken) {
+        headerArgs.push('-headers', `Authorization: Bearer ${config.bridgeToken}\r\n`);
+      }
+    } else {
+      res.status(400).json({ error: 'id or bridgePath is required.' });
+      return;
+    }
+
+    const args: string[] = ['-hide_banner', '-loglevel', 'error', ...headerArgs];
+    if (seekSec > 0) {
+      args.push('-ss', String(seekSec));
+    }
+    args.push('-i', inputTarget);
+
+    if (kind === 'audio') {
+      args.push('-vn', '-c:a', 'libmp3lame', '-b:a', tc.audioBitrate || '192k', '-f', 'mp3', 'pipe:1');
+      res.setHeader('Content-Type', 'audio/mpeg');
+    } else {
+      const maxHeight = quality === '1080p' ? 1080 : quality === '480p' ? 480 : quality === '720p' ? 720 : 0;
+      const videoBitrate = quality === '1080p' ? '8000k' : quality === '480p' ? '2000k' : '4000k';
+
+      if (tc.hwAccel === 'nvenc') {
+        args.push('-c:v', 'h264_nvenc', '-preset', 'p4');
+        if (maxHeight) args.push('-vf', `scale=-2:'min(${maxHeight},ih)'`);
+      } else if (tc.hwAccel === 'qsv') {
+        args.push('-c:v', 'h264_qsv', '-preset', 'veryfast');
+        if (maxHeight) args.push('-vf', `scale=-2:'min(${maxHeight},ih)'`);
+      } else if (tc.hwAccel === 'vaapi') {
+        args.push('-vaapi_device', '/dev/dri/renderD128');
+        args.push(
+          '-vf',
+          maxHeight
+            ? `format=nv12,hwupload,scale_vaapi=-2:'min(${maxHeight},ih)'`
+            : 'format=nv12,hwupload',
+          '-c:v',
+          'h264_vaapi'
+        );
+      } else if (tc.hwAccel === 'videotoolbox') {
+        args.push('-c:v', 'h264_videotoolbox');
+        if (maxHeight) args.push('-vf', `scale=-2:'min(${maxHeight},ih)'`);
+      } else {
+        args.push('-c:v', 'libx264', '-preset', tc.preset || 'veryfast', '-crf', '22', '-pix_fmt', 'yuv420p');
+        if (maxHeight) args.push('-vf', `scale=-2:'min(${maxHeight},ih)'`);
+      }
+
+      if (quality !== 'original') {
+        args.push('-b:v', videoBitrate, '-maxrate', videoBitrate, '-bufsize', videoBitrate);
+      }
+
+      args.push(
+        '-c:a',
+        'aac',
+        '-ac',
+        '2',
+        '-b:a',
+        tc.audioBitrate || '192k',
+        '-movflags',
+        'frag_keyframe+empty_moov+default_base_moof',
+        '-f',
+        'mp4',
+        'pipe:1'
+      );
+      res.setHeader('Content-Type', 'video/mp4');
+    }
+
+    res.setHeader('Cache-Control', 'no-store');
+    const proc = spawn(ffmpeg.path, args, { shell: false });
+
+    const sessionId = `tc_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    activeStreamSessions.set(sessionId, {
+      id: sessionId,
+      title,
+      mode: 'Transcode',
+      quality: `${kind === 'audio' ? 'MP3 ' + (tc.audioBitrate || '192k') : quality} (${tc.hwAccel === 'none' ? 'CPU' : tc.hwAccel.toUpperCase()})`,
+      clientIp: req.ip || 'client',
+      startedAt: Date.now(),
+      kill: () => {
+        try {
+          proc.kill('SIGKILL');
+        } catch {
+          // Ignore already exited
+        }
+      },
+    });
+
+    const cleanup = () => {
+      activeStreamSessions.delete(sessionId);
+      try {
+        if (!proc.killed) proc.kill('SIGKILL');
+      } catch {
+        // Ignore
+      }
+    };
+
+    req.on('close', cleanup);
+    proc.on('close', () => activeStreamSessions.delete(sessionId));
+    proc.on('error', () => {
+      cleanup();
+      if (!res.headersSent) res.status(500).end();
+    });
+
+    proc.stdout.pipe(res);
+  });
+
+  app.get('/api/server/artwork', async (req: Request, res: Response) => {
+    await ensureServerIndexPopulated();
     const id = String(req.query.id || '').trim();
     const entry = serverFileIndex.get(id);
-    if (!entry?.artworkPath || !fs.existsSync(entry.artworkPath)) {
+    if (!entry) {
       res.status(404).end();
       return;
     }
-    res.setHeader('Content-Type', getMimeType(path.extname(entry.artworkPath)));
-    res.setHeader('Cache-Control', 'public, max-age=3600');
-    fs.createReadStream(entry.artworkPath).pipe(res);
+
+    // 1. Sidecar image file on disk
+    if (entry.artworkPath && fs.existsSync(entry.artworkPath)) {
+      res.setHeader('Content-Type', getMimeType(path.extname(entry.artworkPath)));
+      res.setHeader('Cache-Control', 'public, max-age=3600');
+      fs.createReadStream(entry.artworkPath).pipe(res);
+      return;
+    }
+
+    // 2. Embedded cover artwork inside MP3 / FLAC / M4A / M4B tags
+    if ((entry.kind === 'music' || entry.kind === 'audiobook') && fs.existsSync(entry.filePath)) {
+      try {
+        const meta = await parseFile(entry.filePath, { skipCovers: false });
+        const pic = meta.common.picture?.[0];
+        if (pic?.data) {
+          res.setHeader('Content-Type', pic.format || 'image/jpeg');
+          res.setHeader('Cache-Control', 'public, max-age=3600');
+          res.send(Buffer.from(pic.data));
+          return;
+        }
+      } catch {
+        // Fall through to fetched online metadata poster
+      }
+    }
+
+    // 3. Cached/fetched Jellyfin-style online poster (proxy via server so remote CORS/referrers never fail)
+    const posterUrl = entry.posterUrl;
+    if (posterUrl && isValidHttpUrl(posterUrl)) {
+      try {
+        const upstream = await fetch(posterUrl, { signal: AbortSignal.timeout(5000) });
+        if (upstream.ok) {
+          res.setHeader('Content-Type', upstream.headers.get('content-type') || 'image/jpeg');
+          res.setHeader('Cache-Control', 'public, max-age=86400');
+          const buf = Buffer.from(await upstream.arrayBuffer());
+          res.send(buf);
+          return;
+        }
+      } catch {
+        // Ignore upstream artwork error
+      }
+    }
+
+    res.status(404).end();
   });
 
-  app.get('/api/server/subtitle', (req: Request, res: Response) => {
-    ensureServerIndexPopulated();
+  app.get('/api/server/subtitle', async (req: Request, res: Response) => {
+    await ensureServerIndexPopulated();
     const id = String(req.query.id || '').trim();
     const entry = serverFileIndex.get(id);
     if (!entry?.subtitlePath || !fs.existsSync(entry.subtitlePath)) {
@@ -1545,8 +2943,8 @@ async function startServer() {
     res.send(raw);
   });
 
-  app.get('/api/server/lyrics', (req: Request, res: Response) => {
-    ensureServerIndexPopulated();
+  app.get('/api/server/lyrics', async (req: Request, res: Response) => {
+    await ensureServerIndexPopulated();
     const id = String(req.query.id || '').trim();
     const entry = serverFileIndex.get(id);
     if (!entry?.lyricsPath || !fs.existsSync(entry.lyricsPath)) {
@@ -1555,6 +2953,276 @@ async function startServer() {
     }
     res.setHeader('Content-Type', 'text/plain; charset=utf-8');
     res.send(fs.readFileSync(entry.lyricsPath, 'utf8'));
+  });
+
+  // Jellyfin-Style Metadata Endpoints (Enrich Batch, Refresh All, Search & Identify)
+  app.post('/api/metadata/enrich-batch', async (req: Request, res: Response) => {
+    const config = loadServerConfig();
+    const items = Array.isArray(req.body?.items) ? (req.body.items as Array<{
+      id: string;
+      kind: string;
+      sourceLibrary?: string;
+      title: string;
+      artist?: string;
+      album?: string;
+      year?: string | number;
+      relativePath?: string;
+    }>) : [];
+
+    const enriched: Record<string, MetadataRecord> = {};
+    for (const item of items.slice(0, 60)) {
+      if (!item?.id || !item?.title || item.sourceLibrary === 'youtube') continue;
+      const key = makeMetadataCacheKey({
+        kind: item.kind || 'cinema',
+        libraryKey: item.sourceLibrary,
+        title: item.title,
+        artist: item.artist,
+        album: item.album,
+        year: item.year,
+        relativePath: item.relativePath,
+      });
+      const hit = await resolveOnlineMetadata(
+        {
+          cacheKey: key,
+          kind: item.kind || 'cinema',
+          libraryKey: item.sourceLibrary,
+          title: item.title,
+          artist: item.artist,
+          album: item.album,
+          year: item.year,
+          relativePath: item.relativePath,
+        },
+        config,
+        false
+      );
+      if (hit) enriched[item.id] = hit;
+    }
+    res.json({ enriched });
+  });
+
+  app.post('/api/metadata/refresh', async (req: Request, res: Response) => {
+    const force = Boolean(req.body?.force);
+    const clear = Boolean(req.body?.clear);
+    if (clear) {
+      metadataCache.clear();
+      scheduleSaveMetadataCache();
+    }
+    const config = loadServerConfig();
+    await ensureServerIndexPopulated();
+
+    let refreshed = 0;
+    const seen = new Set<string>();
+    for (const entry of serverFileIndex.values()) {
+      if (entry.libraryKey === 'youtube') continue;
+      const cacheKey = makeMetadataCacheKey({
+        kind: entry.kind,
+        libraryKey: entry.libraryKey,
+        title: entry.title,
+        artist: entry.artist,
+        album: entry.album,
+        year: entry.year,
+        relativePath: path.basename(entry.filePath),
+      });
+      if (seen.has(cacheKey)) continue;
+      seen.add(cacheKey);
+      if (seen.size > 40) break;
+      const hit = await resolveOnlineMetadata(
+        {
+          cacheKey,
+          kind: entry.kind,
+          libraryKey: entry.libraryKey,
+          title: entry.title,
+          artist: entry.artist,
+          album: entry.album,
+          year: entry.year,
+        },
+        config,
+        force
+      );
+      if (hit) refreshed += 1;
+    }
+
+    const catalog = await scanAllServerLibraries(config);
+    res.json({ ok: true, refreshed, cachedTotal: metadataCache.size, catalog });
+  });
+
+  app.post('/api/metadata/identify', async (req: Request, res: Response) => {
+    const config = loadServerConfig();
+    const { kind, sourceLibrary, title, artist, album, year, relativePath, searchQuery } = req.body || {};
+    if (!title && !searchQuery) {
+      res.status(400).json({ error: 'title or searchQuery required.' });
+      return;
+    }
+    const cacheKey = makeMetadataCacheKey({
+      kind: kind || 'cinema',
+      libraryKey: sourceLibrary,
+      title: String(title || searchQuery),
+      artist,
+      album,
+      year,
+      relativePath,
+    });
+    const record = await resolveOnlineMetadata(
+      {
+        cacheKey,
+        kind: kind || 'cinema',
+        libraryKey: sourceLibrary,
+        title: String(searchQuery || title),
+        artist,
+        album,
+        year,
+        relativePath,
+      },
+      config,
+      true
+    );
+    const catalog = await scanAllServerLibraries(config);
+    res.json({ ok: true, record, catalog });
+  });
+
+  // Admin Dashboard Endpoints (System Telemetry, FFmpeg, Active Streams, Plugins, Bridge Sync)
+  app.get('/api/admin/overview', async (_req: Request, res: Response) => {
+    const config = loadServerConfig();
+    const [ffmpeg, ffprobe] = await Promise.all([
+      resolveBinaryPath(config.transcoding?.ffmpegPath || '', 'ffmpeg'),
+      resolveBinaryPath(config.transcoding?.ffprobePath || '', 'ffprobe'),
+    ]);
+
+    const { bridgeToken: _secret, plugins, ...safeConfig } = config;
+    res.json({
+      system: {
+        hostname: os.hostname(),
+        platform: process.platform,
+        arch: process.arch,
+        cpus: os.cpus().length,
+        totalMemMb: Math.round(os.totalmem() / (1024 * 1024)),
+        freeMemMb: Math.round(os.freemem() / (1024 * 1024)),
+        uptimeSec: Math.round(process.uptime()),
+        nodeVersion: process.version,
+        port: PORT,
+        configPath: CONFIG_FILE_PATH,
+      },
+      ffmpeg: {
+        available: Boolean(ffmpeg.path),
+        ffmpegPath: ffmpeg.path,
+        ffmpegVersion: ffmpeg.version,
+        ffprobeAvailable: Boolean(ffprobe.path),
+        ffprobePath: ffprobe.path,
+      },
+      transcoding: config.transcoding || DEFAULT_TRANSCODING_CONFIG,
+      plugins: (plugins || []).map((p) => ({
+        ...p,
+        apiKey: p.apiKey ? '••••••••' : '',
+        hasApiKey: Boolean(p.apiKey),
+      })),
+      activeSessions: Array.from(activeStreamSessions.values()).map(({ kill: _k, ...rest }) => rest),
+      metadataCacheCount: metadataCache.size,
+      indexedFilesCount: serverFileIndex.size,
+      bridge: {
+        url: safeConfig.bridgeUrl || '',
+        configured: Boolean(config.bridgeUrl && config.bridgeToken),
+      },
+    });
+  });
+
+  app.post('/api/admin/transcoding', (req: Request, res: Response) => {
+    const saved = saveServerConfig({ transcoding: req.body });
+    res.json({ ok: true, transcoding: saved.transcoding });
+  });
+
+  app.post('/api/admin/bridge', (req: Request, res: Response) => {
+    const url = String(req.body?.url || '').trim();
+    const token = req.body?.token !== undefined ? String(req.body.token).trim() : undefined;
+    const saved = saveServerConfig({
+      bridgeUrl: url,
+      ...(token ? { bridgeToken: token } : {}),
+    });
+    res.json({
+      ok: true,
+      bridge: {
+        url: saved.bridgeUrl || '',
+        configured: Boolean(saved.bridgeUrl && saved.bridgeToken),
+      },
+    });
+  });
+
+  app.post('/api/admin/plugins', (req: Request, res: Response) => {
+    const config = loadServerConfig();
+    const current = config.plugins || [];
+    const incoming = req.body as Partial<PluginConfig>;
+    if (!incoming?.id) {
+      res.status(400).json({ error: 'Plugin id is required.' });
+      return;
+    }
+
+    const idx = current.findIndex((p) => p.id === incoming.id);
+    let nextPlugins: PluginConfig[];
+    if (idx >= 0) {
+      nextPlugins = current.map((p) => {
+        if (p.id !== incoming.id) return p;
+        const cleanApiKey =
+          incoming.apiKey !== undefined && incoming.apiKey !== '••••••••'
+            ? String(incoming.apiKey).trim()
+            : p.apiKey;
+        return {
+          ...p,
+          ...incoming,
+          apiKey: cleanApiKey,
+        };
+      });
+    } else {
+      nextPlugins = [
+        ...current,
+        {
+          id: String(incoming.id).replace(/[^a-z0-9-_]/gi, '-').toLowerCase(),
+          name: String(incoming.name || incoming.id),
+          version: String(incoming.version || '1.0.0'),
+          author: String(incoming.author || 'Custom Plugin'),
+          category: incoming.category || 'metadata',
+          description: String(incoming.description || 'User-installed plugin'),
+          enabled: incoming.enabled ?? true,
+          builtIn: false,
+          supports: incoming.supports || ['movies', 'tv', 'music'],
+          endpointUrl: incoming.endpointUrl ? String(incoming.endpointUrl).trim() : undefined,
+          apiKey: incoming.apiKey ? String(incoming.apiKey).trim() : undefined,
+        },
+      ];
+    }
+
+    const saved = saveServerConfig({ plugins: nextPlugins });
+    res.json({
+      ok: true,
+      plugins: (saved.plugins || []).map((p) => ({
+        ...p,
+        apiKey: p.apiKey ? '••••••••' : '',
+        hasApiKey: Boolean(p.apiKey),
+      })),
+    });
+  });
+
+  app.delete('/api/admin/plugins/:id', (req: Request, res: Response) => {
+    const id = String(req.params.id || '');
+    const config = loadServerConfig();
+    const nextPlugins = (config.plugins || []).filter((p) => p.builtIn || p.id !== id);
+    const saved = saveServerConfig({ plugins: nextPlugins });
+    res.json({
+      ok: true,
+      plugins: (saved.plugins || []).map((p) => ({
+        ...p,
+        apiKey: p.apiKey ? '••••••••' : '',
+        hasApiKey: Boolean(p.apiKey),
+      })),
+    });
+  });
+
+  app.post('/api/admin/sessions/:id/kill', (req: Request, res: Response) => {
+    const id = String(req.params.id || '');
+    const session = activeStreamSessions.get(id);
+    if (session) {
+      session.kill?.();
+      activeStreamSessions.delete(id);
+    }
+    res.json({ ok: true });
   });
 
   function stripHtmlTags(html: string): string {

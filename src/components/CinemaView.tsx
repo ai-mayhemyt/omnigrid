@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from 'react';
-import { Film, FolderOpen, Play, Search, Settings } from 'lucide-react';
+import { Film, FolderOpen, Play, RefreshCw, Search, Settings } from 'lucide-react';
 import { MediaItem, PlaybackProgress } from '../types/omnigrid';
 import { formatBytes, formatDuration, groupCinemaByFolder } from '../utils/format';
 import { MediaArtwork } from './MediaArtwork';
@@ -9,18 +9,22 @@ interface CinemaViewProps {
   mode?: 'movies' | 'tv' | 'all';
   items: MediaItem[];
   progressMap: Record<string, PlaybackProgress>;
+  isRefreshingMetadata?: boolean;
   onSelectVideo: (item: MediaItem | null) => void;
   onOpenLocalFiles: () => void;
   onGoToSettings: () => void;
+  onRefreshMetadata?: () => void;
 }
 
 export const CinemaView: React.FC<CinemaViewProps> = ({
   mode = 'all',
   items,
   progressMap,
+  isRefreshingMetadata = false,
   onSelectVideo,
   onOpenLocalFiles,
   onGoToSettings,
+  onRefreshMetadata,
 }) => {
   const [search, setSearch] = useState('');
   const [viewMode, setViewMode] = useState<'rails' | 'grid'>(mode === 'movies' ? 'grid' : 'rails');
@@ -32,12 +36,17 @@ export const CinemaView: React.FC<CinemaViewProps> = ({
       (i) =>
         i.title.toLowerCase().includes(q) ||
         i.relativePath.toLowerCase().includes(q) ||
-        i.filename.toLowerCase().includes(q)
+        i.filename.toLowerCase().includes(q) ||
+        (i.genres || []).some((g) => g.toLowerCase().includes(q))
     );
   }, [items, search]);
 
   const folderGroups = useMemo(() => groupCinemaByFolder(filteredItems), [filteredItems]);
-  const spotlightItem = filteredItems[0] || items[0] || null;
+  const spotlightItem =
+    filteredItems.find((i) => Boolean(i.artworkUrl || i.description)) ||
+    filteredItems[0] ||
+    items[0] ||
+    null;
 
   const renderVideoCard = (item: MediaItem, widthClass = 'w-full') => {
     const prog = progressMap[item.id];
@@ -76,8 +85,15 @@ export const CinemaView: React.FC<CinemaViewProps> = ({
           {item.title}
         </p>
         <p className="font-mono-data truncate text-xs text-[#94A3B8]">
-          {item.extension.replace('.', '').toUpperCase()} · {formatBytes(item.sizeBytes)}
-          {prog && prog.positionSec > 5 ? ` · ${formatDuration(prog.positionSec)}` : ''}
+          {[
+            item.year ? String(item.year) : null,
+            item.rating ? `★ ${item.rating}` : null,
+            item.extension.replace('.', '').toUpperCase(),
+            formatBytes(item.sizeBytes),
+            prog && prog.positionSec > 5 ? formatDuration(prog.positionSec) : null,
+          ]
+            .filter(Boolean)
+            .join(' · ')}
         </p>
       </button>
     );
@@ -88,7 +104,7 @@ export const CinemaView: React.FC<CinemaViewProps> = ({
       {/* Cinema Spotlight Banner when items exist */}
       {spotlightItem && (
         <section className="relative overflow-hidden rounded-2xl border border-[#1E293B] bg-[#07090F]">
-          <div className="relative min-h-[260px] md:min-h-[310px]">
+          <div className="relative min-h-[260px] md:min-h-[320px]">
             <img
               src={
                 spotlightItem.artworkUrl ||
@@ -98,12 +114,19 @@ export const CinemaView: React.FC<CinemaViewProps> = ({
               referrerPolicy="no-referrer"
               className="absolute inset-0 h-full w-full object-cover opacity-50"
             />
-            <div className="absolute inset-0 bg-gradient-to-r from-[#0A0D14] via-[#0A0D14]/80 to-transparent" />
+            <div className="absolute inset-0 bg-gradient-to-r from-[#0A0D14] via-[#0A0D14]/85 to-transparent" />
             <div className="absolute inset-0 bg-gradient-to-t from-[#0A0D14] via-transparent to-transparent" />
-            <div className="relative z-10 flex min-h-[260px] flex-col justify-end p-6 md:min-h-[310px] md:p-8 lg:max-w-2xl">
-              <p className="font-mono-data text-xs text-[#2563EB]">
-                Featured Screening · {spotlightItem.extension.replace('.', '').toUpperCase()} ·{' '}
-                {formatBytes(spotlightItem.sizeBytes)}
+            <div className="relative z-10 flex min-h-[260px] flex-col justify-end p-6 md:min-h-[320px] md:p-8 lg:max-w-2xl">
+              <p className="font-mono-data text-xs text-[#38BDF8]">
+                {[
+                  'Featured Screening',
+                  spotlightItem.year ? String(spotlightItem.year) : null,
+                  spotlightItem.rating ? `★ ${spotlightItem.rating}` : null,
+                  spotlightItem.genres?.slice(0, 2).join(', ') || null,
+                  spotlightItem.extension.replace('.', '').toUpperCase(),
+                ]
+                  .filter(Boolean)
+                  .join(' · ')}
               </p>
               <h1
                 className="font-display mt-2 text-2xl font-extrabold text-white md:text-4xl"
@@ -111,9 +134,15 @@ export const CinemaView: React.FC<CinemaViewProps> = ({
               >
                 {spotlightItem.title}
               </h1>
-              <p className="mt-2 truncate text-xs text-[#94A3B8]">
-                {spotlightItem.relativePath}
-              </p>
+              {spotlightItem.description ? (
+                <p className="mt-2 line-clamp-2 text-xs leading-relaxed text-[#CBD5E1]">
+                  {spotlightItem.description}
+                </p>
+              ) : (
+                <p className="mt-2 truncate text-xs text-[#94A3B8]">
+                  {spotlightItem.relativePath}
+                </p>
+              )}
               <div className="mt-5">
                 <button
                   type="button"
@@ -136,12 +165,24 @@ export const CinemaView: React.FC<CinemaViewProps> = ({
             {mode === 'movies' ? 'Movies' : mode === 'tv' ? 'TV Shows' : 'Cinema & TV'}
           </h2>
           <p className="text-xs text-[#94A3B8]">
-            {items.length} {mode === 'tv' ? 'episodes' : 'titles'} · HTTP 206 byte-range seeking and
-            subtitles
+            {items.length} {mode === 'tv' ? 'episodes' : 'titles'} · Direct Play, FFmpeg
+            Transcoding & Metadata Posters
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-3">
+          {onRefreshMetadata && items.length > 0 && (
+            <button
+              type="button"
+              disabled={isRefreshingMetadata}
+              onClick={onRefreshMetadata}
+              className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-[#1E293B] bg-[#111622] px-3 text-xs font-medium text-[#F1F5F9] hover:bg-[#161D2D] disabled:opacity-50 whitespace-nowrap shrink-0"
+            >
+              <RefreshCw size={13} className={isRefreshingMetadata ? 'animate-spin' : ''} />
+              {isRefreshingMetadata ? 'Fetching Covers...' : 'Fetch Metadata'}
+            </button>
+          )}
+
           <div className="relative">
             <Search
               size={15}
@@ -151,7 +192,7 @@ export const CinemaView: React.FC<CinemaViewProps> = ({
               type="search"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
-              placeholder="Search titles or series..."
+              placeholder="Search titles, genres, series..."
               className="h-9 w-56 rounded-lg border border-[#1E293B] bg-[#111622] pr-3 pl-9 text-sm text-[#F1F5F9] placeholder:text-[#94A3B8]/60"
             />
           </div>
@@ -194,7 +235,7 @@ export const CinemaView: React.FC<CinemaViewProps> = ({
           </h3>
           <p className="mt-2 max-w-md text-sm text-[#94A3B8]">
             Set your {mode === 'tv' ? 'TV Shows' : 'Movies'} server folder in Settings to stream
-            `.mp4`, `.mkv`, `.webm`, `.mov`, or `.m4v` files, or open local videos directly.
+            `.mp4`, `.mkv`, `.webm`, `.mov`, or `.avi` files, or open local videos directly.
           </p>
           <div className="mt-6 flex flex-wrap justify-center gap-3">
             <button
