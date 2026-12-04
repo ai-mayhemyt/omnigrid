@@ -7,6 +7,10 @@ import {
   GrabRequest,
   MediaItem,
   RadioNowPlaying,
+  ServerBrowseResponse,
+  ServerCatalogResponse,
+  ServerConfigResponse,
+  ServerDirectoryConfig,
 } from '../types/omnigrid';
 
 export const DEFAULT_BRIDGE_SETTINGS: BridgeSettings = {
@@ -20,13 +24,30 @@ export const DEFAULT_BRIDGE_SETTINGS: BridgeSettings = {
   liveTvEpgUrl: '',
 };
 
+export const DEFAULT_SERVER_CONFIG: ServerDirectoryConfig = {
+  moviesDir: '',
+  tvDir: '',
+  youtubeDir: '',
+  musicDir: '',
+  comicsDir: '',
+  booksDir: '',
+  audiobooksDir: '',
+  liveTvM3uUrl: '',
+  liveTvEpgUrl: '',
+};
+
 export function normalizeServerUrl(url: string): string {
   return url.trim().replace(/\/+$/, '');
 }
 
 export function resolveBridgeUrl(serverUrl: string, pathOrUrl: string): string {
   if (!pathOrUrl) return '';
-  if (/^https?:\/\//i.test(pathOrUrl) || pathOrUrl.startsWith('blob:') || pathOrUrl.startsWith('data:')) {
+  if (
+    pathOrUrl.startsWith('/api/server/') ||
+    /^https?:\/\//i.test(pathOrUrl) ||
+    pathOrUrl.startsWith('blob:') ||
+    pathOrUrl.startsWith('data:')
+  ) {
     return pathOrUrl;
   }
   const base = normalizeServerUrl(serverUrl);
@@ -39,6 +60,21 @@ async function bridgeFetch<T>(
   pathOrUrl: string,
   init?: RequestInit
 ): Promise<T> {
+  if (pathOrUrl.startsWith('/api/server/')) {
+    const res = await fetch(pathOrUrl, init);
+    if (!res.ok) {
+      let msg = `Request failed (${res.status})`;
+      try {
+        const body = (await res.json()) as { error?: string };
+        msg = body.error || msg;
+      } catch {
+        // Keep status message
+      }
+      throw new Error(msg);
+    }
+    return (await res.json()) as T;
+  }
+
   const targetUrl = resolveBridgeUrl(settings.serverUrl, pathOrUrl);
   if (!targetUrl) {
     throw new Error('MediaGrabber server URL is not configured.');
@@ -73,6 +109,44 @@ async function bridgeFetch<T>(
   }
 
   return (await response.json()) as T;
+}
+
+export async function fetchServerConfig(): Promise<ServerConfigResponse> {
+  const res = await fetch('/api/server/config');
+  if (!res.ok) throw new Error(`Failed to fetch server config (${res.status})`);
+  return (await res.json()) as ServerConfigResponse;
+}
+
+export async function saveServerConfig(
+  config: ServerDirectoryConfig
+): Promise<{ ok: boolean; config: ServerDirectoryConfig; catalog: ServerCatalogResponse }> {
+  const res = await fetch('/api/server/config', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(config),
+  });
+  if (!res.ok) throw new Error(`Failed to save server config (${res.status})`);
+  return (await res.json()) as {
+    ok: boolean;
+    config: ServerDirectoryConfig;
+    catalog: ServerCatalogResponse;
+  };
+}
+
+export async function fetchServerCatalog(): Promise<ServerCatalogResponse> {
+  const res = await fetch('/api/server/catalog');
+  if (!res.ok) throw new Error(`Failed to scan server directories (${res.status})`);
+  return (await res.json()) as ServerCatalogResponse;
+}
+
+export async function browseServerDirectory(dir?: string): Promise<ServerBrowseResponse> {
+  const query = dir ? `?dir=${encodeURIComponent(dir)}` : '';
+  const res = await fetch(`/api/server/browse${query}`);
+  const data = (await res.json()) as ServerBrowseResponse;
+  if (!res.ok && !data.roots) {
+    throw new Error(data.error || `Unable to browse directory (${res.status})`);
+  }
+  return data;
 }
 
 export async function verifyBridge(settings: BridgeSettings): Promise<BridgeVerifyResponse> {
@@ -185,8 +259,10 @@ export function buildCbzPageImageUrl(
   item: MediaItem,
   pageIndex: number
 ): string {
-  // Derive /api/books/cbz/page from pagesUrl (preserving exp & sig query params)
   if (!item.pagesUrl) return '';
+  if (item.pagesUrl.startsWith('/api/server/')) {
+    return `${item.pagesUrl.replace('/cbz/pages', '/cbz/page')}&page=${pageIndex}`;
+  }
   try {
     const parsed = new URL(resolveBridgeUrl(settings.serverUrl, item.pagesUrl));
     parsed.pathname = parsed.pathname.replace(/\/pages\/?$/, '/page');
@@ -206,6 +282,12 @@ export async function fetchLyricsText(
 ): Promise<string | null> {
   if (item.localLyricsText) return item.localLyricsText;
   if (!item.lyricsUrl) return null;
+
+  if (item.lyricsUrl.startsWith('/api/server/')) {
+    const res = await fetch(item.lyricsUrl);
+    if (!res.ok) return null;
+    return await res.text();
+  }
 
   const targetUrl = resolveBridgeUrl(settings.serverUrl, item.lyricsUrl);
   const endpoint = settings.useRelay

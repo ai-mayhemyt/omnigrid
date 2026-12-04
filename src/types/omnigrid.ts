@@ -46,6 +46,7 @@ export interface BridgeVerifyResponse {
 export interface MediaItem {
   id: string;
   kind: MediaKind;
+  sourceLibrary?: string;
   filename: string;
   extension: string;
   relativePath: string;
@@ -67,6 +68,55 @@ export interface MediaItem {
   isLocal?: boolean;
   localFile?: File;
   localLyricsText?: string;
+}
+
+export interface ServerDirectoryConfig {
+  moviesDir: string;
+  tvDir: string;
+  youtubeDir: string;
+  musicDir: string;
+  comicsDir: string;
+  booksDir: string;
+  audiobooksDir: string;
+  liveTvM3uUrl: string;
+  liveTvEpgUrl: string;
+}
+
+export interface ServerConfigResponse {
+  config: ServerDirectoryConfig;
+  platform: string;
+  homedir: string;
+  cwd: string;
+  configPath: string;
+}
+
+export interface ServerCatalogResponse {
+  generatedAt: string;
+  movies: MediaItem[];
+  tvShows: MediaItem[];
+  youtube: MediaItem[];
+  music: MediaItem[];
+  comics: MediaItem[];
+  books: MediaItem[];
+  audiobooks: MediaItem[];
+  counts: {
+    movies: number;
+    tvShows: number;
+    youtube: number;
+    music: number;
+    comics: number;
+    books: number;
+    audiobooks: number;
+  };
+  errors: Record<string, string>;
+}
+
+export interface ServerBrowseResponse {
+  currentDir: string;
+  parentDir: string | null;
+  directories: Array<{ name: string; path: string }>;
+  roots: Array<{ label: string; path: string }>;
+  error?: string;
 }
 
 export interface RadioStation {

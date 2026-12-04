@@ -30,13 +30,19 @@ import {
   RadioNowPlaying,
   RadioStation,
   ReadingProgress,
+  ServerCatalogResponse,
+  ServerDirectoryConfig,
   YouTubeChannel,
 } from './types/omnigrid';
 import {
   DEFAULT_BRIDGE_SETTINGS,
+  DEFAULT_SERVER_CONFIG,
   fetchCatalog,
   fetchLyricsText,
   fetchRadioNowPlaying,
+  fetchServerCatalog,
+  fetchServerConfig,
+  saveServerConfig,
   verifyBridge,
 } from './services/bridge';
 import { ingestLocalFiles } from './utils/localMedia';
@@ -57,6 +63,7 @@ import { YouTubeView } from './components/YouTubeView';
 import { RemoteGrabView } from './components/RemoteGrabView';
 import { SettingsView } from './components/SettingsView';
 import { PersistentAudioDock } from './components/PersistentAudioDock';
+import { VideoTheaterModal } from './components/VideoTheaterModal';
 
 const STORAGE_KEYS = {
   BRIDGE: 'omnigrid_bridge_settings_v3',
@@ -135,6 +142,14 @@ export default function App() {
   const [isSyncing, setIsSyncing] = useState(false);
   const [catalog, setCatalog] = useState<CatalogResponse | null>(null);
 
+  // Server-side filesystem library config & scan catalog
+  const [serverConfig, setServerConfig] = useState<ServerDirectoryConfig>(DEFAULT_SERVER_CONFIG);
+  const [serverPlatform, setServerPlatform] = useState<string>('linux');
+  const [serverConfigPath, setServerConfigPath] = useState<string>('omnigrid-config.json');
+  const [serverCatalog, setServerCatalog] = useState<ServerCatalogResponse | null>(null);
+  const [isSavingServerConfig, setIsSavingServerConfig] = useState(false);
+  const [serverSaveMessage, setServerSaveMessage] = useState<string | null>(null);
+
   const [localItems, setLocalItems] = useState<MediaItem[]>([]);
   const [customStations, setCustomStations] = useState<RadioStation[]>(() =>
     loadJsonStorage(STORAGE_KEYS.CUSTOM_RADIO, [])
@@ -165,7 +180,6 @@ export default function App() {
   // Unified Audio Engine State (Music, Live Radio, Audiobooks)
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
-  const ytFolderInputRef = useRef<HTMLInputElement | null>(null);
 
   const [audioSession, setAudioSession] = useState<ActiveAudioSession | null>(null);
   const [isAudioPlaying, setIsAudioPlaying] = useState(false);
@@ -180,15 +194,6 @@ export default function App() {
   const [lyricsCache, setLyricsCache] = useState<Record<string, string>>({});
   const [radioNowPlaying, setRadioNowPlaying] = useState<RadioNowPlaying | null>(null);
   const [isRefreshingRadio, setIsRefreshingRadio] = useState(false);
-
-  // Enable directory picking attributes on ytFolderInputRef safely without JSX TS issues
-  useEffect(() => {
-    const el = ytFolderInputRef.current;
-    if (el) {
-      el.setAttribute('webkitdirectory', '');
-      el.setAttribute('directory', '');
-    }
-  }, []);
 
   // Save settings, progress, custom stations, YouTube & Live TV cache
   useEffect(() => {
@@ -267,8 +272,55 @@ export default function App() {
     }
   }, []);
 
-  // Auto-connect bridge & Live TV on launch when configured
+  const syncServerDirectories = useCallback(async () => {
+    try {
+      const cat = await fetchServerCatalog();
+      setServerCatalog(cat);
+      return cat;
+    } catch {
+      return null;
+    }
+  }, []);
+
+  const syncAllCatalogs = useCallback(
+    async (settingsToUse: BridgeSettings) => {
+      setIsSyncing(true);
+      try {
+        await syncServerDirectories();
+        if (settingsToUse.serverUrl.trim() && settingsToUse.token.trim()) {
+          await syncBridge(settingsToUse);
+        }
+      } finally {
+        setIsSyncing(false);
+      }
+    },
+    [syncBridge, syncServerDirectories]
+  );
+
+  // Auto-load server directory config + scan local server folders + optional bridge & Live TV on launch
   useEffect(() => {
+    fetchServerConfig()
+      .then((res) => {
+        setServerConfig(res.config);
+        setServerPlatform(res.platform);
+        setServerConfigPath(res.configPath);
+        if (res.config.liveTvM3uUrl || res.config.liveTvEpgUrl) {
+          setBridgeSettings((prev) => ({
+            ...prev,
+            liveTvM3uUrl: prev.liveTvM3uUrl || res.config.liveTvM3uUrl,
+            liveTvEpgUrl: prev.liveTvEpgUrl || res.config.liveTvEpgUrl,
+            youtubeFolderName: res.config.youtubeDir || prev.youtubeFolderName,
+          }));
+          syncLiveTvSources(
+            bridgeSettings.liveTvM3uUrl || res.config.liveTvM3uUrl,
+            bridgeSettings.liveTvEpgUrl || res.config.liveTvEpgUrl
+          );
+        }
+      })
+      .catch(() => {});
+
+    syncServerDirectories();
+
     if (bridgeSettings.autoConnect && bridgeSettings.token.trim()) {
       syncBridge(bridgeSettings);
     }
@@ -276,6 +328,37 @@ export default function App() {
       syncLiveTvSources(bridgeSettings.liveTvM3uUrl, bridgeSettings.liveTvEpgUrl);
     }
   }, []);
+
+  const handleSaveServerConfig = async (next: ServerDirectoryConfig) => {
+    setIsSavingServerConfig(true);
+    setServerSaveMessage(null);
+    try {
+      const res = await saveServerConfig(next);
+      setServerConfig(res.config);
+      setServerCatalog(res.catalog);
+      if (res.config.youtubeDir) {
+        setBridgeSettings((prev) => ({
+          ...prev,
+          youtubeFolderName: res.config.youtubeDir,
+        }));
+      }
+      const total =
+        res.catalog.counts.movies +
+        res.catalog.counts.tvShows +
+        res.catalog.counts.youtube +
+        res.catalog.counts.music +
+        res.catalog.counts.comics +
+        res.catalog.counts.books +
+        res.catalog.counts.audiobooks;
+      setServerSaveMessage(`Saved folders to server config & indexed ${total} media files.`);
+    } catch (err) {
+      setServerSaveMessage(
+        err instanceof Error ? err.message : 'Failed to save server folder configuration.'
+      );
+    } finally {
+      setIsSavingServerConfig(false);
+    }
+  };
 
   const handleSaveAndTestSettings = async (next: BridgeSettings) => {
     setBridgeSettings(next);
@@ -288,27 +371,71 @@ export default function App() {
   };
 
   const effectiveYoutubeFolderHint =
+    serverConfig.youtubeDir?.trim() ||
     bridgeSettings.youtubeFolderName?.trim() ||
     connectedServer?.libraries?.youtube ||
     'YouTube';
 
-  // Merge MediaGrabber catalog with local items
+  const dedupeById = (lists: MediaItem[][]): MediaItem[] => {
+    const map = new Map<string, MediaItem>();
+    for (const list of lists) {
+      for (const item of list) {
+        if (!map.has(item.id)) map.set(item.id, item);
+      }
+    }
+    return Array.from(map.values());
+  };
+
+  // Merge Server Directories + MediaGrabber catalog + Browser local files
   const cinemaItems = useMemo(
-    () => [...(catalog?.cinema || []), ...localItems.filter((i) => i.kind === 'cinema')],
-    [catalog, localItems]
+    () =>
+      dedupeById([
+        serverCatalog?.movies || [],
+        serverCatalog?.tvShows || [],
+        serverCatalog?.youtube || [],
+        catalog?.cinema || [],
+        localItems.filter((i) => i.kind === 'cinema'),
+      ]),
+    [serverCatalog, catalog, localItems]
   );
   const musicItems = useMemo(
-    () => [...(catalog?.music || []), ...localItems.filter((i) => i.kind === 'music')],
-    [catalog, localItems]
+    () =>
+      dedupeById([
+        serverCatalog?.music || [],
+        catalog?.music || [],
+        localItems.filter((i) => i.kind === 'music'),
+      ]),
+    [serverCatalog, catalog, localItems]
   );
   const audiobookItems = useMemo(
-    () => [...(catalog?.audiobooks || []), ...localItems.filter((i) => i.kind === 'audiobook')],
-    [catalog, localItems]
+    () =>
+      dedupeById([
+        serverCatalog?.audiobooks || [],
+        catalog?.audiobooks || [],
+        localItems.filter((i) => i.kind === 'audiobook'),
+      ]),
+    [serverCatalog, catalog, localItems]
   );
   const bookItems = useMemo(
-    () => [...(catalog?.books || []), ...localItems.filter((i) => i.kind === 'book')],
-    [catalog, localItems]
+    () =>
+      dedupeById([
+        serverCatalog?.comics || [],
+        serverCatalog?.books || [],
+        catalog?.books || [],
+        localItems.filter((i) => i.kind === 'book'),
+      ]),
+    [serverCatalog, catalog, localItems]
   );
+
+  const serverTotalCount = serverCatalog
+    ? serverCatalog.counts.movies +
+      serverCatalog.counts.tvShows +
+      serverCatalog.counts.youtube +
+      serverCatalog.counts.music +
+      serverCatalog.counts.comics +
+      serverCatalog.counts.books +
+      serverCatalog.counts.audiobooks
+    : 0;
 
   const radioStations = useMemo(() => {
     const serverStations = catalog?.radio || [];
@@ -741,20 +868,6 @@ export default function App() {
         className="hidden"
       />
 
-      {/* Dedicated YouTube Folder Directory Picker */}
-      <input
-        ref={ytFolderInputRef}
-        type="file"
-        multiple
-        onChange={(e) => {
-          if (e.target.files?.length) {
-            handleLocalFilesSelected(e.target.files, true);
-            e.target.value = '';
-          }
-        }}
-        className="hidden"
-      />
-
       {/* Mobile Sidebar Overlay */}
       {mobileNavOpen && (
         <div
@@ -822,7 +935,7 @@ export default function App() {
           })}
         </nav>
 
-        {/* Bottom Connection Summary */}
+        {/* Bottom Connection & Library Summary */}
         <div className="border-t border-[#1E293B] p-4">
           <button
             type="button"
@@ -835,10 +948,16 @@ export default function App() {
             <p className="truncate text-xs font-medium text-[#F1F5F9]">
               {connectedServer
                 ? `${connectedServer.engine} ${connectedServer.version}`
-                : 'MediaGrabber Disconnected'}
+                : serverTotalCount > 0
+                ? `${serverTotalCount} Server Files Indexed`
+                : 'Configure Folders & Bridge'}
             </p>
             <p className="font-mono-data mt-0.5 truncate text-[11px] text-[#94A3B8]">
-              {connectedServer ? bridgeSettings.serverUrl : 'Configure bridge in Settings'}
+              {connectedServer
+                ? bridgeSettings.serverUrl
+                : serverTotalCount > 0
+                ? `${serverPlatform === 'win32' ? 'Windows' : 'Linux'} Media Server`
+                : 'Set folders in Settings'}
             </p>
           </button>
         </div>
@@ -924,11 +1043,6 @@ export default function App() {
                           onClick={() => {
                             setGlobalQuery('');
                             if (item.kind === 'cinema') {
-                              if (isYouTubeItem(item, effectiveYoutubeFolderHint)) {
-                                setActivePillar('youtube');
-                              } else {
-                                setActivePillar(isTvEpisode(item) ? 'tv' : 'movies');
-                              }
                               setActiveVideo(item);
                             } else if (item.kind === 'music') {
                               setActivePillar('music');
@@ -938,6 +1052,7 @@ export default function App() {
                               startTrack(item, audiobookItems);
                             } else {
                               const isComic =
+                                item.sourceLibrary === 'comics' ||
                                 item.extension.toLowerCase() === '.cbz' ||
                                 item.extension.toLowerCase() === '.cbr';
                               setActivePillar(isComic ? 'comics' : 'books');
@@ -981,17 +1096,15 @@ export default function App() {
           </div>
 
           <div className="flex items-center gap-2.5 shrink-0">
-            {connectedServer && (
-              <button
-                type="button"
-                onClick={() => syncBridge(bridgeSettings)}
-                disabled={isSyncing}
-                className="inline-flex items-center gap-1.5 rounded-full border border-[#1E293B] bg-[#111622] px-3.5 py-1.5 text-xs font-medium text-[#F1F5F9] hover:bg-[#161D2D] disabled:opacity-50 whitespace-nowrap shrink-0"
-              >
-                <RefreshCw size={13} className={isSyncing ? 'animate-spin' : ''} />
-                Sync Catalog
-              </button>
-            )}
+            <button
+              type="button"
+              onClick={() => syncAllCatalogs(bridgeSettings)}
+              disabled={isSyncing}
+              className="inline-flex items-center gap-1.5 rounded-full border border-[#1E293B] bg-[#111622] px-3.5 py-1.5 text-xs font-medium text-[#F1F5F9] hover:bg-[#161D2D] disabled:opacity-50 whitespace-nowrap shrink-0"
+            >
+              <RefreshCw size={13} className={isSyncing ? 'animate-spin' : ''} />
+              Rescan Server
+            </button>
             <button
               type="button"
               onClick={() => fileInputRef.current?.click()}
@@ -1012,6 +1125,7 @@ export default function App() {
           {activePillar === 'home' && (
             <HomeHub
               connectedServer={connectedServer}
+              hasServerMedia={serverTotalCount > 0}
               cinemaItems={cinemaItems}
               musicItems={musicItems}
               audiobookItems={audiobookItems}
@@ -1023,14 +1137,7 @@ export default function App() {
               liveTvPrograms={liveTvPrograms}
               progressList={Object.values(progressMap)}
               onNavigate={setActivePillar}
-              onPlayCinema={(item) => {
-                if (isYouTubeItem(item, effectiveYoutubeFolderHint)) {
-                  setActivePillar('movies');
-                } else {
-                  setActivePillar(isTvEpisode(item) ? 'tv' : 'movies');
-                }
-                setActiveVideo(item);
-              }}
+              onPlayCinema={(item) => setActiveVideo(item)}
               onPlayMusic={(item) => {
                 setActivePillar('music');
                 startTrack(item, musicItems);
@@ -1049,6 +1156,7 @@ export default function App() {
               }}
               onOpenBook={(item) => {
                 const isComic =
+                  item.sourceLibrary === 'comics' ||
                   item.extension.toLowerCase() === '.cbz' ||
                   item.extension.toLowerCase() === '.cbr';
                 setActivePillar(isComic ? 'comics' : 'books');
@@ -1063,11 +1171,10 @@ export default function App() {
               key={activePillar}
               mode={activePillar}
               items={activePillar === 'movies' ? movieItems : tvShowItems}
-              activeVideo={activeVideo}
               progressMap={progressMap}
               onSelectVideo={setActiveVideo}
-              onSaveProgress={handleSaveProgress}
               onOpenLocalFiles={() => fileInputRef.current?.click()}
+              onGoToSettings={() => setActivePillar('settings')}
             />
           )}
 
@@ -1097,6 +1204,7 @@ export default function App() {
               channels={youtubeChannels}
               downloadedVideos={youtubeDownloadedItems}
               youtubeFolderHint={effectiveYoutubeFolderHint}
+              serverYoutubeDir={serverConfig.youtubeDir}
               bridgeSettings={bridgeSettings}
               connectedServer={connectedServer}
               onAddChannel={(channel) =>
@@ -1123,8 +1231,9 @@ export default function App() {
                 }
               }}
               onGoToSettings={() => setActivePillar('settings')}
-              onOpenYouTubeFolder={() => ytFolderInputRef.current?.click()}
-              onRefreshCatalog={() => syncBridge(bridgeSettings)}
+              onOpenLocalVideos={() => fileInputRef.current?.click()}
+              onPlayDownloadedVideo={(item) => setActiveVideo(item)}
+              onRefreshCatalog={() => syncAllCatalogs(bridgeSettings)}
             />
           )}
 
@@ -1203,22 +1312,38 @@ export default function App() {
           {activePillar === 'settings' && (
             <SettingsView
               settings={bridgeSettings}
+              serverConfig={serverConfig}
+              serverPlatform={serverPlatform}
+              serverConfigPath={serverConfigPath}
+              serverCatalogCounts={serverCatalog?.counts}
+              serverCatalogErrors={serverCatalog?.errors}
               connectedServer={connectedServer}
               connectionError={connectionError}
               isConnecting={isSyncing}
+              isSavingServerConfig={isSavingServerConfig}
+              serverSaveMessage={serverSaveMessage}
               isSyncingLiveTv={isSyncingLiveTv}
               localItemCount={localItems.length}
               liveTvChannelCount={liveTvChannels.length}
               liveTvProgramCount={liveTvPrograms.length}
+              onSaveServerConfig={handleSaveServerConfig}
               onSaveAndTest={handleSaveAndTestSettings}
               onSaveSourcesAndLiveTv={handleSaveSourcesAndLiveTv}
               onOpenLocalFiles={() => fileInputRef.current?.click()}
-              onOpenYouTubeFolder={() => ytFolderInputRef.current?.click()}
               onClearLocalFiles={() => setLocalItems([])}
             />
           )}
         </main>
       </div>
+
+      {/* Global Video Theater Modal (Movies, TV, YouTube Folder, Home Recently Added & Search) */}
+      <VideoTheaterModal
+        activeVideo={activeVideo}
+        playlistItems={cinemaItems}
+        progressMap={progressMap}
+        onSelectVideo={setActiveVideo}
+        onSaveProgress={handleSaveProgress}
+      />
 
       {/* Persistent Audio Dock */}
       <PersistentAudioDock

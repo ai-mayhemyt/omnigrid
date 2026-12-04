@@ -151,7 +151,7 @@ export function splitBooksAndComics(bookItems: MediaItem[]): {
   const ebooks: MediaItem[] = [];
   for (const item of bookItems) {
     const ext = item.extension.toLowerCase().replace('.', '');
-    if (ext === 'cbz' || ext === 'cbr') comics.push(item);
+    if (item.sourceLibrary === 'comics' || ext === 'cbz' || ext === 'cbr') comics.push(item);
     else ebooks.push(item);
   }
   return { comics, ebooks };
@@ -160,6 +160,9 @@ export function splitBooksAndComics(bookItems: MediaItem[]): {
 const YT_ID_PATTERN = /\[([A-Za-z0-9_-]{11})\]/;
 
 export function isYouTubeItem(item: MediaItem, youtubeFolderHint = 'YouTube'): boolean {
+  if (item.sourceLibrary === 'youtube') return true;
+  if (item.sourceLibrary === 'movies' || item.sourceLibrary === 'tv') return false;
+
   const pathLower = (item.relativePath || '').replace(/\\/g, '/').toLowerCase();
   const folderHintClean = youtubeFolderHint.trim().replace(/\\/g, '/').toLowerCase();
   const folderBasename = folderHintClean.split('/').filter(Boolean).pop() || 'youtube';
@@ -257,9 +260,19 @@ export function splitCinemaCategories(
   const tvShows: MediaItem[] = [];
   const youtubeVideos: MediaItem[] = [];
   for (const item of cinemaItems) {
-    if (isYouTubeItem(item, youtubeFolderHint)) youtubeVideos.push(item);
-    else if (isTvEpisode(item)) tvShows.push(item);
-    else movies.push(item);
+    if (item.sourceLibrary === 'youtube') {
+      youtubeVideos.push(item);
+    } else if (item.sourceLibrary === 'tv') {
+      tvShows.push(item);
+    } else if (item.sourceLibrary === 'movies') {
+      movies.push(item);
+    } else if (isYouTubeItem(item, youtubeFolderHint)) {
+      youtubeVideos.push(item);
+    } else if (isTvEpisode(item)) {
+      tvShows.push(item);
+    } else {
+      movies.push(item);
+    }
   }
   return { movies, tvShows, youtubeVideos };
 }

@@ -35,6 +35,7 @@ import { StreamingRail } from './StreamingRail';
 
 interface HomeHubProps {
   connectedServer: BridgeVerifyResponse | null;
+  hasServerMedia: boolean;
   cinemaItems: MediaItem[];
   musicItems: MediaItem[];
   audiobookItems: MediaItem[];
@@ -57,6 +58,7 @@ interface HomeHubProps {
 
 export const HomeHub: React.FC<HomeHubProps> = ({
   connectedServer,
+  hasServerMedia,
   cinemaItems,
   musicItems,
   audiobookItems,
@@ -90,15 +92,56 @@ export const HomeHub: React.FC<HomeHubProps> = ({
     [ebooks, audiobookItems]
   );
 
+  // Recently Added across ALL server/local media libraries EXCEPT Live TV
+  const recentlyAddedEntries = useMemo(() => {
+    const tagged = new Map<
+      string,
+      { item: MediaItem; categoryLabel: string; accent: string }
+    >();
+
+    movies.forEach((item) =>
+      tagged.set(item.id, { item, categoryLabel: 'Movie', accent: '#2563EB' })
+    );
+    tvShows.forEach((item) =>
+      tagged.set(item.id, { item, categoryLabel: 'TV Show', accent: '#3B82F6' })
+    );
+    youtubeVideos.forEach((item) =>
+      tagged.set(item.id, { item, categoryLabel: 'YouTube', accent: '#EF4444' })
+    );
+    musicItems.forEach((item) =>
+      tagged.set(item.id, { item, categoryLabel: 'Music', accent: '#06B6D4' })
+    );
+    comics.forEach((item) =>
+      tagged.set(item.id, { item, categoryLabel: 'Comic', accent: '#A855F7' })
+    );
+    ebooks.forEach((item) =>
+      tagged.set(item.id, { item, categoryLabel: 'Book', accent: '#8B5CF6' })
+    );
+    audiobookItems.forEach((item) =>
+      tagged.set(item.id, { item, categoryLabel: 'Audiobook', accent: '#F59E0B' })
+    );
+
+    return Array.from(tagged.values())
+      .sort(
+        (a, b) =>
+          (Date.parse(b.item.modifiedAt) || 0) - (Date.parse(a.item.modifiedAt) || 0)
+      )
+      .slice(0, 18);
+  }, [movies, tvShows, youtubeVideos, musicItems, comics, ebooks, audiobookItems]);
+
   const spotlightCandidates = useMemo(() => {
     const list: Array<
       | { type: 'movie'; item: MediaItem }
       | { type: 'tv'; item: MediaItem }
+      | { type: 'youtube'; item: MediaItem }
       | { type: 'music'; item: MediaItem }
       | { type: 'book'; item: MediaItem }
     > = [];
     movies.slice(0, 2).forEach((item) => list.push({ type: 'movie', item }));
     tvShows.slice(0, 2).forEach((item) => list.push({ type: 'tv', item }));
+    if (list.length < 2 && youtubeVideos.length > 0) {
+      youtubeVideos.slice(0, 2).forEach((item) => list.push({ type: 'youtube', item }));
+    }
     if (list.length === 0 && musicItems.length > 0) {
       musicItems.slice(0, 2).forEach((item) => list.push({ type: 'music', item }));
     }
@@ -106,7 +149,7 @@ export const HomeHub: React.FC<HomeHubProps> = ({
       booksAndAudio.slice(0, 1).forEach((item) => list.push({ type: 'book', item }));
     }
     return list;
-  }, [movies, tvShows, musicItems, booksAndAudio]);
+  }, [movies, tvShows, youtubeVideos, musicItems, booksAndAudio]);
 
   const [spotlightIdx, setSpotlightIdx] = useState(0);
   const currentSpotlight =
@@ -146,13 +189,17 @@ export const HomeHub: React.FC<HomeHubProps> = ({
     return map;
   }, [liveTvChannels, liveTvPrograms]);
 
-  const handleResume = (prog: PlaybackProgress) => {
-    const item = allPlayableMap.get(prog.itemId);
-    if (!item) return;
+  const openMediaItem = (item: MediaItem) => {
     if (item.kind === 'cinema') onPlayCinema(item);
     else if (item.kind === 'music') onPlayMusic(item);
     else if (item.kind === 'audiobook') onPlayAudiobook(item);
     else onOpenBook(item);
+  };
+
+  const handleResume = (prog: PlaybackProgress) => {
+    const item = allPlayableMap.get(prog.itemId);
+    if (!item) return;
+    openMediaItem(item);
   };
 
   const heroImage =
@@ -164,6 +211,8 @@ export const HomeHub: React.FC<HomeHubProps> = ({
       ? `Movie · ${currentSpotlight.item.extension.replace('.', '').toUpperCase()} · ${formatBytes(currentSpotlight.item.sizeBytes)}`
       : currentSpotlight?.type === 'tv'
       ? `TV Series · ${currentSpotlight.item.relativePath}`
+      : currentSpotlight?.type === 'youtube'
+      ? `YouTube Folder · ${currentSpotlight.item.relativePath}`
       : currentSpotlight?.type === 'music'
       ? `Music · ${currentSpotlight.item.artist || 'Lossless Audio'}`
       : currentSpotlight?.type === 'book'
@@ -179,8 +228,8 @@ export const HomeHub: React.FC<HomeHubProps> = ({
   const heroDescription =
     currentSpotlight?.item.description ||
     (currentSpotlight
-      ? `Streaming directly from ${currentSpotlight.item.relativePath} on your MediaGrabber library.`
-      : 'Link your MediaGrabber companion server to populate your personal Jellyfin-style libraries, tune M3U Live TV + EPG, browse YouTube folder channels, or open local media directly.');
+      ? `Streaming directly from ${currentSpotlight.item.relativePath} on your library.`
+      : 'Configure your Linux/Windows library folders in Settings (or link a MediaGrabber server) to populate Movies, TV Shows, YouTube downloads, Music, Comics, and Books.');
 
   const myMediaLibraries: Array<{
     id: PillarId;
@@ -277,15 +326,13 @@ export const HomeHub: React.FC<HomeHubProps> = ({
         <p className="font-mono-data text-xs text-[#94A3B8]">Supported: {formats}</p>
       </div>
       <div className="flex flex-wrap items-center gap-2.5 shrink-0">
-        {!connectedServer && (
-          <button
-            type="button"
-            onClick={() => onNavigate('settings')}
-            className="rounded-lg border border-[#1E293B] bg-[#0A0D14] px-3.5 py-2 text-xs font-medium text-[#F1F5F9] hover:bg-[#161D2D] whitespace-nowrap shrink-0"
-          >
-            Connect MediaGrabber
-          </button>
-        )}
+        <button
+          type="button"
+          onClick={() => onNavigate('settings')}
+          className="rounded-lg border border-[#1E293B] bg-[#0A0D14] px-3.5 py-2 text-xs font-medium text-[#F1F5F9] hover:bg-[#161D2D] whitespace-nowrap shrink-0"
+        >
+          Set Server Folders
+        </button>
         <button
           type="button"
           onClick={onOpenLocalFiles}
@@ -336,7 +383,11 @@ export const HomeHub: React.FC<HomeHubProps> = ({
                 <button
                   type="button"
                   onClick={() => {
-                    if (currentSpotlight.type === 'movie' || currentSpotlight.type === 'tv') {
+                    if (
+                      currentSpotlight.type === 'movie' ||
+                      currentSpotlight.type === 'tv' ||
+                      currentSpotlight.type === 'youtube'
+                    ) {
                       onPlayCinema(currentSpotlight.item);
                     } else if (currentSpotlight.type === 'music') {
                       onPlayMusic(currentSpotlight.item);
@@ -351,14 +402,14 @@ export const HomeHub: React.FC<HomeHubProps> = ({
                 </button>
               )}
 
-              {!connectedServer && (
+              {(!hasServerMedia || !connectedServer) && (
                 <button
                   type="button"
                   onClick={() => onNavigate('settings')}
                   className="inline-flex items-center gap-2 rounded-lg bg-[#2563EB] px-5 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-[#1D4ED8] whitespace-nowrap shrink-0"
                 >
                   <Server size={16} />
-                  Connect MediaGrabber Server
+                  Set Server Folders & Bridge
                 </button>
               )}
 
@@ -422,6 +473,71 @@ export const HomeHub: React.FC<HomeHubProps> = ({
           ))}
         </div>
       </section>
+
+      {/* Recently Added Across All Libraries (Excludes Live TV) */}
+      <StreamingRail
+        title="Recently Added"
+        subtitle="Newest movies, TV shows, YouTube downloads, music, comics & books (Live TV excluded)"
+      >
+        {recentlyAddedEntries.length > 0
+          ? recentlyAddedEntries.map(({ item, categoryLabel, accent }) => {
+              const isWide = item.kind === 'cinema';
+              const widthClass = isWide ? 'w-60' : 'w-44';
+              const aspectClass =
+                item.kind === 'cinema'
+                  ? 'aspect-video'
+                  : item.kind === 'music' || item.kind === 'audiobook'
+                  ? 'aspect-square'
+                  : 'aspect-[2/3]';
+              return (
+                <button
+                  key={`recent_${item.id}`}
+                  type="button"
+                  onClick={() => openMediaItem(item)}
+                  className={`group ${widthClass} shrink-0 text-left`}
+                >
+                  <div className="relative overflow-hidden rounded-xl border border-[#1E293B] bg-[#111622]">
+                    <MediaArtwork
+                      src={
+                        item.artworkUrl ||
+                        (item.kind === 'music'
+                          ? '/src/assets/images/studio_vinyl_deck_1796330623023.jpg'
+                          : undefined)
+                      }
+                      alt={item.title}
+                      kind={item.kind}
+                      aspectClass={aspectClass}
+                      className="transition-transform duration-300 group-hover:scale-105"
+                    />
+                    <span
+                      className="absolute top-2 left-2 rounded px-1.5 py-0.5 text-[10px] font-bold tracking-wide text-white shadow"
+                      style={{ backgroundColor: accent }}
+                    >
+                      {categoryLabel}
+                    </span>
+                    <div className="absolute inset-0 flex items-center justify-center bg-black/0 transition-colors group-hover:bg-black/40">
+                      <div className="flex h-11 w-11 scale-90 items-center justify-center rounded-full bg-white text-[#0A0D14] opacity-0 shadow-xl transition-all group-hover:scale-100 group-hover:opacity-100">
+                        <Play size={18} fill="currentColor" />
+                      </div>
+                    </div>
+                  </div>
+                  <p className="mt-2 truncate text-sm font-medium text-[#F1F5F9] group-hover:text-white">
+                    {item.title}
+                  </p>
+                  <p className="font-mono-data truncate text-xs text-[#94A3B8]">
+                    {item.artist ? `${item.artist} · ` : ''}
+                    {item.extension.replace('.', '').toUpperCase()} · {formatBytes(item.sizeBytes)}
+                  </p>
+                </button>
+              );
+            })
+          : renderEmptyShelf(
+              'Movies, TV Shows, YouTube folder, Music, Comics, Books & Audiobooks',
+              'No media indexed yet. Configure your server directories in Settings or open local files.',
+              'settings',
+              '#2563EB'
+            )}
+      </StreamingRail>
 
       {/* Continue Watching & Listening Swimlane */}
       {resumableItems.length > 0 && (

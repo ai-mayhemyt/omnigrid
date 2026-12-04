@@ -1,77 +1,433 @@
 import React, { useEffect, useState } from 'react';
 import {
   AlertCircle,
+  ArrowUp,
+  BookOpen,
   CheckCircle2,
+  Film,
+  Folder,
   FolderOpen,
+  HardDrive,
+  Headphones,
+  Layers,
+  Music2,
   RefreshCw,
   Server,
   Tv,
+  X,
   Youtube,
 } from 'lucide-react';
-import { BridgeSettings, BridgeVerifyResponse } from '../types/omnigrid';
+import {
+  BridgeSettings,
+  BridgeVerifyResponse,
+  ServerBrowseResponse,
+  ServerCatalogResponse,
+  ServerDirectoryConfig,
+} from '../types/omnigrid';
+import { browseServerDirectory } from '../services/bridge';
 
 interface SettingsViewProps {
   settings: BridgeSettings;
+  serverConfig: ServerDirectoryConfig;
+  serverPlatform: string;
+  serverConfigPath: string;
+  serverCatalogCounts?: ServerCatalogResponse['counts'];
+  serverCatalogErrors?: Record<string, string>;
   connectedServer: BridgeVerifyResponse | null;
   connectionError: string | null;
   isConnecting: boolean;
+  isSavingServerConfig: boolean;
+  serverSaveMessage: string | null;
   isSyncingLiveTv: boolean;
   localItemCount: number;
   liveTvChannelCount: number;
   liveTvProgramCount: number;
+  onSaveServerConfig: (next: ServerDirectoryConfig) => Promise<void>;
   onSaveAndTest: (next: BridgeSettings) => Promise<void>;
   onSaveSourcesAndLiveTv: (next: BridgeSettings) => Promise<void>;
   onOpenLocalFiles: () => void;
-  onOpenYouTubeFolder: () => void;
   onClearLocalFiles: () => void;
 }
 
+type DirectoryFieldKey =
+  | 'moviesDir'
+  | 'tvDir'
+  | 'youtubeDir'
+  | 'musicDir'
+  | 'comicsDir'
+  | 'booksDir'
+  | 'audiobooksDir';
+
+const DIRECTORY_FIELDS: Array<{
+  key: DirectoryFieldKey;
+  countKey: keyof ServerCatalogResponse['counts'];
+  label: string;
+  envVar: string;
+  placeholderLinux: string;
+  placeholderWindows: string;
+  hint: string;
+  icon: React.ReactNode;
+}> = [
+  {
+    key: 'youtubeDir',
+    countKey: 'youtube',
+    label: 'YouTube Downloads Folder',
+    envVar: 'OMNIGRID_YOUTUBE_DIR',
+    placeholderLinux: '/home/user/MediaGrabber/YouTube',
+    placeholderWindows: 'D:\\MediaGrabber\\YouTube',
+    hint: 'MediaGrabber downloads all YouTube videos here. Shown newest-first & grouped by channel.',
+    icon: <Youtube size={16} className="text-[#EF4444]" />,
+  },
+  {
+    key: 'moviesDir',
+    countKey: 'movies',
+    label: 'Movies Folder',
+    envVar: 'OMNIGRID_MOVIES_DIR',
+    placeholderLinux: '/media/Movies',
+    placeholderWindows: 'D:\\Media\\Movies',
+    hint: 'Supports .mp4, .mkv, .webm, .mov, .m4v with sidecar posters & .srt/.vtt subtitles.',
+    icon: <Film size={16} className="text-[#2563EB]" />,
+  },
+  {
+    key: 'tvDir',
+    countKey: 'tvShows',
+    label: 'TV Shows Folder',
+    envVar: 'OMNIGRID_TV_DIR',
+    placeholderLinux: '/media/TV Shows',
+    placeholderWindows: 'D:\\Media\\TV Shows',
+    hint: 'Series & Season subfolders auto-group into interactive episode rails.',
+    icon: <Tv size={16} className="text-[#3B82F6]" />,
+  },
+  {
+    key: 'musicDir',
+    countKey: 'music',
+    label: 'Music Folder',
+    envVar: 'OMNIGRID_MUSIC_DIR',
+    placeholderLinux: '/media/Music',
+    placeholderWindows: 'D:\\Media\\Music',
+    hint: 'Lossless .flac, .mp3, .m4a, .opus, .wav with cover art and synced .lrc lyrics.',
+    icon: <Music2 size={16} className="text-[#06B6D4]" />,
+  },
+  {
+    key: 'comicsDir',
+    countKey: 'comics',
+    label: 'Comics Folder',
+    envVar: 'OMNIGRID_COMICS_DIR',
+    placeholderLinux: '/media/Comics',
+    placeholderWindows: 'D:\\Media\\Comics',
+    hint: 'Built-in page viewer for .cbz and .cbr comic archives.',
+    icon: <Layers size={16} className="text-[#A855F7]" />,
+  },
+  {
+    key: 'booksDir',
+    countKey: 'books',
+    label: 'Books Folder',
+    envVar: 'OMNIGRID_BOOKS_DIR',
+    placeholderLinux: '/media/Books',
+    placeholderWindows: 'D:\\Media\\Books',
+    hint: 'Built-in chapter reader for .epub and native viewer for .pdf.',
+    icon: <BookOpen size={16} className="text-[#8B5CF6]" />,
+  },
+  {
+    key: 'audiobooksDir',
+    countKey: 'audiobooks',
+    label: 'Audiobooks Folder',
+    envVar: 'OMNIGRID_AUDIOBOOKS_DIR',
+    placeholderLinux: '/media/Audiobooks',
+    placeholderWindows: 'D:\\Media\\Audiobooks',
+    hint: 'Supports .m4b, .mp3, .m4a with resume position & 0.75x–2.0x speed.',
+    icon: <Headphones size={16} className="text-[#F59E0B]" />,
+  },
+];
+
 export const SettingsView: React.FC<SettingsViewProps> = ({
   settings,
+  serverConfig,
+  serverPlatform,
+  serverConfigPath,
+  serverCatalogCounts,
+  serverCatalogErrors,
   connectedServer,
   connectionError,
   isConnecting,
+  isSavingServerConfig,
+  serverSaveMessage,
   isSyncingLiveTv,
   localItemCount,
   liveTvChannelCount,
   liveTvProgramCount,
+  onSaveServerConfig,
   onSaveAndTest,
   onSaveSourcesAndLiveTv,
   onOpenLocalFiles,
-  onOpenYouTubeFolder,
   onClearLocalFiles,
 }) => {
   const [draft, setDraft] = useState<BridgeSettings>(settings);
+  const [serverDraft, setServerDraft] = useState<ServerDirectoryConfig>(serverConfig);
+
+  // Server Folder Browser Modal state
+  const [browsingField, setBrowsingField] = useState<DirectoryFieldKey | null>(null);
+  const [browseData, setBrowseData] = useState<ServerBrowseResponse | null>(null);
+  const [browseLoading, setBrowseLoading] = useState(false);
+  const [browseError, setBrowseError] = useState<string | null>(null);
 
   useEffect(() => {
     setDraft(settings);
   }, [settings]);
 
-  const handleSubmit = async (e: React.FormEvent) => {
+  useEffect(() => {
+    setServerDraft(serverConfig);
+  }, [serverConfig]);
+
+  const openDirectoryBrowser = async (field: DirectoryFieldKey) => {
+    setBrowsingField(field);
+    setBrowseError(null);
+    setBrowseLoading(true);
+    try {
+      const startPath = serverDraft[field]?.trim() || undefined;
+      const data = await browseServerDirectory(startPath);
+      if (data.error) {
+        // Fallback to home directory if current path doesn't exist
+        const homeData = await browseServerDirectory();
+        setBrowseData(homeData);
+        setBrowseError(data.error);
+      } else {
+        setBrowseData(data);
+      }
+    } catch (err) {
+      setBrowseError(err instanceof Error ? err.message : 'Unable to list server folders.');
+    } finally {
+      setBrowseLoading(false);
+    }
+  };
+
+  const navigateBrowserTo = async (dirPath: string) => {
+    setBrowseLoading(true);
+    setBrowseError(null);
+    try {
+      const data = await browseServerDirectory(dirPath);
+      if (data.error) {
+        setBrowseError(data.error);
+      } else {
+        setBrowseData(data);
+      }
+    } catch (err) {
+      setBrowseError(err instanceof Error ? err.message : 'Unable to open folder.');
+    } finally {
+      setBrowseLoading(false);
+    }
+  };
+
+  const handleSaveDirectories = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await onSaveServerConfig(serverDraft);
+  };
+
+  const handleSaveBridge = async (e: React.FormEvent) => {
     e.preventDefault();
     await onSaveAndTest(draft);
   };
 
-  const handleSaveSources = async (e: React.FormEvent) => {
+  const handleSaveLiveTv = async (e: React.FormEvent) => {
     e.preventDefault();
     await onSaveSourcesAndLiveTv(draft);
+    await onSaveServerConfig({
+      ...serverDraft,
+      liveTvM3uUrl: draft.liveTvM3uUrl,
+      liveTvEpgUrl: draft.liveTvEpgUrl,
+    });
   };
 
+  const isWindowsHost = serverPlatform === 'win32';
+
   return (
-    <div className="max-w-3xl space-y-8 pb-10">
+    <div className="max-w-4xl space-y-8 pb-10">
       <div>
         <h1 className="font-display text-2xl font-bold text-[#F1F5F9]">
-          Server, Library Folders & Live TV Settings
+          Server Library Folders, Bridge & Live TV Settings
         </h1>
         <p className="text-sm text-[#94A3B8]">
-          Connect OmniGrid 3.0 to an upstream MediaGrabber v2.3+ server, set your YouTube download
-          folder, and configure Live TV M3U & XMLTV EPG sources.
+          Configure real filesystem directories on your Linux or Windows server, attach Live TV M3U
+          + XMLTV EPG feeds, or connect an optional MediaGrabber companion instance.
         </p>
       </div>
 
-      {/* MediaGrabber Companion Connection Form */}
+      {/* 1. Server-Side Library Directories Card */}
       <form
-        onSubmit={handleSubmit}
+        onSubmit={handleSaveDirectories}
+        className="space-y-5 rounded-xl border border-[#1E293B] bg-[#111622] p-6"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#1E293B] pb-4">
+          <div className="flex items-center gap-3">
+            <div className="flex h-10 w-10 items-center justify-center rounded-lg bg-[#2563EB]/15 text-[#2563EB]">
+              <HardDrive size={20} />
+            </div>
+            <div>
+              <h2 className="font-display text-base font-semibold text-[#F1F5F9]">
+                Server Media Library Folders ({isWindowsHost ? 'Windows Host' : 'Linux Host'})
+              </h2>
+              <p className="text-xs text-[#94A3B8]">
+                Saved persistently to{' '}
+                <span className="font-mono-data text-[#CBD5E1]">
+                  {serverConfigPath || 'omnigrid-config.json'}
+                </span>{' '}
+                (also supports <span className="font-mono-data">.env</span> variables).
+              </p>
+            </div>
+          </div>
+        </div>
+
+        <div className="space-y-4">
+          {DIRECTORY_FIELDS.map((field) => {
+            const count = serverCatalogCounts?.[field.countKey] ?? 0;
+            const err = serverCatalogErrors?.[field.key];
+            return (
+              <div key={field.key} className="space-y-1.5 rounded-lg border border-[#1E293B]/70 bg-[#0A0D14]/60 p-3.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <label
+                    htmlFor={`dir-${field.key}`}
+                    className="flex items-center gap-2 text-xs font-semibold text-[#F1F5F9]"
+                  >
+                    {field.icon}
+                    <span>{field.label}</span>
+                    <span className="font-mono-data text-[11px] font-normal text-[#94A3B8]">
+                      ({field.envVar})
+                    </span>
+                  </label>
+                  <span className="font-mono-data text-xs text-[#94A3B8]">
+                    {serverDraft[field.key]?.trim() ? (
+                      err ? (
+                        <span className="text-red-400">Path not found</span>
+                      ) : (
+                        <span className="text-emerald-400">{count} items indexed</span>
+                      )
+                    ) : (
+                      'Not set'
+                    )}
+                  </span>
+                </div>
+
+                <div className="flex gap-2">
+                  <input
+                    id={`dir-${field.key}`}
+                    type="text"
+                    value={serverDraft[field.key]}
+                    onChange={(e) =>
+                      setServerDraft({ ...serverDraft, [field.key]: e.target.value })
+                    }
+                    placeholder={isWindowsHost ? field.placeholderWindows : field.placeholderLinux}
+                    className="h-9 min-w-0 flex-1 rounded-lg border border-[#1E293B] bg-[#07090F] px-3 font-mono-data text-xs text-[#F1F5F9] placeholder:text-[#94A3B8]/50"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => openDirectoryBrowser(field.key)}
+                    className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-[#1E293B] bg-[#111622] px-3.5 text-xs font-medium text-[#F1F5F9] hover:border-[#2563EB] hover:bg-[#161D2D] whitespace-nowrap shrink-0"
+                  >
+                    <FolderOpen size={14} className="text-[#38BDF8]" />
+                    Browse Server
+                  </button>
+                </div>
+
+                {err ? (
+                  <p className="text-[11px] text-red-400">{err}</p>
+                ) : (
+                  <p className="text-[11px] text-[#94A3B8]">{field.hint}</p>
+                )}
+              </div>
+            );
+          })}
+        </div>
+
+        {serverSaveMessage && (
+          <div className="flex items-center gap-2 rounded-lg border border-emerald-500/30 bg-emerald-950/20 px-4 py-2.5 text-xs text-emerald-300">
+            <CheckCircle2 size={15} className="shrink-0" />
+            <span>{serverSaveMessage}</span>
+          </div>
+        )}
+
+        <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[#1E293B] pt-4">
+          <p className="font-mono-data text-xs text-[#94A3B8]">
+            YouTube folder also auto-syncs into YouTube Channels & Home Recently Added.
+          </p>
+          <button
+            type="submit"
+            disabled={isSavingServerConfig}
+            className="inline-flex items-center gap-2 rounded-lg bg-[#2563EB] px-5 py-2.5 text-sm font-medium text-white hover:bg-[#1D4ED8] disabled:opacity-50 whitespace-nowrap shrink-0"
+          >
+            <RefreshCw size={15} className={isSavingServerConfig ? 'animate-spin' : ''} />
+            {isSavingServerConfig ? 'Saving & Scanning...' : 'Save & Scan Server Folders'}
+          </button>
+        </div>
+      </form>
+
+      {/* 2. Live TV M3U & XMLTV EPG Settings */}
+      <form
+        onSubmit={handleSaveLiveTv}
+        className="space-y-5 rounded-xl border border-[#1E293B] bg-[#111622] p-6"
+      >
+        <div className="flex items-center gap-3 border-b border-[#1E293B] pb-4">
+          <div className="flex h-10 w-10 items-center justify-center rounded-lg bg-[#38BDF8]/15 text-[#38BDF8]">
+            <Tv size={20} />
+          </div>
+          <div>
+            <h2 className="font-display text-base font-semibold text-[#F1F5F9]">
+              Live TV M3U Tuner & XMLTV Program Guide
+            </h2>
+            <p className="text-xs text-[#94A3B8]">
+              Live TV channels stay dedicated to the Live TV tuner & guide (excluded from Recently
+              Added).
+            </p>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 gap-4">
+          <div className="space-y-1.5">
+            <label htmlFor="m3u-url" className="block text-xs font-medium text-[#94A3B8]">
+              Live TV M3U / M3U8 Tuner Playlist URL
+            </label>
+            <input
+              id="m3u-url"
+              type="url"
+              value={draft.liveTvM3uUrl}
+              onChange={(e) => setDraft({ ...draft, liveTvM3uUrl: e.target.value })}
+              placeholder="https://example.com/channels.m3u8"
+              className="h-10 w-full rounded-lg border border-[#1E293B] bg-[#0A0D14] px-3 font-mono-data text-xs text-[#F1F5F9]"
+            />
+          </div>
+
+          <div className="space-y-1.5">
+            <label htmlFor="epg-url" className="block text-xs font-medium text-[#94A3B8]">
+              Live TV XMLTV Guide (EPG) URL
+            </label>
+            <input
+              id="epg-url"
+              type="url"
+              value={draft.liveTvEpgUrl}
+              onChange={(e) => setDraft({ ...draft, liveTvEpgUrl: e.target.value })}
+              placeholder="https://example.com/epg.xml"
+              className="h-10 w-full rounded-lg border border-[#1E293B] bg-[#0A0D14] px-3 font-mono-data text-xs text-[#F1F5F9]"
+            />
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[#1E293B] pt-4">
+          <p className="font-mono-data text-xs text-[#94A3B8]">
+            Live TV: {liveTvChannelCount} channels · {liveTvProgramCount} EPG listings
+          </p>
+          <button
+            type="submit"
+            disabled={isSyncingLiveTv}
+            className="inline-flex items-center gap-2 rounded-lg bg-[#2563EB] px-5 py-2.5 text-sm font-medium text-white hover:bg-[#1D4ED8] disabled:opacity-50 whitespace-nowrap shrink-0"
+          >
+            <RefreshCw size={15} className={isSyncingLiveTv ? 'animate-spin' : ''} />
+            {isSyncingLiveTv ? 'Syncing Live TV...' : 'Save & Sync Live TV'}
+          </button>
+        </div>
+      </form>
+
+      {/* 3. MediaGrabber Companion Bridge */}
+      <form
+        onSubmit={handleSaveBridge}
         className="space-y-5 rounded-xl border border-[#1E293B] bg-[#111622] p-6"
       >
         <div className="flex items-center gap-3 border-b border-[#1E293B] pb-4">
@@ -83,7 +439,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               MediaGrabber Companion Bridge
             </h2>
             <p className="text-xs text-[#94A3B8]">
-              Authenticates via `Authorization: Bearer &lt;token&gt;` against `/api/omnigrid/verify`.
+              Optional remote API bridge (`Authorization: Bearer &lt;token&gt;`) for sending
+              downloads to MediaGrabber or pulling its catalog over HTTP.
             </p>
           </div>
         </div>
@@ -155,7 +512,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 onChange={(e) => setDraft({ ...draft, autoConnect: e.target.checked })}
                 className="h-4 w-4 accent-[#2563EB]"
               />
-              Auto-sync catalog on launch
+              Auto-sync bridge catalog on launch
             </label>
           </div>
         </div>
@@ -172,8 +529,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             <div className="flex items-center gap-2 font-medium text-emerald-300">
               <CheckCircle2 size={16} />
               <span>
-                Verified {connectedServer.engine} {connectedServer.version} · Token "
-                {connectedServer.token_name}" ({connectedServer.scope} scope)
+                Verified {connectedServer.engine} {connectedServer.version} · Token &ldquo;
+                {connectedServer.token_name}&rdquo; ({connectedServer.scope} scope)
               </span>
             </div>
             <div className="grid grid-cols-1 gap-1.5 font-mono-data text-[#94A3B8] sm:grid-cols-2">
@@ -193,133 +550,20 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             className="inline-flex items-center gap-2 rounded-lg bg-[#2563EB] px-5 py-2.5 text-sm font-medium text-white hover:bg-[#1D4ED8] disabled:opacity-50 whitespace-nowrap shrink-0"
           >
             <RefreshCw size={15} className={isConnecting ? 'animate-spin' : ''} />
-            {isConnecting ? 'Verifying Bridge...' : 'Verify & Sync Catalog'}
+            {isConnecting ? 'Verifying Bridge...' : 'Verify & Sync Bridge'}
           </button>
         </div>
       </form>
 
-      {/* YouTube Folder & Live TV Tuners Card */}
-      <form
-        onSubmit={handleSaveSources}
-        className="space-y-5 rounded-xl border border-[#1E293B] bg-[#111622] p-6"
-      >
-        <div className="flex items-center gap-3 border-b border-[#1E293B] pb-4">
-          <div className="flex h-10 w-10 items-center justify-center rounded-lg bg-[#EF4444]/15 text-[#EF4444]">
-            <Youtube size={20} />
-          </div>
-          <div>
-            <h2 className="font-display text-base font-semibold text-[#F1F5F9]">
-              YouTube Folder & Live TV Tuners
-            </h2>
-            <p className="text-xs text-[#94A3B8]">
-              Set the YouTube folder name/path (auto-groups channel subfolders) and attach M3U /
-              XMLTV EPG feeds for Live TV.
-            </p>
-          </div>
-        </div>
-
-        <div className="space-y-4">
-          <div className="space-y-1.5">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <label htmlFor="yt-folder" className="block text-xs font-medium text-[#94A3B8]">
-                YouTube Download Folder Name or Path
-              </label>
-              {connectedServer?.libraries?.youtube && (
-                <button
-                  type="button"
-                  onClick={() =>
-                    setDraft({
-                      ...draft,
-                      youtubeFolderName: connectedServer.libraries.youtube || 'YouTube',
-                    })
-                  }
-                  className="font-mono-data text-[11px] text-[#38BDF8] hover:underline"
-                >
-                  Use MediaGrabber path: {connectedServer.libraries.youtube}
-                </button>
-              )}
-            </div>
-            <div className="flex gap-2">
-              <input
-                id="yt-folder"
-                type="text"
-                value={draft.youtubeFolderName}
-                onChange={(e) => setDraft({ ...draft, youtubeFolderName: e.target.value })}
-                placeholder="YouTube (e.g. /media/YouTube or C:\MediaGrabber\YouTube)"
-                className="h-10 min-w-0 flex-1 rounded-lg border border-[#1E293B] bg-[#0A0D14] px-3 font-mono-data text-sm text-[#F1F5F9]"
-              />
-              <button
-                type="button"
-                onClick={onOpenYouTubeFolder}
-                className="inline-flex h-10 items-center gap-2 rounded-lg border border-[#1E293B] bg-[#0A0D14] px-3.5 text-xs font-medium text-[#F1F5F9] hover:bg-[#161D2D] whitespace-nowrap shrink-0"
-              >
-                <FolderOpen size={14} className="text-[#EF4444]" />
-                Load Local YouTube Folder
-              </button>
-            </div>
-            <p className="text-[11px] text-[#94A3B8]">
-              Works with Linux and Windows paths (e.g. `YouTube/MKBHD/...` or `YouTube\MKBHD\...`).
-              Subfolders are detected as channels and enriched with live YouTube avatars, banners,
-              subscribers, and uploads.
-            </p>
-          </div>
-
-          <div className="grid grid-cols-1 gap-4 border-t border-[#1E293B] pt-4 sm:grid-cols-2">
-            <div className="space-y-1.5 sm:col-span-2">
-              <div className="flex items-center gap-2">
-                <Tv size={14} className="text-[#2563EB]" />
-                <label htmlFor="m3u-url" className="block text-xs font-medium text-[#94A3B8]">
-                  Live TV M3U / M3U8 Tuner Playlist URL
-                </label>
-              </div>
-              <input
-                id="m3u-url"
-                type="url"
-                value={draft.liveTvM3uUrl}
-                onChange={(e) => setDraft({ ...draft, liveTvM3uUrl: e.target.value })}
-                placeholder="https://example.com/channels.m3u8"
-                className="h-10 w-full rounded-lg border border-[#1E293B] bg-[#0A0D14] px-3 font-mono-data text-xs text-[#F1F5F9]"
-              />
-            </div>
-
-            <div className="space-y-1.5 sm:col-span-2">
-              <label htmlFor="epg-url" className="block text-xs font-medium text-[#94A3B8]">
-                Live TV XMLTV Guide (EPG) URL
-              </label>
-              <input
-                id="epg-url"
-                type="url"
-                value={draft.liveTvEpgUrl}
-                onChange={(e) => setDraft({ ...draft, liveTvEpgUrl: e.target.value })}
-                placeholder="https://example.com/epg.xml"
-                className="h-10 w-full rounded-lg border border-[#1E293B] bg-[#0A0D14] px-3 font-mono-data text-xs text-[#F1F5F9]"
-              />
-            </div>
-          </div>
-        </div>
-
-        <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[#1E293B] pt-4">
-          <p className="font-mono-data text-xs text-[#94A3B8]">
-            Live TV: {liveTvChannelCount} channels · {liveTvProgramCount} EPG listings
-          </p>
-          <button
-            type="submit"
-            disabled={isSyncingLiveTv}
-            className="inline-flex items-center gap-2 rounded-lg bg-[#2563EB] px-5 py-2.5 text-sm font-medium text-white hover:bg-[#1D4ED8] disabled:opacity-50 whitespace-nowrap shrink-0"
-          >
-            <RefreshCw size={15} className={isSyncingLiveTv ? 'animate-spin' : ''} />
-            {isSyncingLiveTv ? 'Syncing Sources...' : 'Save Folder & Sync Live TV'}
-          </button>
-        </div>
-      </form>
-
-      {/* Local Media Files Card */}
+      {/* 4. Local Browser Media Files Card */}
       <section className="flex flex-col justify-between gap-4 rounded-xl border border-[#1E293B] bg-[#111622] p-6 sm:flex-row sm:items-center">
         <div className="space-y-1">
-          <h2 className="font-display text-base font-semibold text-[#F1F5F9]">Local Media Files</h2>
+          <h2 className="font-display text-base font-semibold text-[#F1F5F9]">
+            Browser-Loaded Media Files
+          </h2>
           <p className="text-xs text-[#94A3B8]">
-            Load `.mp4`, `.mkv`, `.flac`, `.mp3`, `.lrc`, `.epub`, `.cbz`, `.pdf`, or `.m4b` files
-            directly from your device. Currently loaded:{' '}
+            Quickly load `.mp4`, `.mkv`, `.flac`, `.mp3`, `.lrc`, `.epub`, `.cbz`, `.pdf`, or `.m4b`
+            files directly in your browser. Loaded:{' '}
             <span className="font-mono-data text-[#F1F5F9]">{localItemCount}</span> items.
           </p>
         </div>
@@ -330,7 +574,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               onClick={onClearLocalFiles}
               className="rounded-lg border border-[#1E293B] bg-[#0A0D14] px-3 py-2 text-xs font-medium text-[#94A3B8] hover:text-white whitespace-nowrap shrink-0"
             >
-              Clear Local
+              Clear Browser Files
             </button>
           )}
           <button
@@ -343,6 +587,128 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           </button>
         </div>
       </section>
+
+      {/* Interactive Server Folder Browser Modal */}
+      {browsingField && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Browse Server Directory"
+        >
+          <div className="flex max-h-[82vh] w-full max-w-2xl flex-col overflow-hidden rounded-2xl border border-[#1E293B] bg-[#0B0F18] shadow-2xl">
+            <div className="flex items-center justify-between border-b border-[#1E293B] px-5 py-4">
+              <div>
+                <h3 className="font-display text-base font-bold text-[#F1F5F9]">
+                  Select Server Directory
+                </h3>
+                <p className="text-xs text-[#94A3B8]">
+                  {DIRECTORY_FIELDS.find((f) => f.key === browsingField)?.label}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setBrowsingField(null)}
+                aria-label="Close Folder Browser"
+                className="flex h-8 w-8 items-center justify-center rounded-lg border border-[#1E293B] bg-[#111622] text-[#94A3B8] hover:text-white"
+              >
+                <X size={16} />
+              </button>
+            </div>
+
+            {/* Quick Roots + Current Path */}
+            <div className="space-y-3 border-b border-[#1E293B] bg-[#111622]/70 px-5 py-3">
+              {browseData?.roots && browseData.roots.length > 0 && (
+                <div className="flex flex-wrap items-center gap-2">
+                  {browseData.roots.map((root) => (
+                    <button
+                      key={root.path}
+                      type="button"
+                      onClick={() => navigateBrowserTo(root.path)}
+                      className="rounded-md border border-[#1E293B] bg-[#0A0D14] px-2.5 py-1 font-mono-data text-xs text-[#CBD5E1] hover:border-[#2563EB] hover:text-white"
+                    >
+                      {root.label}
+                    </button>
+                  ))}
+                  {browseData.parentDir && (
+                    <button
+                      type="button"
+                      onClick={() => navigateBrowserTo(browseData.parentDir!)}
+                      className="inline-flex items-center gap-1 rounded-md border border-[#1E293B] bg-[#0A0D14] px-2.5 py-1 text-xs font-medium text-[#38BDF8] hover:border-[#38BDF8]"
+                    >
+                      <ArrowUp size={12} />
+                      Up
+                    </button>
+                  )}
+                </div>
+              )}
+
+              <div className="truncate rounded-lg border border-[#1E293B] bg-[#07090F] px-3 py-2 font-mono-data text-xs text-[#F1F5F9]">
+                {browseData?.currentDir || 'Loading...'}
+              </div>
+
+              {browseError && (
+                <p className="text-xs text-red-400">{browseError}</p>
+              )}
+            </div>
+
+            {/* Directory Listing */}
+            <div className="flex-1 overflow-y-auto p-3">
+              {browseLoading ? (
+                <div className="flex items-center justify-center py-12 text-xs text-[#94A3B8]">
+                  <RefreshCw size={16} className="mr-2 animate-spin" />
+                  Reading server folders...
+                </div>
+              ) : !browseData || browseData.directories.length === 0 ? (
+                <p className="py-10 text-center text-xs text-[#94A3B8]">
+                  No visible subfolders inside this directory.
+                </p>
+              ) : (
+                <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
+                  {browseData.directories.map((dir) => (
+                    <button
+                      key={dir.path}
+                      type="button"
+                      onClick={() => navigateBrowserTo(dir.path)}
+                      className="flex items-center gap-2.5 rounded-lg border border-transparent px-3 py-2 text-left text-xs text-[#F1F5F9] hover:border-[#1E293B] hover:bg-[#111622]"
+                    >
+                      <Folder size={15} className="shrink-0 text-[#38BDF8]" />
+                      <span className="truncate">{dir.name}</span>
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            {/* Modal Footer */}
+            <div className="flex items-center justify-end gap-2.5 border-t border-[#1E293B] px-5 py-3.5">
+              <button
+                type="button"
+                onClick={() => setBrowsingField(null)}
+                className="rounded-lg border border-[#1E293B] bg-[#111622] px-4 py-2 text-xs font-medium text-[#94A3B8] hover:text-white"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={!browseData?.currentDir}
+                onClick={() => {
+                  if (browseData?.currentDir && browsingField) {
+                    setServerDraft({
+                      ...serverDraft,
+                      [browsingField]: browseData.currentDir,
+                    });
+                  }
+                  setBrowsingField(null);
+                }}
+                className="rounded-lg bg-[#2563EB] px-4 py-2 text-xs font-semibold text-white hover:bg-[#1D4ED8] disabled:opacity-50"
+              >
+                Select This Folder
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

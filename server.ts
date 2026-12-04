@@ -1,7 +1,11 @@
 import 'dotenv/config';
+import crypto from 'crypto';
 import express, { Request, Response } from 'express';
+import fs from 'fs';
 import http from 'http';
 import https from 'https';
+import JSZip from 'jszip';
+import os from 'os';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { createServer as createViteServer } from 'vite';
@@ -1012,21 +1016,738 @@ async function startServer() {
     }
   });
 
+  // ---------------------------------------------------------------------------
+  // OmniGrid Server-Side Library Directories (Linux & Windows) & Media Scanner
+  // ---------------------------------------------------------------------------
+  interface ServerDirectoryConfig {
+    moviesDir: string;
+    tvDir: string;
+    youtubeDir: string;
+    musicDir: string;
+    comicsDir: string;
+    booksDir: string;
+    audiobooksDir: string;
+    liveTvM3uUrl: string;
+    liveTvEpgUrl: string;
+  }
+
+  interface IndexedServerFile {
+    id: string;
+    filePath: string;
+    artworkPath?: string;
+    subtitlePath?: string;
+    lyricsPath?: string;
+    extension: string;
+  }
+
+  const CONFIG_FILE_PATH = path.resolve(__dirname, 'omnigrid-config.json');
+  const serverFileIndex = new Map<string, IndexedServerFile>();
+
+  function getDefaultServerConfig(): ServerDirectoryConfig {
+    return {
+      moviesDir: (process.env.OMNIGRID_MOVIES_DIR || '').trim(),
+      tvDir: (process.env.OMNIGRID_TV_DIR || '').trim(),
+      youtubeDir: (process.env.OMNIGRID_YOUTUBE_DIR || '').trim(),
+      musicDir: (process.env.OMNIGRID_MUSIC_DIR || '').trim(),
+      comicsDir: (process.env.OMNIGRID_COMICS_DIR || '').trim(),
+      booksDir: (process.env.OMNIGRID_BOOKS_DIR || '').trim(),
+      audiobooksDir: (process.env.OMNIGRID_AUDIOBOOKS_DIR || '').trim(),
+      liveTvM3uUrl: (process.env.OMNIGRID_LIVETV_M3U || '').trim(),
+      liveTvEpgUrl: (process.env.OMNIGRID_LIVETV_EPG || '').trim(),
+    };
+  }
+
+  function loadServerConfig(): ServerDirectoryConfig {
+    const defaults = getDefaultServerConfig();
+    try {
+      if (fs.existsSync(CONFIG_FILE_PATH)) {
+        const raw = fs.readFileSync(CONFIG_FILE_PATH, 'utf8');
+        const parsed = JSON.parse(raw) as Partial<ServerDirectoryConfig>;
+        return {
+          moviesDir: String(parsed.moviesDir ?? defaults.moviesDir).trim(),
+          tvDir: String(parsed.tvDir ?? defaults.tvDir).trim(),
+          youtubeDir: String(parsed.youtubeDir ?? defaults.youtubeDir).trim(),
+          musicDir: String(parsed.musicDir ?? defaults.musicDir).trim(),
+          comicsDir: String(parsed.comicsDir ?? defaults.comicsDir).trim(),
+          booksDir: String(parsed.booksDir ?? defaults.booksDir).trim(),
+          audiobooksDir: String(parsed.audiobooksDir ?? defaults.audiobooksDir).trim(),
+          liveTvM3uUrl: String(parsed.liveTvM3uUrl ?? defaults.liveTvM3uUrl).trim(),
+          liveTvEpgUrl: String(parsed.liveTvEpgUrl ?? defaults.liveTvEpgUrl).trim(),
+        };
+      }
+    } catch {
+      // Fall back to defaults
+    }
+    return defaults;
+  }
+
+  function saveServerConfig(next: Partial<ServerDirectoryConfig>): ServerDirectoryConfig {
+    const current = loadServerConfig();
+    const merged: ServerDirectoryConfig = {
+      moviesDir: String(next.moviesDir ?? current.moviesDir).trim(),
+      tvDir: String(next.tvDir ?? current.tvDir).trim(),
+      youtubeDir: String(next.youtubeDir ?? current.youtubeDir).trim(),
+      musicDir: String(next.musicDir ?? current.musicDir).trim(),
+      comicsDir: String(next.comicsDir ?? current.comicsDir).trim(),
+      booksDir: String(next.booksDir ?? current.booksDir).trim(),
+      audiobooksDir: String(next.audiobooksDir ?? current.audiobooksDir).trim(),
+      liveTvM3uUrl: String(next.liveTvM3uUrl ?? current.liveTvM3uUrl).trim(),
+      liveTvEpgUrl: String(next.liveTvEpgUrl ?? current.liveTvEpgUrl).trim(),
+    };
+    fs.writeFileSync(CONFIG_FILE_PATH, JSON.stringify(merged, null, 2), 'utf8');
+    return merged;
+  }
+
+  const VIDEO_EXTS = new Set(['.mp4', '.mkv', '.webm', '.mov', '.m4v']);
+  const AUDIO_EXTS = new Set(['.mp3', '.flac', '.m4a', '.opus', '.ogg', '.wav', '.aac']);
+  const COMIC_EXTS = new Set(['.cbz', '.cbr']);
+  const BOOK_EXTS = new Set(['.epub', '.pdf', '.mobi', '.azw3', '.cbz', '.cbr']);
+  const AUDIOBOOK_EXTS = new Set(['.m4b', '.mp3', '.m4a', '.opus', '.ogg']);
+  const IMAGE_EXTS = ['.jpg', '.jpeg', '.png', '.webp'];
+  const SKIP_DIRS = new Set([
+    'node_modules',
+    '.git',
+    '@eadir',
+    '$recycle.bin',
+    'system volume information',
+  ]);
+
+  function makeServerFileId(filePath: string, libraryKey: string): string {
+    return (
+      'srv_' +
+      crypto
+        .createHash('sha1')
+        .update(`${libraryKey}::${filePath}`)
+        .digest('hex')
+        .slice(0, 16)
+    );
+  }
+
+  function findSidecarArtwork(dirPath: string, baseName: string): string | undefined {
+    for (const ext of IMAGE_EXTS) {
+      const exact = path.join(dirPath, `${baseName}${ext}`);
+      if (fs.existsSync(exact)) return exact;
+    }
+    const genericNames = ['cover', 'folder', 'poster', 'thumbnail', 'thumb'];
+    for (const g of genericNames) {
+      for (const ext of IMAGE_EXTS) {
+        const candidate = path.join(dirPath, `${g}${ext}`);
+        if (fs.existsSync(candidate)) return candidate;
+      }
+    }
+    return undefined;
+  }
+
+  function findSidecarSubtitle(dirPath: string, baseName: string): string | undefined {
+    const candidates = [
+      `${baseName}.vtt`,
+      `${baseName}.en.vtt`,
+      `${baseName}.srt`,
+      `${baseName}.en.srt`,
+    ];
+    for (const c of candidates) {
+      const full = path.join(dirPath, c);
+      if (fs.existsSync(full)) return full;
+    }
+    return undefined;
+  }
+
+  function findSidecarLyrics(dirPath: string, baseName: string): string | undefined {
+    const full = path.join(dirPath, `${baseName}.lrc`);
+    return fs.existsSync(full) ? full : undefined;
+  }
+
+  function scanDirectoryLibrary(
+    rootDir: string,
+    libraryKey: 'movies' | 'tv' | 'youtube' | 'music' | 'comics' | 'books' | 'audiobooks',
+    allowedExts: Set<string>,
+    kind: 'cinema' | 'music' | 'book' | 'audiobook'
+  ) {
+    const items: Array<{
+      id: string;
+      kind: 'cinema' | 'music' | 'book' | 'audiobook';
+      sourceLibrary: string;
+      filename: string;
+      extension: string;
+      relativePath: string;
+      sizeBytes: number;
+      modifiedAt: string;
+      title: string;
+      artist?: string;
+      album?: string;
+      streamUrl: string;
+      downloadUrl: string;
+      artworkUrl?: string;
+      subtitleUrl?: string;
+      lyricsUrl?: string;
+      chaptersUrl?: string;
+      pagesUrl?: string;
+    }> = [];
+
+    if (!rootDir) return { items, error: undefined as string | undefined };
+
+    const resolvedRoot = path.resolve(rootDir);
+    if (!fs.existsSync(resolvedRoot)) {
+      return { items, error: `Directory not found: ${resolvedRoot}` };
+    }
+
+    let statRoot: fs.Stats;
+    try {
+      statRoot = fs.statSync(resolvedRoot);
+    } catch {
+      return { items, error: `Cannot access directory: ${resolvedRoot}` };
+    }
+    if (!statRoot.isDirectory()) {
+      return { items, error: `Not a directory: ${resolvedRoot}` };
+    }
+
+    const rootFolderName = path.basename(resolvedRoot) || libraryKey;
+    const queue: string[] = [resolvedRoot];
+    const MAX_ITEMS = 1500;
+
+    while (queue.length > 0 && items.length < MAX_ITEMS) {
+      const currentDir = queue.shift()!;
+      let entries: fs.Dirent[] = [];
+      try {
+        entries = fs.readdirSync(currentDir, { withFileTypes: true });
+      } catch {
+        continue;
+      }
+
+      for (const entry of entries) {
+        if (items.length >= MAX_ITEMS) break;
+        if (entry.name.startsWith('.')) continue;
+
+        const fullPath = path.join(currentDir, entry.name);
+        if (entry.isDirectory()) {
+          if (!SKIP_DIRS.has(entry.name.toLowerCase())) {
+            queue.push(fullPath);
+          }
+          continue;
+        }
+
+        if (!entry.isFile()) continue;
+        const ext = path.extname(entry.name).toLowerCase();
+        if (!allowedExts.has(ext)) continue;
+
+        let fileStat: fs.Stats;
+        try {
+          fileStat = fs.statSync(fullPath);
+        } catch {
+          continue;
+        }
+
+        const baseName = entry.name.slice(0, entry.name.length - ext.length);
+        const relFromRoot = path.relative(resolvedRoot, fullPath).replace(/\\/g, '/');
+        const relativePath =
+          libraryKey === 'youtube' ? `${rootFolderName}/${relFromRoot}` : relFromRoot;
+        const relParts = relFromRoot.split('/').filter(Boolean);
+        const parentFolder = relParts.length > 1 ? relParts[relParts.length - 2] : undefined;
+        const grandparentFolder = relParts.length > 2 ? relParts[relParts.length - 3] : undefined;
+
+        const id = makeServerFileId(fullPath, libraryKey);
+        const artworkPath = findSidecarArtwork(currentDir, baseName);
+        const subtitlePath = kind === 'cinema' ? findSidecarSubtitle(currentDir, baseName) : undefined;
+        const lyricsPath = kind === 'music' ? findSidecarLyrics(currentDir, baseName) : undefined;
+
+        serverFileIndex.set(id, {
+          id,
+          filePath: fullPath,
+          artworkPath,
+          subtitlePath,
+          lyricsPath,
+          extension: ext,
+        });
+
+        items.push({
+          id,
+          kind,
+          sourceLibrary: libraryKey,
+          filename: entry.name,
+          extension: ext,
+          relativePath,
+          sizeBytes: fileStat.size,
+          modifiedAt: fileStat.mtime.toISOString(),
+          title: baseName,
+          artist:
+            kind === 'music'
+              ? grandparentFolder || parentFolder || 'Local Library'
+              : kind === 'audiobook' || libraryKey === 'youtube'
+              ? parentFolder
+              : undefined,
+          album: kind === 'music' ? parentFolder || 'Singles' : undefined,
+          streamUrl: `/api/server/stream?id=${encodeURIComponent(id)}`,
+          downloadUrl: `/api/server/stream?id=${encodeURIComponent(id)}&download=1`,
+          artworkUrl: artworkPath
+            ? `/api/server/artwork?id=${encodeURIComponent(id)}`
+            : undefined,
+          subtitleUrl: subtitlePath
+            ? `/api/server/subtitle?id=${encodeURIComponent(id)}`
+            : undefined,
+          lyricsUrl: lyricsPath ? `/api/server/lyrics?id=${encodeURIComponent(id)}` : undefined,
+          chaptersUrl:
+            ext === '.epub' ? `/api/server/epub/chapters?id=${encodeURIComponent(id)}` : undefined,
+          pagesUrl:
+            ext === '.cbz' ? `/api/server/cbz/pages?id=${encodeURIComponent(id)}` : undefined,
+        });
+      }
+    }
+
+    items.sort((a, b) => b.modifiedAt.localeCompare(a.modifiedAt));
+    return { items, error: undefined as string | undefined };
+  }
+
+  function scanAllServerLibraries(config: ServerDirectoryConfig) {
+    serverFileIndex.clear();
+    const moviesRes = scanDirectoryLibrary(config.moviesDir, 'movies', VIDEO_EXTS, 'cinema');
+    const tvRes = scanDirectoryLibrary(config.tvDir, 'tv', VIDEO_EXTS, 'cinema');
+    const ytRes = scanDirectoryLibrary(config.youtubeDir, 'youtube', VIDEO_EXTS, 'cinema');
+    const musicRes = scanDirectoryLibrary(config.musicDir, 'music', AUDIO_EXTS, 'music');
+    const comicsRes = scanDirectoryLibrary(config.comicsDir, 'comics', COMIC_EXTS, 'book');
+    const booksRes = scanDirectoryLibrary(config.booksDir, 'books', BOOK_EXTS, 'book');
+    const audioRes = scanDirectoryLibrary(
+      config.audiobooksDir,
+      'audiobooks',
+      AUDIOBOOK_EXTS,
+      'audiobook'
+    );
+
+    const errors: Record<string, string> = {};
+    if (moviesRes.error) errors.moviesDir = moviesRes.error;
+    if (tvRes.error) errors.tvDir = tvRes.error;
+    if (ytRes.error) errors.youtubeDir = ytRes.error;
+    if (musicRes.error) errors.musicDir = musicRes.error;
+    if (comicsRes.error) errors.comicsDir = comicsRes.error;
+    if (booksRes.error) errors.booksDir = booksRes.error;
+    if (audioRes.error) errors.audiobooksDir = audioRes.error;
+
+    return {
+      generatedAt: new Date().toISOString(),
+      movies: moviesRes.items,
+      tvShows: tvRes.items,
+      youtube: ytRes.items,
+      music: musicRes.items,
+      comics: comicsRes.items,
+      books: booksRes.items,
+      audiobooks: audioRes.items,
+      counts: {
+        movies: moviesRes.items.length,
+        tvShows: tvRes.items.length,
+        youtube: ytRes.items.length,
+        music: musicRes.items.length,
+        comics: comicsRes.items.length,
+        books: booksRes.items.length,
+        audiobooks: audioRes.items.length,
+      },
+      errors,
+    };
+  }
+
+  function ensureServerIndexPopulated() {
+    if (serverFileIndex.size === 0) {
+      scanAllServerLibraries(loadServerConfig());
+    }
+  }
+
+  function getMimeType(ext: string): string {
+    switch (ext.toLowerCase()) {
+      case '.mp4':
+      case '.m4v':
+        return 'video/mp4';
+      case '.webm':
+        return 'video/webm';
+      case '.mkv':
+        return 'video/x-matroska';
+      case '.mov':
+        return 'video/quicktime';
+      case '.mp3':
+        return 'audio/mpeg';
+      case '.flac':
+        return 'audio/flac';
+      case '.m4a':
+      case '.m4b':
+      case '.aac':
+        return 'audio/mp4';
+      case '.opus':
+      case '.ogg':
+        return 'audio/ogg';
+      case '.wav':
+        return 'audio/wav';
+      case '.pdf':
+        return 'application/pdf';
+      case '.jpg':
+      case '.jpeg':
+        return 'image/jpeg';
+      case '.png':
+        return 'image/png';
+      case '.webp':
+        return 'image/webp';
+      default:
+        return 'application/octet-stream';
+    }
+  }
+
+  app.get('/api/server/config', (_req: Request, res: Response) => {
+    res.json({
+      config: loadServerConfig(),
+      platform: process.platform,
+      homedir: os.homedir(),
+      cwd: process.cwd(),
+      configPath: CONFIG_FILE_PATH,
+    });
+  });
+
+  app.post('/api/server/config', (req: Request, res: Response) => {
+    const body = (req.body || {}) as Partial<ServerDirectoryConfig>;
+    const saved = saveServerConfig(body);
+    const catalog = scanAllServerLibraries(saved);
+    res.json({
+      ok: true,
+      config: saved,
+      catalog,
+    });
+  });
+
+  app.get('/api/server/browse', (req: Request, res: Response) => {
+    const rawDir = String(req.query.dir || '').trim();
+    const startDir = rawDir ? path.resolve(rawDir) : os.homedir();
+
+    const roots: Array<{ label: string; path: string }> = [
+      { label: 'Home', path: os.homedir() },
+      { label: 'App Dir', path: process.cwd() },
+    ];
+    if (process.platform === 'win32') {
+      for (const letter of ['C', 'D', 'E', 'F']) {
+        const drive = `${letter}:\\`;
+        if (fs.existsSync(drive)) {
+          roots.push({ label: `${letter}:`, path: drive });
+        }
+      }
+    } else {
+      roots.push({ label: '/', path: '/' });
+    }
+
+    try {
+      if (!fs.existsSync(startDir) || !fs.statSync(startDir).isDirectory()) {
+        res.status(400).json({ error: `Directory not found: ${startDir}`, roots });
+        return;
+      }
+      const entries = fs.readdirSync(startDir, { withFileTypes: true });
+      const directories = entries
+        .filter((e) => e.isDirectory() && !e.name.startsWith('.'))
+        .map((e) => ({
+          name: e.name,
+          path: path.join(startDir, e.name),
+        }))
+        .sort((a, b) => a.name.localeCompare(b.name));
+
+      const parentDir = path.dirname(startDir);
+      res.json({
+        currentDir: startDir,
+        parentDir: parentDir !== startDir ? parentDir : null,
+        directories,
+        roots,
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Unable to read directory.',
+        roots,
+      });
+    }
+  });
+
+  app.get('/api/server/catalog', (_req: Request, res: Response) => {
+    const config = loadServerConfig();
+    const catalog = scanAllServerLibraries(config);
+    res.json(catalog);
+  });
+
+  app.get('/api/server/stream', (req: Request, res: Response) => {
+    ensureServerIndexPopulated();
+    const id = String(req.query.id || '').trim();
+    const isDownload = String(req.query.download || '') === '1';
+    const entry = serverFileIndex.get(id);
+    if (!entry || !fs.existsSync(entry.filePath)) {
+      res.status(404).json({ error: 'File not found in server library.' });
+      return;
+    }
+
+    const stat = fs.statSync(entry.filePath);
+    const total = stat.size;
+    const mime = getMimeType(entry.extension);
+
+    if (isDownload) {
+      res.setHeader(
+        'Content-Disposition',
+        `attachment; filename="${path.basename(entry.filePath).replace(/"/g, '')}"`
+      );
+    }
+
+    const range = req.headers.range;
+    if (range) {
+      const match = range.match(/bytes=(\d+)-(\d*)/);
+      if (!match) {
+        res.status(416).setHeader('Content-Range', `bytes */${total}`).end();
+        return;
+      }
+      const start = parseInt(match[1], 10);
+      const end = match[2] ? Math.min(parseInt(match[2], 10), total - 1) : total - 1;
+      if (start >= total || end >= total || start > end) {
+        res.status(416).setHeader('Content-Range', `bytes */${total}`).end();
+        return;
+      }
+
+      res.status(206);
+      res.setHeader('Content-Range', `bytes ${start}-${end}/${total}`);
+      res.setHeader('Accept-Ranges', 'bytes');
+      res.setHeader('Content-Length', end - start + 1);
+      res.setHeader('Content-Type', mime);
+      fs.createReadStream(entry.filePath, { start, end }).pipe(res);
+      return;
+    }
+
+    res.setHeader('Accept-Ranges', 'bytes');
+    res.setHeader('Content-Length', total);
+    res.setHeader('Content-Type', mime);
+    fs.createReadStream(entry.filePath).pipe(res);
+  });
+
+  app.get('/api/server/artwork', (req: Request, res: Response) => {
+    ensureServerIndexPopulated();
+    const id = String(req.query.id || '').trim();
+    const entry = serverFileIndex.get(id);
+    if (!entry?.artworkPath || !fs.existsSync(entry.artworkPath)) {
+      res.status(404).end();
+      return;
+    }
+    res.setHeader('Content-Type', getMimeType(path.extname(entry.artworkPath)));
+    res.setHeader('Cache-Control', 'public, max-age=3600');
+    fs.createReadStream(entry.artworkPath).pipe(res);
+  });
+
+  app.get('/api/server/subtitle', (req: Request, res: Response) => {
+    ensureServerIndexPopulated();
+    const id = String(req.query.id || '').trim();
+    const entry = serverFileIndex.get(id);
+    if (!entry?.subtitlePath || !fs.existsSync(entry.subtitlePath)) {
+      res.status(404).end();
+      return;
+    }
+    const raw = fs.readFileSync(entry.subtitlePath, 'utf8');
+    res.setHeader('Content-Type', 'text/vtt; charset=utf-8');
+    if (entry.subtitlePath.toLowerCase().endsWith('.srt')) {
+      const vtt =
+        'WEBVTT\n\n' +
+        raw.replace(/\r\n/g, '\n').replace(/(\d{2}:\d{2}:\d{2}),(\d{3})/g, '$1.$2');
+      res.send(vtt);
+      return;
+    }
+    res.send(raw);
+  });
+
+  app.get('/api/server/lyrics', (req: Request, res: Response) => {
+    ensureServerIndexPopulated();
+    const id = String(req.query.id || '').trim();
+    const entry = serverFileIndex.get(id);
+    if (!entry?.lyricsPath || !fs.existsSync(entry.lyricsPath)) {
+      res.status(404).end();
+      return;
+    }
+    res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+    res.send(fs.readFileSync(entry.lyricsPath, 'utf8'));
+  });
+
+  function stripHtmlTags(html: string): string {
+    return decodeXmlEntities(
+      html
+        .replace(/<[^>]+>/g, ' ')
+        .replace(/&nbsp;/gi, ' ')
+        .replace(/\s+/g, ' ')
+        .trim()
+    );
+  }
+
+  app.get('/api/server/epub/chapters', async (req: Request, res: Response) => {
+    ensureServerIndexPopulated();
+    const id = String(req.query.id || '').trim();
+    const entry = serverFileIndex.get(id);
+    if (!entry || !fs.existsSync(entry.filePath)) {
+      res.status(404).json({ error: 'EPUB file not found.' });
+      return;
+    }
+    try {
+      const buf = fs.readFileSync(entry.filePath);
+      const zip = await JSZip.loadAsync(buf);
+      const containerFile = zip.file('META-INF/container.xml');
+      if (!containerFile) {
+        res.status(400).json({ error: 'Invalid EPUB: missing META-INF/container.xml' });
+        return;
+      }
+      const containerXml = await containerFile.async('string');
+      const opfPath = containerXml.match(/full-path="([^"]+)"/i)?.[1];
+      if (!opfPath) {
+        res.status(400).json({ error: 'Invalid EPUB: missing OPF path' });
+        return;
+      }
+      const opfFile = zip.file(opfPath);
+      if (!opfFile) {
+        res.status(400).json({ error: 'Invalid EPUB: OPF not found' });
+        return;
+      }
+      const opfDir = opfPath.includes('/') ? opfPath.slice(0, opfPath.lastIndexOf('/') + 1) : '';
+      const opfXml = await opfFile.async('string');
+
+      const manifestMap = new Map<string, string>();
+      for (const m of opfXml.matchAll(/<item\s+([^>]+)>/gi)) {
+        const attrs = m[1];
+        const itemId = attrs.match(/\bid="([^"]+)"/i)?.[1];
+        const href = attrs.match(/\bhref="([^"]+)"/i)?.[1];
+        if (itemId && href) manifestMap.set(itemId, href);
+      }
+
+      const spineIds: string[] = [];
+      for (const m of opfXml.matchAll(/<itemref\s+([^>]+)>/gi)) {
+        const idref = m[1].match(/\bidref="([^"]+)"/i)?.[1];
+        if (idref) spineIds.push(idref);
+      }
+
+      const chapters: Array<{
+        index: number;
+        id: string;
+        title: string;
+        href: string;
+        blocks: Array<{ tag: 'h1' | 'h2' | 'h3' | 'p' | 'blockquote' | 'li'; text: string }>;
+      }> = [];
+
+      let chapterIdx = 0;
+      for (const idref of spineIds) {
+        const href = manifestMap.get(idref);
+        if (!href) continue;
+        const cleanHref = decodeURIComponent(href.split('#')[0]);
+        const zipEntry = zip.file(`${opfDir}${cleanHref}`) || zip.file(cleanHref);
+        if (!zipEntry) continue;
+
+        const html = await zipEntry.async('string');
+        const blocks: Array<{
+          tag: 'h1' | 'h2' | 'h3' | 'p' | 'blockquote' | 'li';
+          text: string;
+        }> = [];
+        for (const m of html.matchAll(/<(h1|h2|h3|p|blockquote|li)\b[^>]*>([\s\S]*?)<\/\1>/gi)) {
+          const tag = m[1].toLowerCase() as 'h1' | 'h2' | 'h3' | 'p' | 'blockquote' | 'li';
+          const text = stripHtmlTags(m[2]);
+          if (text) blocks.push({ tag, text });
+        }
+        if (blocks.length === 0) continue;
+        const heading = blocks.find((b) => b.tag === 'h1' || b.tag === 'h2' || b.tag === 'h3');
+        const docTitle = stripHtmlTags(html.match(/<title[^>]*>([\s\S]*?)<\/title>/i)?.[1] || '');
+        chapters.push({
+          index: chapterIdx,
+          id: idref,
+          title: heading?.text || docTitle || `Chapter ${chapterIdx + 1}`,
+          href: cleanHref,
+          blocks,
+        });
+        chapterIdx += 1;
+      }
+
+      res.json({ chapters });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Unable to parse EPUB chapters.',
+      });
+    }
+  });
+
+  async function listServerCbzImages(filePath: string) {
+    const buf = fs.readFileSync(filePath);
+    const zip = await JSZip.loadAsync(buf);
+    const names = Object.keys(zip.files)
+      .filter((name) => {
+        const e = zip.files[name];
+        if (e.dir) return false;
+        const lower = name.toLowerCase();
+        return (
+          !lower.startsWith('__macosx') &&
+          (lower.endsWith('.jpg') ||
+            lower.endsWith('.jpeg') ||
+            lower.endsWith('.png') ||
+            lower.endsWith('.webp') ||
+            lower.endsWith('.gif'))
+        );
+      })
+      .sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+    return { zip, names };
+  }
+
+  app.get('/api/server/cbz/pages', async (req: Request, res: Response) => {
+    ensureServerIndexPopulated();
+    const id = String(req.query.id || '').trim();
+    const entry = serverFileIndex.get(id);
+    if (!entry || !fs.existsSync(entry.filePath)) {
+      res.status(404).json({ error: 'CBZ file not found.' });
+      return;
+    }
+    try {
+      const { names } = await listServerCbzImages(entry.filePath);
+      res.json({
+        pages: names.map((filename, index) => ({
+          index,
+          name: path.basename(filename),
+          filename,
+        })),
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Unable to read CBZ archive.',
+      });
+    }
+  });
+
+  app.get('/api/server/cbz/page', async (req: Request, res: Response) => {
+    ensureServerIndexPopulated();
+    const id = String(req.query.id || '').trim();
+    const pageIdx = Number(req.query.page || 0);
+    const entry = serverFileIndex.get(id);
+    if (!entry || !fs.existsSync(entry.filePath)) {
+      res.status(404).end();
+      return;
+    }
+    try {
+      const { zip, names } = await listServerCbzImages(entry.filePath);
+      const name = names[pageIdx];
+      if (!name) {
+        res.status(404).end();
+        return;
+      }
+      const data = await zip.files[name].async('nodebuffer');
+      res.setHeader('Content-Type', getMimeType(path.extname(name)));
+      res.setHeader('Cache-Control', 'public, max-age=3600');
+      res.send(data);
+    } catch {
+      res.status(500).end();
+    }
+  });
+
+  const httpServer = http.createServer(app);
+
   if (!IS_PROD) {
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: {
+        middlewareMode: true,
+        hmr: process.env.DISABLE_HMR === 'true' ? false : { server: httpServer },
+      },
       appType: 'spa',
     });
     app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(__dirname, 'dist');
     app.use(express.static(distDir));
-    app.get('*', (_req, res) => {
+    app.use((_req, res) => {
       res.sendFile(path.join(distDir, 'index.html'));
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
+  httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(`OmniGrid server running on http://0.0.0.0:${PORT}`);
   });
 }

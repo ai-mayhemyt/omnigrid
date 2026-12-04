@@ -13,7 +13,6 @@ import {
   RefreshCw,
   Settings,
   Trash2,
-  X,
   Youtube,
 } from 'lucide-react';
 import {
@@ -36,13 +35,15 @@ interface YouTubeViewProps {
   channels: YouTubeChannel[];
   downloadedVideos: MediaItem[];
   youtubeFolderHint: string;
+  serverYoutubeDir: string;
   bridgeSettings: BridgeSettings;
   connectedServer: BridgeVerifyResponse | null;
   onAddChannel: (channel: YouTubeChannel) => void;
   onRemoveChannel: (channelId: string) => void;
   onRefreshChannel: (channel: YouTubeChannel) => Promise<void>;
   onGoToSettings: () => void;
-  onOpenYouTubeFolder: () => void;
+  onOpenLocalVideos: () => void;
+  onPlayDownloadedVideo: (item: MediaItem) => void;
   onRefreshCatalog: () => void;
 }
 
@@ -87,16 +88,18 @@ export const YouTubeView: React.FC<YouTubeViewProps> = ({
   channels,
   downloadedVideos,
   youtubeFolderHint,
+  serverYoutubeDir,
   bridgeSettings,
   connectedServer,
   onAddChannel,
   onRemoveChannel,
   onRefreshChannel,
   onGoToSettings,
-  onOpenYouTubeFolder,
+  onOpenLocalVideos,
+  onPlayDownloadedVideo,
   onRefreshCatalog,
 }) => {
-  const [tab, setTab] = useState<'channels' | 'videos' | 'live' | 'downloaded'>('channels');
+  const [tab, setTab] = useState<'recent' | 'channels' | 'videos' | 'live'>('recent');
   const [selectedChannelId, setSelectedChannelId] = useState<string | null>(null);
   const [selectedFolderOnly, setSelectedFolderOnly] = useState<YouTubeFolderGroup | null>(null);
   const [channelSubTab, setChannelSubTab] = useState<'downloaded' | 'videos' | 'live' | 'about'>(
@@ -111,10 +114,17 @@ export const YouTubeView: React.FC<YouTubeViewProps> = ({
 
   const [liveUrlInput, setLiveUrlInput] = useState('');
   const [activeEmbed, setActiveEmbed] = useState<ActiveEmbed | null>(null);
-  const [activeLocalVideo, setActiveLocalVideo] = useState<MediaItem | null>(null);
   const [grabStatusMap, setGrabStatusMap] = useState<Record<string, 'queued' | 'error'>>({});
 
   const attemptedFolderSyncRef = useRef<Set<string>>(new Set());
+
+  const recentDownloadedVideos = useMemo(
+    () =>
+      [...downloadedVideos].sort(
+        (a, b) => (Date.parse(b.modifiedAt) || 0) - (Date.parse(a.modifiedAt) || 0)
+      ),
+    [downloadedVideos]
+  );
 
   const folderGroups = useMemo(
     () => groupYouTubeFolderByChannel(downloadedVideos, youtubeFolderHint),
@@ -250,7 +260,7 @@ export const YouTubeView: React.FC<YouTubeViewProps> = ({
 
   const handleGrabToMediaGrabber = async (videoUrl: string, key: string) => {
     if (!connectedServer) {
-      onGoToSettings();
+      setAddError('Connect your MediaGrabber server in Settings to send downloads remotely.');
       return;
     }
     try {
@@ -269,7 +279,11 @@ export const YouTubeView: React.FC<YouTubeViewProps> = ({
   const handleOpenLiveUrl = (e: React.FormEvent) => {
     e.preventDefault();
     const vid = extractYouTubeVideoId(liveUrlInput.trim());
-    if (!vid) return;
+    if (!vid) {
+      setAddError('Enter a valid YouTube watch, live, shorts, or youtu.be URL.');
+      return;
+    }
+    setAddError(null);
     setActiveEmbed({
       videoId: vid,
       title: 'YouTube Live / Video Stream',
@@ -293,7 +307,8 @@ export const YouTubeView: React.FC<YouTubeViewProps> = ({
     }
   };
 
-  const totalChannelsCount = folderChannelPairs.pairs.length + folderChannelPairs.extraFollowedChannels.length;
+  const totalChannelsCount =
+    folderChannelPairs.pairs.length + folderChannelPairs.extraFollowedChannels.length;
 
   return (
     <div className="space-y-6 pb-10">
@@ -302,19 +317,19 @@ export const YouTubeView: React.FC<YouTubeViewProps> = ({
           <div className="flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between">
             <div>
               <h1 className="font-display text-2xl font-bold text-[#F1F5F9]">
-                YouTube Channels & Folder Library
+                YouTube Downloads & Channels
               </h1>
               <p className="text-xs text-[#94A3B8]">
-                Sources channel subfolders from your configured YouTube folder and enriches each
-                channel with live YouTube banners, avatars, subscribers, and streams.
+                Shows all MediaGrabber downloads in your YouTube folder newest-first, groups channel
+                subfolders, and syncs live YouTube channel data.
               </p>
             </div>
 
-            <div className="flex items-center gap-1 rounded-lg border border-[#1E293B] bg-[#111622] p-1 self-start">
+            <div className="flex flex-wrap items-center gap-1 rounded-lg border border-[#1E293B] bg-[#111622] p-1 self-start">
               {(
                 [
+                  { id: 'recent', label: `Recently Added (${recentDownloadedVideos.length})` },
                   { id: 'channels', label: `Channels (${totalChannelsCount})` },
-                  { id: 'downloaded', label: `Folder Videos (${downloadedVideos.length})` },
                   { id: 'videos', label: 'YouTube Feed' },
                   { id: 'live', label: `Live (${liveChannels.length})` },
                 ] as const
@@ -343,11 +358,14 @@ export const YouTubeView: React.FC<YouTubeViewProps> = ({
               </div>
               <div className="min-w-0">
                 <p className="truncate text-sm font-semibold text-[#F1F5F9]">
-                  YouTube Folder:{' '}
-                  <span className="font-mono-data text-[#F87171]">{youtubeFolderHint}</span>
+                  YouTube Server Folder:{' '}
+                  <span className="font-mono-data text-[#F87171]">
+                    {serverYoutubeDir || youtubeFolderHint || 'Not configured'}
+                  </span>
                 </p>
                 <p className="font-mono-data truncate text-xs text-[#94A3B8]">
-                  {folderGroups.length} channel folders · {downloadedVideos.length} downloaded videos
+                  {recentDownloadedVideos.length} downloaded videos · {folderGroups.length} folder
+                  groups
                 </p>
               </div>
             </div>
@@ -355,11 +373,27 @@ export const YouTubeView: React.FC<YouTubeViewProps> = ({
             <div className="flex flex-wrap items-center gap-2 shrink-0">
               <button
                 type="button"
-                onClick={onOpenYouTubeFolder}
+                onClick={onGoToSettings}
                 className="inline-flex items-center gap-1.5 rounded-lg bg-[#EF4444] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[#DC2626] whitespace-nowrap shrink-0"
               >
-                <FolderOpen size={14} />
-                Select YouTube Folder
+                <Settings size={14} />
+                {serverYoutubeDir ? 'Change Server Folder' : 'Set YouTube Folder'}
+              </button>
+              <button
+                type="button"
+                onClick={onRefreshCatalog}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-[#1E293B] bg-[#0A0D14] px-3.5 py-2 text-xs font-medium text-[#F1F5F9] hover:bg-[#161D2D] whitespace-nowrap shrink-0"
+              >
+                <RefreshCw size={13} />
+                Rescan
+              </button>
+              <button
+                type="button"
+                onClick={onOpenLocalVideos}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-[#1E293B] bg-[#0A0D14] px-3.5 py-2 text-xs font-medium text-[#94A3B8] hover:text-white whitespace-nowrap shrink-0"
+              >
+                <FolderOpen size={13} />
+                Add Local Videos
               </button>
               {folderGroups.length > 0 && (
                 <button
@@ -369,17 +403,9 @@ export const YouTubeView: React.FC<YouTubeViewProps> = ({
                   className="inline-flex items-center gap-1.5 rounded-lg border border-[#1E293B] bg-[#0A0D14] px-3.5 py-2 text-xs font-medium text-[#F1F5F9] hover:bg-[#161D2D] disabled:opacity-50 whitespace-nowrap shrink-0"
                 >
                   <RefreshCw size={13} className={isSyncingFolders ? 'animate-spin' : ''} />
-                  {isSyncingFolders ? 'Syncing YouTube...' : 'Sync Folder Metadata'}
+                  {isSyncingFolders ? 'Syncing...' : 'Match Channels'}
                 </button>
               )}
-              <button
-                type="button"
-                onClick={onGoToSettings}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-[#1E293B] bg-[#0A0D14] px-3 py-2 text-xs font-medium text-[#94A3B8] hover:text-white whitespace-nowrap shrink-0"
-              >
-                <Settings size={13} />
-                Folder Settings
-              </button>
             </div>
           </div>
 
@@ -437,7 +463,125 @@ export const YouTubeView: React.FC<YouTubeViewProps> = ({
             </div>
           )}
 
-          {/* TAB 1: CHANNELS (Folder-sourced + Followed) */}
+          {/* TAB 1: RECENTLY ADDED FROM YOUTUBE FOLDER */}
+          {tab === 'recent' && (
+            <div className="space-y-6">
+              {liveChannels.length > 0 && (
+                <div className="space-y-3">
+                  <h2 className="flex items-center gap-2 font-display text-sm font-semibold text-[#F1F5F9]">
+                    <Radio size={14} className="text-[#EF4444]" />
+                    Live Channels Right Now
+                  </h2>
+                  <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
+                    {liveChannels.map((ch) => {
+                      const live = ch.liveStream!;
+                      return (
+                        <button
+                          key={`recent_live_${ch.channelId}`}
+                          type="button"
+                          onClick={() =>
+                            setActiveEmbed({
+                              videoId: live.videoId,
+                              title: live.title,
+                              channelTitle: ch.title,
+                              url: `https://www.youtube.com/watch?v=${live.videoId}`,
+                              isLive: true,
+                            })
+                          }
+                          className="group flex items-center gap-3 rounded-xl border border-[#EF4444]/40 bg-[#111622] p-3 text-left hover:border-[#EF4444]"
+                        >
+                          <img
+                            src={live.thumbnailUrl}
+                            alt={live.title}
+                            referrerPolicy="no-referrer"
+                            className="aspect-video w-28 shrink-0 rounded-lg object-cover"
+                          />
+                          <div className="min-w-0">
+                            <span className="inline-flex items-center gap-1 rounded bg-[#EF4444] px-1.5 py-0.5 text-[10px] font-bold text-white">
+                              LIVE
+                            </span>
+                            <p className="mt-1 line-clamp-1 text-xs font-semibold text-[#F1F5F9]">
+                              {live.title}
+                            </p>
+                            <p className="truncate text-[11px] text-[#94A3B8]">{ch.title}</p>
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              {recentDownloadedVideos.length === 0 ? (
+                <div className="rounded-2xl border border-[#1E293B] bg-[#111622] p-8 text-center">
+                  <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-xl bg-[#EF4444]/15 text-[#EF4444]">
+                    <Youtube size={24} />
+                  </div>
+                  <h2 className="font-display mt-4 text-lg font-semibold text-[#F1F5F9]">
+                    No Downloaded YouTube Videos Found Yet
+                  </h2>
+                  <p className="mx-auto mt-1.5 max-w-lg text-sm text-[#94A3B8]">
+                    Point OmniGrid to your MediaGrabber YouTube folder on the server (Linux or
+                    Windows) in Settings, or add local videos directly. All downloads in that
+                    folder appear here newest-first.
+                  </p>
+                  <div className="mt-5 flex flex-wrap justify-center gap-3">
+                    <button
+                      type="button"
+                      onClick={onGoToSettings}
+                      className="inline-flex items-center gap-2 rounded-lg bg-[#EF4444] px-4 py-2 text-xs font-semibold text-white hover:bg-[#DC2626]"
+                    >
+                      <Settings size={15} />
+                      Set YouTube Server Folder
+                    </button>
+                    <button
+                      type="button"
+                      onClick={onOpenLocalVideos}
+                      className="inline-flex items-center gap-2 rounded-lg border border-[#1E293B] bg-[#0A0D14] px-4 py-2 text-xs font-medium text-[#F1F5F9] hover:bg-[#161D2D]"
+                    >
+                      <FolderOpen size={15} />
+                      Add Local Video Files
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
+                  {recentDownloadedVideos.map((item) => (
+                    <button
+                      key={item.id}
+                      type="button"
+                      onClick={() => onPlayDownloadedVideo(item)}
+                      className="group text-left"
+                    >
+                      <div className="relative overflow-hidden rounded-xl border border-[#1E293B] bg-[#111622]">
+                        <MediaArtwork
+                          src={item.artworkUrl}
+                          alt={item.title}
+                          kind="cinema"
+                          aspectClass="aspect-video"
+                          className="transition-transform duration-300 group-hover:scale-105"
+                        />
+                        <div className="absolute inset-0 flex items-center justify-center bg-black/0 transition-colors group-hover:bg-black/45">
+                          <div className="flex h-11 w-11 items-center justify-center rounded-full bg-[#EF4444] text-white opacity-0 shadow-xl transition-opacity group-hover:opacity-100">
+                            <Play size={18} fill="currentColor" />
+                          </div>
+                        </div>
+                      </div>
+                      <p className="mt-2 line-clamp-2 text-sm font-medium text-[#F1F5F9] group-hover:text-white">
+                        {item.title}
+                      </p>
+                      <p className="font-mono-data truncate text-xs text-[#94A3B8]">
+                        {item.artist ? `${item.artist} · ` : ''}
+                        {item.extension.replace('.', '').toUpperCase()} · {formatBytes(item.sizeBytes)}
+                      </p>
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* TAB 2: CHANNELS (Folder-sourced + Followed) */}
           {tab === 'channels' && (
             <>
               {totalChannelsCount === 0 ? (
@@ -446,28 +590,29 @@ export const YouTubeView: React.FC<YouTubeViewProps> = ({
                     <Youtube size={24} />
                   </div>
                   <h2 className="font-display mt-4 text-lg font-semibold text-[#F1F5F9]">
-                    No YouTube Folder Channels Detected Yet
+                    No YouTube Channels Added Yet
                   </h2>
                   <p className="mx-auto mt-1.5 max-w-lg text-sm text-[#94A3B8]">
-                    Select your local YouTube downloads folder above, connect your MediaGrabber
-                    bridge in Settings (with `youtube` library configured), or manually add a
-                    channel to sync its live YouTube profile and streams.
+                    Organize YouTube downloads into channel subfolders on your server, or add any
+                    YouTube channel above (`@handle` or channel URL) to browse uploads & live
+                    streams.
                   </p>
                   <div className="mt-5 flex flex-wrap justify-center gap-3">
                     <button
                       type="button"
-                      onClick={onOpenYouTubeFolder}
+                      onClick={onGoToSettings}
                       className="inline-flex items-center gap-2 rounded-lg bg-[#EF4444] px-4 py-2 text-xs font-semibold text-white hover:bg-[#DC2626]"
                     >
-                      <FolderOpen size={15} />
-                      Select YouTube Folder
+                      <Settings size={15} />
+                      Set Server Folder
                     </button>
                     <button
                       type="button"
-                      onClick={onGoToSettings}
+                      onClick={onOpenLocalVideos}
                       className="inline-flex items-center gap-2 rounded-lg border border-[#1E293B] bg-[#0A0D14] px-4 py-2 text-xs font-medium text-[#F1F5F9] hover:bg-[#161D2D]"
                     >
-                      Configure Bridge & Folder
+                      <FolderOpen size={15} />
+                      Add Local Video Files
                     </button>
                   </div>
                 </div>
@@ -585,64 +730,6 @@ export const YouTubeView: React.FC<YouTubeViewProps> = ({
                 </div>
               )}
             </>
-          )}
-
-          {/* TAB 2: FOLDER DOWNLOADED VIDEOS */}
-          {tab === 'downloaded' && (
-            <div className="space-y-6">
-              {downloadedVideos.length === 0 ? (
-                <div className="rounded-xl border border-[#1E293B] bg-[#111622] p-12 text-center text-sm text-[#94A3B8]">
-                  No downloaded YouTube files detected in `{youtubeFolderHint}`. Select your local
-                  YouTube folder above or grab videos via MediaGrabber.
-                </div>
-              ) : (
-                folderGroups.map((group) => (
-                  <div key={group.channelName} className="space-y-3">
-                    <div className="flex items-center gap-2 border-b border-[#1E293B] pb-2">
-                      <Folder size={15} className="text-[#EF4444]" />
-                      <h2 className="font-display text-base font-semibold text-[#F1F5F9]">
-                        {group.channelName}
-                      </h2>
-                      <span className="font-mono-data text-xs text-[#94A3B8]">
-                        · {group.videos.length}
-                      </span>
-                    </div>
-                    <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
-                      {group.videos.map((item) => (
-                        <button
-                          key={item.id}
-                          type="button"
-                          onClick={() => setActiveLocalVideo(item)}
-                          className="group text-left"
-                        >
-                          <div className="relative overflow-hidden rounded-xl border border-[#1E293B] bg-[#111622]">
-                            <MediaArtwork
-                              src={item.artworkUrl}
-                              alt={item.title}
-                              kind="cinema"
-                              aspectClass="aspect-video"
-                              className="transition-transform duration-300 group-hover:scale-105"
-                            />
-                            <div className="absolute inset-0 flex items-center justify-center bg-black/0 transition-colors group-hover:bg-black/45">
-                              <div className="flex h-11 w-11 items-center justify-center rounded-full bg-white text-[#0A0D14] opacity-0 shadow-xl transition-opacity group-hover:opacity-100">
-                                <Play size={18} fill="currentColor" />
-                              </div>
-                            </div>
-                          </div>
-                          <p className="mt-2 truncate text-sm font-medium text-[#F1F5F9]">
-                            {item.title}
-                          </p>
-                          <p className="font-mono-data truncate text-xs text-[#94A3B8]">
-                            {item.extension.replace('.', '').toUpperCase()} ·{' '}
-                            {formatBytes(item.sizeBytes)}
-                          </p>
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-                ))
-              )}
-            </div>
           )}
 
           {/* TAB 3: LATEST YOUTUBE UPLOADS */}
@@ -792,7 +879,7 @@ export const YouTubeView: React.FC<YouTubeViewProps> = ({
               <button
                 key={item.id}
                 type="button"
-                onClick={() => setActiveLocalVideo(item)}
+                onClick={() => onPlayDownloadedVideo(item)}
                 className="group text-left"
               >
                 <div className="relative overflow-hidden rounded-xl border border-[#1E293B] bg-[#111622]">
@@ -945,7 +1032,7 @@ export const YouTubeView: React.FC<YouTubeViewProps> = ({
                     <button
                       key={item.id}
                       type="button"
-                      onClick={() => setActiveLocalVideo(item)}
+                      onClick={() => onPlayDownloadedVideo(item)}
                       className="group text-left"
                     >
                       <div className="relative overflow-hidden rounded-xl border border-[#1E293B] bg-[#111622]">
@@ -1097,48 +1184,6 @@ export const YouTubeView: React.FC<YouTubeViewProps> = ({
             )}
           </div>
         )
-      )}
-
-      {/* Downloaded Local / MediaGrabber Video Modal */}
-      {activeLocalVideo && (
-        <div
-          className="fixed inset-0 z-50 flex flex-col bg-[#05070B]/98 backdrop-blur-md"
-          role="dialog"
-          aria-modal="true"
-          aria-label={activeLocalVideo.title}
-        >
-          <div className="flex items-center justify-between gap-4 border-b border-[#1E293B] px-5 py-3">
-            <div className="min-w-0">
-              <p className="truncate font-display text-base font-semibold text-white">
-                {activeLocalVideo.title}
-              </p>
-              <p className="font-mono-data truncate text-xs text-[#94A3B8]">
-                {activeLocalVideo.relativePath} · {formatBytes(activeLocalVideo.sizeBytes)}
-              </p>
-            </div>
-            <button
-              type="button"
-              onClick={() => setActiveLocalVideo(null)}
-              aria-label="Close Video Player"
-              className="inline-flex items-center gap-1 rounded-lg border border-[#1E293B] bg-[#111622] px-3 py-1.5 text-xs font-medium text-[#94A3B8] hover:text-white"
-            >
-              <X size={14} />
-              Close
-            </button>
-          </div>
-          <div className="flex flex-1 items-center justify-center bg-black p-4">
-            <video
-              src={activeLocalVideo.streamUrl}
-              controls
-              autoPlay
-              className="max-h-full w-full max-w-6xl rounded-xl border border-[#1E293B] bg-black"
-            >
-              {activeLocalVideo.subtitleUrl && (
-                <track kind="subtitles" src={activeLocalVideo.subtitleUrl} default />
-              )}
-            </video>
-          </div>
-        </div>
       )}
 
       {/* YouTube / Live Stream Theater Modal */}
