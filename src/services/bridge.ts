@@ -12,6 +12,7 @@ import {
   MetadataRecord,
   PluginConfig,
   RadioNowPlaying,
+  RadioStation,
   ServerBrowseResponse,
   ServerCatalogResponse,
   ServerConfigResponse,
@@ -36,6 +37,7 @@ export const DEFAULT_SERVER_CONFIG: ServerDirectoryConfig = {
   moviesDir: '',
   tvDir: '',
   youtubeDir: '',
+  galleryDir: '',
   musicDir: '',
   comicsDir: '',
   booksDir: '',
@@ -43,6 +45,7 @@ export const DEFAULT_SERVER_CONFIG: ServerDirectoryConfig = {
   moviesDirs: [],
   tvDirs: [],
   youtubeDirs: [],
+  galleryDirs: [],
   musicDirs: [],
   comicsDirs: [],
   booksDirs: [],
@@ -363,6 +366,167 @@ export async function identifyMetadata(payload: {
     record: MetadataRecord | null;
     catalog: ServerCatalogResponse;
   };
+}
+
+export async function editItemMetadata(payload: {
+  id: string;
+  kind: string;
+  sourceLibrary?: string;
+  title: string;
+  artist?: string;
+  album?: string;
+  year?: string | number;
+  relativePath?: string;
+  overview?: string;
+  tagline?: string;
+  rating?: string;
+  runtimeMin?: number;
+  genres?: string[];
+  cast?: string[];
+  posterUrl?: string;
+  backdropUrl?: string;
+  logoUrl?: string;
+}): Promise<{
+  ok: boolean;
+  record: MetadataRecord;
+  catalog: ServerCatalogResponse;
+}> {
+  const res = await fetch('/api/metadata/edit', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) {
+    let msg = `Failed to save metadata (${res.status})`;
+    try {
+      const err = (await res.json()) as { error?: string };
+      if (err.error) msg = err.error;
+    } catch {
+      // Keep status message
+    }
+    throw new Error(msg);
+  }
+  return (await res.json()) as {
+    ok: boolean;
+    record: MetadataRecord;
+    catalog: ServerCatalogResponse;
+  };
+}
+
+export async function fetchBridgeGallery(settings: BridgeSettings): Promise<MediaItem[]> {
+  if (!settings.serverUrl.trim()) return [];
+  const params = new URLSearchParams();
+  params.set('server', normalizeServerUrl(settings.serverUrl));
+  if (settings.token.trim()) {
+    params.set('token', settings.token.trim());
+  }
+  try {
+    const res = await fetch(`/api/bridge/gallery?${params.toString()}`);
+    if (!res.ok) return [];
+    const data = (await res.json()) as { items?: MediaItem[] };
+    return (data.items || []).map((i) => hydrateMediaItem(settings, i));
+  } catch {
+    return [];
+  }
+}
+
+export interface ServerRadioStateResponse {
+  ok: boolean;
+  customStations: RadioStation[];
+  overrides: Record<string, Partial<RadioStation>>;
+  hiddenIds: string[];
+  bridgeStations?: RadioStation[];
+}
+
+export async function fetchServerRadio(
+  settings?: BridgeSettings
+): Promise<ServerRadioStateResponse> {
+  const query = new URLSearchParams();
+  if (settings?.serverUrl.trim()) {
+    query.set('server', normalizeServerUrl(settings.serverUrl));
+  }
+  if (settings?.token.trim()) {
+    query.set('token', settings.token.trim());
+  }
+  const qs = query.toString();
+  const res = await fetch(`/api/server/radio${qs ? `?${qs}` : ''}`);
+  if (!res.ok) throw new Error(`Failed to load radio stations (${res.status})`);
+  return (await res.json()) as ServerRadioStateResponse;
+}
+
+export async function saveServerRadioStation(
+  station: Partial<RadioStation> & { name: string; url: string },
+  settings?: BridgeSettings
+): Promise<ServerRadioStateResponse> {
+  const res = await fetch('/api/server/radio', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      station,
+      bridgeServer: settings?.serverUrl ? normalizeServerUrl(settings.serverUrl) : '',
+      bridgeToken: settings?.token || '',
+    }),
+  });
+  if (!res.ok) {
+    let msg = `Failed to save station (${res.status})`;
+    try {
+      const err = (await res.json()) as { error?: string };
+      if (err.error) msg = err.error;
+    } catch {
+      // Keep status message
+    }
+    throw new Error(msg);
+  }
+  return (await res.json()) as ServerRadioStateResponse;
+}
+
+export async function updateServerRadioStation(
+  id: string,
+  updates: Partial<RadioStation>,
+  settings?: BridgeSettings
+): Promise<ServerRadioStateResponse> {
+  const res = await fetch(`/api/server/radio/${encodeURIComponent(id)}`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      updates,
+      bridgeServer: settings?.serverUrl ? normalizeServerUrl(settings.serverUrl) : '',
+      bridgeToken: settings?.token || '',
+    }),
+  });
+  if (!res.ok) {
+    let msg = `Failed to update station (${res.status})`;
+    try {
+      const err = (await res.json()) as { error?: string };
+      if (err.error) msg = err.error;
+    } catch {
+      // Keep status message
+    }
+    throw new Error(msg);
+  }
+  return (await res.json()) as ServerRadioStateResponse;
+}
+
+export async function deleteServerRadioStation(
+  id: string,
+  settings?: BridgeSettings
+): Promise<ServerRadioStateResponse> {
+  const query = new URLSearchParams();
+  if (settings?.serverUrl.trim()) query.set('bridgeServer', normalizeServerUrl(settings.serverUrl));
+  if (settings?.token.trim()) query.set('bridgeToken', settings.token.trim());
+  const qs = query.toString();
+  const res = await fetch(
+    `/api/server/radio/${encodeURIComponent(id)}${qs ? `?${qs}` : ''}`,
+    { method: 'DELETE' }
+  );
+  if (!res.ok) throw new Error(`Failed to remove station (${res.status})`);
+  return (await res.json()) as ServerRadioStateResponse;
+}
+
+export async function restoreServerRadioPresets(): Promise<ServerRadioStateResponse> {
+  const res = await fetch('/api/server/radio/restore', { method: 'POST' });
+  if (!res.ok) throw new Error(`Failed to restore presets (${res.status})`);
+  return (await res.json()) as ServerRadioStateResponse;
 }
 
 export async function probeMediaItem(item: MediaItem): Promise<MediaProbeResponse | null> {

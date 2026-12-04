@@ -277,4 +277,23 @@ export function splitCinemaCategories(
   return { movies, tvShows, youtubeVideos };
 }
 
+export function isShortOrVerticalItem(item: MediaItem): boolean {
+  if (item.isShort) return true;
+  if (item.sourceLibrary === 'gallery') return true;
+  if (typeof item.aspectRatio === 'number' && item.aspectRatio > 0 && item.aspectRatio < 0.88) {
+    return true;
+  }
+  const haystack = `${item.title || ''} ${item.filename || ''} ${item.relativePath || ''}`.toLowerCase();
+  return (
+    haystack.includes('#shorts') ||
+    haystack.includes('#short') ||
+    haystack.includes('/shorts/') ||
+    haystack.includes('\\shorts\\') ||
+    haystack.includes('/tiktok/') ||
+    haystack.includes('\\tiktok\\') ||
+    haystack.includes('tiktok') ||
+    haystack.includes('reels')
+  );
+}
+
 

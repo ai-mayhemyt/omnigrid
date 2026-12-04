@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" fill="none">
+  <defs>
+    <linearGradient id="ogBg" x1="0" y1="0" x2="512" y2="512" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0B1120"/>
+      <stop offset="55%" stop-color="#07090F"/>
+      <stop offset="100%" stop-color="#0E172A"/>
+    </linearGradient>
+    <linearGradient id="ogGrid" x1="88" y1="88" x2="424" y2="424" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#6366F1"/>
+      <stop offset="50%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#F59E0B"/>
+    </linearGradient>
+    <linearGradient id="ogPlay" x1="212" y1="184" x2="332" y2="328" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#E0F2FE"/>
+    </linearGradient>
+    <radialGradient id="ogGlow" cx="256" cy="256" r="190" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#6366F1" stop-opacity="0.34"/>
+      <stop offset="60%" stop-color="#38BDF8" stop-opacity="0.10"/>
+      <stop offset="100%" stop-color="#07090F" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+
+  <rect width="512" height="512" rx="112" fill="url(#ogBg)"/>
+  <circle cx="256" cy="256" r="190" fill="url(#ogGlow)"/>
+
+  <!-- Outer OmniGrid Aperture Ring -->
+  <rect x="64" y="64" width="384" height="384" rx="88" stroke="url(#ogGrid)" stroke-width="18" stroke-opacity="0.88"/>
+
+  <!-- 4-Quadrant Media Pillar Nodes (Cinema, Live TV, Music, Shorts) -->
+  <rect x="108" y="108" width="128" height="128" rx="30" fill="#1E293B" fill-opacity="0.9" stroke="#6366F1" stroke-width="5"/>
+  <rect x="276" y="108" width="128" height="128" rx="30" fill="#1E293B" fill-opacity="0.9" stroke="#38BDF8" stroke-width="5"/>
+  <rect x="108" y="276" width="128" height="128" rx="30" fill="#1E293B" fill-opacity="0.9" stroke="#38BDF8" stroke-width="5"/>
+  <rect x="276" y="276" width="128" height="128" rx="30" fill="#1E293B" fill-opacity="0.9" stroke="#F59E0B" stroke-width="5"/>
+
+  <!-- Center Play Medallion -->
+  <circle cx="256" cy="256" r="90" fill="#07090F" stroke="url(#ogGrid)" stroke-width="10"/>
+  <path d="M226 206.5C226 199.4 233.8 195.1 239.8 198.9L316.2 248.4C321.7 251.9 321.7 260.1 316.2 263.6L239.8 313.1C233.8 316.9 226 312.6 226 305.5V206.5Z" fill="url(#ogPlay)"/>
+</svg>

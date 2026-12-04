@@ -4,6 +4,7 @@ export type PillarId =
   | 'tv'
   | 'livetv'
   | 'youtube'
+  | 'shorts'
   | 'music'
   | 'comics'
   | 'books'
@@ -73,6 +74,10 @@ export interface MediaItem {
   lyricsUrl?: string;
   chaptersUrl?: string;
   pagesUrl?: string;
+  // Vertical / Gallery extensions
+  isShort?: boolean;
+  mediaType?: 'video' | 'image';
+  aspectRatio?: number;
   // Local file support
   isLocal?: boolean;
   localFile?: File;
@@ -213,6 +218,7 @@ export interface ServerDirectoryConfig {
   moviesDir: string;
   tvDir: string;
   youtubeDir: string;
+  galleryDir?: string;
   musicDir: string;
   comicsDir: string;
   booksDir: string;
@@ -220,6 +226,7 @@ export interface ServerDirectoryConfig {
   moviesDirs?: string[];
   tvDirs?: string[];
   youtubeDirs?: string[];
+  galleryDirs?: string[];
   musicDirs?: string[];
   comicsDirs?: string[];
   booksDirs?: string[];
@@ -229,6 +236,9 @@ export interface ServerDirectoryConfig {
   bridgeUrl?: string;
   transcoding?: TranscodingConfig;
   plugins?: PluginConfig[];
+  radioStations?: RadioStation[];
+  hiddenRadioIds?: string[];
+  radioOverrides?: Record<string, Partial<RadioStation>>;
 }
 
 export interface ServerConfigResponse {
@@ -246,6 +256,7 @@ export interface ServerCatalogResponse {
   movies: MediaItem[];
   tvShows: MediaItem[];
   youtube: MediaItem[];
+  gallery?: MediaItem[];
   music: MediaItem[];
   comics: MediaItem[];
   books: MediaItem[];
@@ -254,6 +265,7 @@ export interface ServerCatalogResponse {
     movies: number;
     tvShows: number;
     youtube: number;
+    gallery?: number;
     music: number;
     comics: number;
     books: number;
@@ -437,4 +449,23 @@ export interface LiveTvProgram {
   category?: string;
   startMs: number;
   stopMs: number;
+}
+
+export interface NotificationItem {
+  id: string;
+  title: string;
+  body: string;
+  kind: 'media' | 'livetv' | 'grab' | 'system';
+  createdAt: number;
+  read: boolean;
+  targetPillar?: PillarId;
+}
+
+export interface ProgramReminder {
+  id: string;
+  channelId: string;
+  channelName: string;
+  programTitle: string;
+  startMs: number;
+  notified: boolean;
 }
