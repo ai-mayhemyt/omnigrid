@@ -95,7 +95,7 @@ export const PersistentAudioDock: React.FC<PersistentAudioDockProps> = ({
   const accentColor = isRadio ? '#F59E0B' : isAudiobook ? '#8B5CF6' : '#06B6D4';
 
   return (
-    <div className="fixed right-0 bottom-0 left-0 z-40 border-t border-[#1E293B] bg-[#07090F]/95 px-4 py-2.5 backdrop-blur-md lg:left-64">
+    <div className="fixed right-0 bottom-16 left-0 z-40 border-t border-[#1E293B] bg-[#07090F]/95 px-4 py-2.5 backdrop-blur-md lg:bottom-0 lg:left-64">
       <div className="mx-auto flex max-w-7xl items-center justify-between gap-4">
         {/* Left: Artwork + Title (Clicking opens Full Player for music/audiobooks, or Radio stage) */}
         <button

@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useState } from 'react';
 import {
   BookOpen,
   Cast,
+  DownloadCloud,
   Film,
   FolderOpen,
   Headphones,
@@ -11,6 +12,7 @@ import {
   Play,
   Radio,
   Server,
+  Smartphone,
   Sparkles,
   Tv,
   Youtube,
@@ -39,6 +41,7 @@ interface HomeHubProps {
   connectedServer: BridgeVerifyResponse | null;
   hasServerMedia: boolean;
   cinemaItems: MediaItem[];
+  shortsItems?: MediaItem[];
   musicItems: MediaItem[];
   audiobookItems: MediaItem[];
   bookItems: MediaItem[];
@@ -63,6 +66,7 @@ export const HomeHub: React.FC<HomeHubProps> = ({
   connectedServer,
   hasServerMedia,
   cinemaItems,
+  shortsItems = [],
   musicItems,
   audiobookItems,
   bookItems,
@@ -319,6 +323,15 @@ export const HomeHub: React.FC<HomeHubProps> = ({
       gradient: 'from-[#991B1B]/55 via-[#111622] to-[#0A0D14]',
     },
     {
+      id: 'shorts',
+      label: 'Shorts & Gallery',
+      count: shortsItems.length,
+      unit: shortsItems.length === 1 ? 'clip' : 'clips',
+      accent: '#EC4899',
+      icon: <Smartphone size={20} />,
+      gradient: 'from-[#9D174D]/55 via-[#111622] to-[#0A0D14]',
+    },
+    {
       id: 'music',
       label: 'Music',
       count: musicItems.length,
@@ -353,6 +366,15 @@ export const HomeHub: React.FC<HomeHubProps> = ({
       accent: '#F59E0B',
       icon: <Radio size={20} />,
       gradient: 'from-[#78350F]/55 via-[#111622] to-[#0A0D14]',
+    },
+    {
+      id: 'grab',
+      label: 'Remote Grab',
+      count: connectedServer ? 1 : 0,
+      unit: connectedServer ? 'bridge ready' : 'downloader',
+      accent: '#10B981',
+      icon: <DownloadCloud size={20} />,
+      gradient: 'from-[#065F46]/55 via-[#111622] to-[#0A0D14]',
     },
   ];
 
@@ -512,7 +534,7 @@ export const HomeHub: React.FC<HomeHubProps> = ({
         <h2 className="font-display text-lg font-semibold tracking-tight text-[#F1F5F9] md:text-xl">
           My Media
         </h2>
-        <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+        <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5">
           {myMediaLibraries.map((lib) => (
             <button
               key={lib.id}
@@ -646,21 +668,26 @@ export const HomeHub: React.FC<HomeHubProps> = ({
         </StreamingRail>
       )}
 
-      {/* Suggested For You Rail */}
+      {/* Suggested For You Rail (Upper Jellyfin/Netflix-Style Landscape Showcase with ClearLogos) */}
       {suggestedEntries.length > 0 && (
         <StreamingRail
           title="Suggested For You"
-          subtitle="Featured picks & highest-rated titles across your libraries"
+          subtitle="Featured picks & wide showcase thumbnails with film logos"
         >
           {suggestedEntries.map(({ item, categoryLabel, accent }) => {
-            const isWide = item.kind === 'cinema';
-            const widthClass = isWide ? 'w-60' : 'w-44';
-            const aspectClass =
-              item.kind === 'cinema'
-                ? 'aspect-video'
-                : item.kind === 'music' || item.kind === 'audiobook'
-                ? 'aspect-square'
-                : 'aspect-[2/3]';
+            const isCinema = item.kind === 'cinema';
+            const widthClass = isCinema ? 'w-72 sm:w-80' : 'w-44';
+            const aspectClass = isCinema
+              ? 'aspect-video'
+              : item.kind === 'music' || item.kind === 'audiobook'
+              ? 'aspect-square'
+              : 'aspect-[2/3]';
+            const displaySrc = isCinema
+              ? item.backdropUrl || item.artworkUrl
+              : item.artworkUrl ||
+                (item.kind === 'music'
+                  ? '/src/assets/images/studio_vinyl_deck_1796330623023.jpg'
+                  : undefined);
             return (
               <button
                 key={`sug_${item.id}`}
@@ -670,17 +697,23 @@ export const HomeHub: React.FC<HomeHubProps> = ({
               >
                 <div className="relative overflow-hidden rounded-xl border border-[#1E293B] bg-[#111622]">
                   <MediaArtwork
-                    src={
-                      item.artworkUrl ||
-                      (item.kind === 'music'
-                        ? '/src/assets/images/studio_vinyl_deck_1796330623023.jpg'
-                        : undefined)
-                    }
+                    src={displaySrc}
                     alt={item.title}
                     kind={item.kind}
                     aspectClass={aspectClass}
                     className="transition-transform duration-300 group-hover:scale-105"
                   />
+                  {isCinema && item.logoUrl && (
+                    <>
+                      <div className="pointer-events-none absolute inset-x-0 bottom-0 h-1/2 bg-gradient-to-t from-black/85 via-black/35 to-transparent" />
+                      <img
+                        src={item.logoUrl}
+                        alt=""
+                        referrerPolicy="no-referrer"
+                        className="pointer-events-none absolute bottom-3 left-3 max-h-11 max-w-[75%] object-contain object-left drop-shadow-2xl"
+                      />
+                    </>
+                  )}
                   <span
                     className="absolute top-2 left-2 inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-bold tracking-wide text-white shadow"
                     style={{ backgroundColor: accent }}
@@ -974,6 +1007,44 @@ export const HomeHub: React.FC<HomeHubProps> = ({
             </button>
           </div>
         )}
+      </StreamingRail>
+
+      {/* 4b. Shorts, TikTok & Gallery Rail */}
+      <StreamingRail
+        title="Shorts, TikTok & Gallery"
+        subtitle="Vertical 9:16 video feed & MediaGrabber Gallery"
+        actionLabel="Open Shorts"
+        onAction={() => onNavigate('shorts')}
+      >
+        {shortsItems.length > 0
+          ? shortsItems.slice(0, 14).map((item) => (
+              <button
+                key={`short_${item.id}`}
+                type="button"
+                onClick={() => onNavigate('shorts')}
+                className="group w-36 shrink-0 text-left"
+              >
+                <div className="relative aspect-[9/16] overflow-hidden rounded-xl border border-[#1E293B] bg-[#111622]">
+                  <MediaArtwork
+                    src={item.mediaType === 'image' ? item.artworkUrl || item.streamUrl : item.artworkUrl}
+                    alt={item.title}
+                    kind="cinema"
+                    aspectClass="aspect-[9/16]"
+                    className="transition-transform duration-300 group-hover:scale-105"
+                  />
+                  <span className="absolute top-2 left-2 rounded bg-[#EC4899] px-1.5 py-0.5 text-[10px] font-bold text-white">
+                    {item.mediaType === 'image' ? 'Photo' : '9:16'}
+                  </span>
+                </div>
+                <p className="mt-2 truncate text-xs font-medium text-[#F1F5F9]">{item.title}</p>
+              </button>
+            ))
+          : renderEmptyShelf(
+              'YouTube #Shorts, TikTok grabs & MediaGrabber Gallery',
+              'Vertical 9:16 swipe feed & gallery viewer. Set a Gallery folder or grab Shorts/TikToks.',
+              'shorts',
+              '#EC4899'
+            )}
       </StreamingRail>
 
       {/* 5. Music Rail */}

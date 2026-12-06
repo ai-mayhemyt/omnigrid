@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import {
   AlertCircle,
   ArrowUp,
+  Bell,
   BookOpen,
   Check,
   CheckCircle2,
@@ -16,6 +17,7 @@ import {
   Plus,
   RefreshCw,
   Server,
+  Smartphone,
   Terminal,
   Trash2,
   Tv,
@@ -30,6 +32,7 @@ import {
   ServerDirectoryConfig,
 } from '../types/omnigrid';
 import { browseServerDirectory } from '../services/bridge';
+import { PWAInstallButton } from './PWAInstallButton';
 
 interface SettingsViewProps {
   settings: BridgeSettings;
@@ -48,6 +51,10 @@ interface SettingsViewProps {
   localItemCount: number;
   liveTvChannelCount: number;
   liveTvProgramCount: number;
+  notificationsEnabled?: boolean;
+  notificationPermission?: NotificationPermission | 'unsupported';
+  onToggleNotifications?: (enable: boolean) => void;
+  onTestNotification?: () => void;
   onSaveServerConfig: (next: Partial<ServerDirectoryConfig>) => Promise<void>;
   onSaveAndTest: (next: BridgeSettings) => Promise<void>;
   onSaveSourcesAndLiveTv: (next: BridgeSettings) => Promise<void>;
@@ -59,6 +66,7 @@ type DirectoryFieldKey =
   | 'moviesDir'
   | 'tvDir'
   | 'youtubeDir'
+  | 'galleryDir'
   | 'musicDir'
   | 'comicsDir'
   | 'booksDir'
@@ -68,6 +76,7 @@ type MultiDirectoryFieldKey =
   | 'moviesDirs'
   | 'tvDirs'
   | 'youtubeDirs'
+  | 'galleryDirs'
   | 'musicDirs'
   | 'comicsDirs'
   | 'booksDirs'
@@ -94,6 +103,17 @@ const DIRECTORY_FIELDS: Array<{
     placeholderWindows: 'D:\\MediaGrabber\\YouTube',
     hint: 'MediaGrabber downloads YouTube videos here. Shown newest-first & grouped by channel.',
     icon: <Youtube size={16} className="text-[#EF4444]" />,
+  },
+  {
+    key: 'galleryDir',
+    multiKey: 'galleryDirs',
+    countKey: 'gallery',
+    label: 'Shorts, TikTok & Gallery Folders',
+    envVar: 'OMNIGRID_GALLERY_DIR',
+    placeholderLinux: '/home/user/MediaGrabber/Gallery',
+    placeholderWindows: 'D:\\MediaGrabber\\Gallery',
+    hint: 'Vertical 9:16 TikTok/Shorts clips and MediaGrabber Gallery photos/videos.',
+    icon: <Smartphone size={16} className="text-[#EC4899]" />,
   },
   {
     key: 'moviesDir',
@@ -191,6 +211,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   localItemCount,
   liveTvChannelCount,
   liveTvProgramCount,
+  notificationsEnabled = false,
+  notificationPermission = 'default',
+  onToggleNotifications,
+  onTestNotification,
   onSaveServerConfig,
   onSaveAndTest,
   onSaveSourcesAndLiveTv,
@@ -296,6 +320,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     const moviesDirs = cleanDirs('moviesDir', 'moviesDirs');
     const tvDirs = cleanDirs('tvDir', 'tvDirs');
     const youtubeDirs = cleanDirs('youtubeDir', 'youtubeDirs');
+    const galleryDirs = cleanDirs('galleryDir', 'galleryDirs');
     const musicDirs = cleanDirs('musicDir', 'musicDirs');
     const comicsDirs = cleanDirs('comicsDir', 'comicsDirs');
     const booksDirs = cleanDirs('booksDir', 'booksDirs');
@@ -305,6 +330,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       moviesDir: moviesDirs[0] || '',
       tvDir: tvDirs[0] || '',
       youtubeDir: youtubeDirs[0] || '',
+      galleryDir: galleryDirs[0] || '',
       musicDir: musicDirs[0] || '',
       comicsDir: comicsDirs[0] || '',
       booksDir: booksDirs[0] || '',
@@ -312,6 +338,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       moviesDirs,
       tvDirs,
       youtubeDirs,
+      galleryDirs,
       musicDirs,
       comicsDirs,
       booksDirs,
@@ -790,7 +817,63 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         </div>
       </section>
 
-      {/* 5. Local Browser Media Files Card */}
+      {/* 5. PWA Installation & Push Notifications */}
+      <section className="space-y-4 rounded-xl border border-[#1E293B] bg-[#111622] p-6">
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#1E293B] pb-4">
+          <div className="flex items-center gap-3">
+            <div className="flex h-10 w-10 items-center justify-center rounded-lg bg-[#EC4899]/15 text-[#EC4899]">
+              <Bell size={20} />
+            </div>
+            <div>
+              <h2 className="font-display text-base font-semibold text-[#F1F5F9]">
+                Mobile PWA Install &amp; Push Notifications
+              </h2>
+              <p className="text-xs text-[#94A3B8]">
+                Install OmniGrid to your phone or desktop home screen and opt in to alerts for new
+                media scans, grabs, and Live TV reminders.
+              </p>
+            </div>
+          </div>
+          <PWAInstallButton />
+        </div>
+
+        <div className="flex flex-wrap items-center justify-between gap-4">
+          <div className="space-y-1">
+            <p className="text-sm font-medium text-[#F1F5F9]">
+              Enable Alerts &amp; Browser Notifications
+            </p>
+            <p className="font-mono-data text-xs text-[#94A3B8]">
+              Permission status: <span className="text-[#CBD5E1]">{notificationPermission}</span>
+            </p>
+          </div>
+          <div className="flex items-center gap-2.5">
+            {onToggleNotifications && (
+              <button
+                type="button"
+                onClick={() => onToggleNotifications(!notificationsEnabled)}
+                className={`rounded-lg px-4 py-2 text-xs font-semibold transition-colors ${
+                  notificationsEnabled
+                    ? 'bg-emerald-600 text-white hover:bg-emerald-500'
+                    : 'bg-[#2563EB] text-white hover:bg-[#1D4ED8]'
+                }`}
+              >
+                {notificationsEnabled ? 'Notifications Enabled' : 'Enable Notifications'}
+              </button>
+            )}
+            {onTestNotification && (
+              <button
+                type="button"
+                onClick={onTestNotification}
+                className="rounded-lg border border-[#1E293B] bg-[#0A0D14] px-3.5 py-2 text-xs font-medium text-[#F1F5F9] hover:border-[#2563EB]"
+              >
+                Send Test Alert
+              </button>
+            )}
+          </div>
+        </div>
+      </section>
+
+      {/* 6. Local Browser Media Files Card */}
       <section className="flex flex-col justify-between gap-4 rounded-xl border border-[#1E293B] bg-[#111622] p-6 sm:flex-row sm:items-center">
         <div className="space-y-1">
           <h2 className="font-display text-base font-semibold text-[#F1F5F9]">

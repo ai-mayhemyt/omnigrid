@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Bell,
   BookOpen,
   Cast,
   DownloadCloud,
@@ -14,6 +15,7 @@ import {
   Search,
   Settings,
   Shield,
+  Smartphone,
   Tv,
   X,
   Youtube,
@@ -41,25 +43,37 @@ import {
   buildTranscodeUrl,
   DEFAULT_BRIDGE_SETTINGS,
   DEFAULT_SERVER_CONFIG,
+  deleteServerRadioStation,
   enrichMetadataBatch,
+  fetchBridgeGallery,
   fetchCatalog,
   fetchLyricsText,
   fetchRadioNowPlaying,
   fetchServerCatalog,
   fetchServerConfig,
+  fetchServerRadio,
   refreshAllMetadata,
+  restoreServerRadioPresets,
   saveServerBridgeConfig,
   saveServerConfig,
+  saveServerRadioStation,
+  updateServerRadioStation,
   verifyBridge,
 } from './services/bridge';
 import { ingestLocalFiles } from './utils/localMedia';
-import { isTvEpisode, isYouTubeItem, splitCinemaCategories } from './utils/format';
+import {
+  isShortOrVerticalItem,
+  isTvEpisode,
+  isYouTubeItem,
+  splitCinemaCategories,
+} from './utils/format';
 import {
   bindMediaSessionHandlers,
   updateMediaSessionMetadata,
   updateMediaSessionPlaybackState,
   updateMediaSessionPosition,
 } from './utils/mediaSession';
+import { useNotifications } from './hooks/useNotifications';
 import { HomeHub } from './components/HomeHub';
 import { CinemaView } from './components/CinemaView';
 import { LiveTvView } from './components/LiveTvView';
@@ -67,6 +81,7 @@ import { MusicView } from './components/MusicView';
 import { RadioView } from './components/RadioView';
 import { LibraryView } from './components/LibraryView';
 import { YouTubeView } from './components/YouTubeView';
+import { ShortsView } from './components/ShortsView';
 import { RemoteGrabView } from './components/RemoteGrabView';
 import { AdminDashboardView } from './components/AdminDashboardView';
 import { SettingsView } from './components/SettingsView';
@@ -74,6 +89,9 @@ import { PersistentAudioDock } from './components/PersistentAudioDock';
 import { VideoTheaterModal } from './components/VideoTheaterModal';
 import { MediaDetailModal } from './components/MediaDetailModal';
 import { SpotifyFullPlayerModal } from './components/SpotifyFullPlayerModal';
+import { MetadataEditorModal } from './components/MetadataEditorModal';
+import { PWAInstallButton } from './components/PWAInstallButton';
+import { OfflineIndicator } from './components/OfflineIndicator';
 
 const STORAGE_KEYS = {
   BRIDGE: 'omnigrid_bridge_settings_v3',
@@ -169,6 +187,7 @@ export default function App() {
   const [serverSaveMessage, setServerSaveMessage] = useState<string | null>(null);
 
   const [localItems, setLocalItems] = useState<MediaItem[]>([]);
+  const [galleryBridgeItems, setGalleryBridgeItems] = useState<MediaItem[]>([]);
   const [customStations, setCustomStations] = useState<RadioStation[]>(() =>
     loadJsonStorage(STORAGE_KEYS.CUSTOM_RADIO, [])
   );
@@ -178,6 +197,14 @@ export default function App() {
   const [radioLogoOverrides, setRadioLogoOverrides] = useState<Record<string, string>>(() =>
     loadJsonStorage(STORAGE_KEYS.RADIO_LOGOS, {})
   );
+  const [serverRadioCustom, setServerRadioCustom] = useState<RadioStation[]>([]);
+  const [serverRadioOverrides, setServerRadioOverrides] = useState<
+    Record<string, Partial<RadioStation>>
+  >({});
+  const [serverHiddenRadioIds, setServerHiddenRadioIds] = useState<string[]>([]);
+  const [bridgeRadioStations, setBridgeRadioStations] = useState<RadioStation[]>([]);
+  const [isSyncingRadio, setIsSyncingRadio] = useState(false);
+
   const [youtubeChannels, setYoutubeChannels] = useState<YouTubeChannel[]>(() =>
     loadJsonStorage(STORAGE_KEYS.YOUTUBE_CHANNELS, [])
   );
@@ -197,8 +224,25 @@ export default function App() {
     loadJsonStorage(STORAGE_KEYS.READING, {})
   );
 
-  // Active Cinema, Jellyfin Detail Page, Spotify Full Player & Library modal triggers
+  // Notifications & Reminders hook
+  const {
+    notifications,
+    unreadCount,
+    reminders,
+    notificationsEnabled,
+    permissionState,
+    toggleNotifications,
+    addNotification,
+    markAllRead,
+    clearNotifications,
+    toggleReminder,
+  } = useNotifications();
+  const [showNotifPanel, setShowNotifPanel] = useState(false);
+  const prevMediaCountRef = useRef<number | null>(null);
+
+  // Active Cinema, Jellyfin Detail Page, Metadata Editor, Spotify Full Player & Library modal triggers
   const [detailMediaItem, setDetailMediaItem] = useState<MediaItem | null>(null);
+  const [editingMetadataItem, setEditingMetadataItem] = useState<MediaItem | null>(null);
   const [pendingVideoQuality, setPendingVideoQuality] = useState<TranscodeQuality | undefined>(
     undefined
   );
@@ -295,6 +339,23 @@ export default function App() {
     });
   }, []);
 
+  const syncRadioState = useCallback(async (settingsToUse?: BridgeSettings) => {
+    setIsSyncingRadio(true);
+    try {
+      const state = await fetchServerRadio(settingsToUse);
+      setServerRadioCustom(state.customStations || []);
+      setServerRadioOverrides(state.overrides || {});
+      setServerHiddenRadioIds(state.hiddenIds || []);
+      if (state.bridgeStations) {
+        setBridgeRadioStations(state.bridgeStations);
+      }
+    } catch {
+      // Keep cached stations if server temporarily unreachable
+    } finally {
+      setIsSyncingRadio(false);
+    }
+  }, []);
+
   const syncBridge = useCallback(
     async (settingsToUse: BridgeSettings) => {
       if (!settingsToUse.serverUrl.trim()) return;
@@ -304,9 +365,14 @@ export default function App() {
         await saveServerBridgeConfig(settingsToUse.serverUrl, settingsToUse.token);
         const verify = await verifyBridge(settingsToUse);
         setConnectedServer(verify);
-        const cat = await fetchCatalog(settingsToUse, 'all', 250);
+        const [cat, galleryList] = await Promise.all([
+          fetchCatalog(settingsToUse, 'all', 250),
+          fetchBridgeGallery(settingsToUse),
+        ]);
         setCatalog(cat);
+        setGalleryBridgeItems(galleryList);
         applyEnrichmentToBridge(cat);
+        syncRadioState(settingsToUse);
       } catch (err) {
         setConnectedServer(null);
         setConnectionError(
@@ -316,7 +382,7 @@ export default function App() {
         setIsSyncing(false);
       }
     },
-    [applyEnrichmentToBridge]
+    [applyEnrichmentToBridge, syncRadioState]
   );
 
   const syncLiveTvSources = useCallback(async (m3uUrl: string, epgUrl: string) => {
@@ -352,11 +418,30 @@ export default function App() {
     try {
       const cat = await fetchServerCatalog();
       setServerCatalog(cat);
+      const newTotal =
+        cat.counts.movies +
+        cat.counts.tvShows +
+        cat.counts.youtube +
+        (cat.counts.gallery || 0) +
+        cat.counts.music +
+        cat.counts.comics +
+        cat.counts.books +
+        cat.counts.audiobooks;
+      if (prevMediaCountRef.current !== null && newTotal > prevMediaCountRef.current) {
+        const added = newTotal - prevMediaCountRef.current;
+        addNotification({
+          title: 'New Media Indexed',
+          body: `${added} new media ${added === 1 ? 'file' : 'files'} added to your server library.`,
+          kind: 'media',
+          targetPillar: 'home',
+        });
+      }
+      prevMediaCountRef.current = newTotal;
       return cat;
     } catch {
       return null;
     }
-  }, []);
+  }, [addNotification]);
 
   const syncAllCatalogs = useCallback(
     async (settingsToUse: BridgeSettings) => {
@@ -365,12 +450,14 @@ export default function App() {
         await syncServerDirectories();
         if (settingsToUse.serverUrl.trim() && settingsToUse.token.trim()) {
           await syncBridge(settingsToUse);
+        } else {
+          await syncRadioState(settingsToUse);
         }
       } finally {
         setIsSyncing(false);
       }
     },
-    [syncBridge, syncServerDirectories]
+    [syncBridge, syncRadioState, syncServerDirectories]
   );
 
   // Auto-load server directory config + scan local server folders + optional bridge & Live TV on launch
@@ -416,6 +503,7 @@ export default function App() {
     loadInitialConfig();
 
     syncServerDirectories();
+    syncRadioState(bridgeSettings);
 
     if (bridgeSettings.autoConnect && bridgeSettings.token.trim()) {
       syncBridge(bridgeSettings);
@@ -577,40 +665,124 @@ export default function App() {
     [serverCatalog, catalog, localItems, dedupeById]
   );
 
+  const shortsAndGalleryItems = useMemo(
+    () =>
+      dedupeById([
+        serverCatalog?.gallery || [],
+        galleryBridgeItems,
+        cinemaItems.filter((i) => isShortOrVerticalItem(i)),
+      ]),
+    [serverCatalog, galleryBridgeItems, cinemaItems, dedupeById]
+  );
+
   const serverTotalCount = serverCatalog
     ? serverCatalog.counts.movies +
       serverCatalog.counts.tvShows +
       serverCatalog.counts.youtube +
+      (serverCatalog.counts.gallery || 0) +
       serverCatalog.counts.music +
       serverCatalog.counts.comics +
       serverCatalog.counts.books +
       serverCatalog.counts.audiobooks
     : 0;
 
-  const hiddenSet = useMemo(() => new Set(hiddenRadioIds), [hiddenRadioIds]);
+  const effectiveHiddenIds = useMemo(
+    () => Array.from(new Set([...serverHiddenRadioIds, ...hiddenRadioIds])),
+    [serverHiddenRadioIds, hiddenRadioIds]
+  );
+  const hiddenSet = useMemo(() => new Set(effectiveHiddenIds), [effectiveHiddenIds]);
 
   const radioStations = useMemo(() => {
-    const serverStations = catalog?.radio || [];
+    const serverStations = [...bridgeRadioStations, ...(catalog?.radio || [])];
     const seen = new Set<string>();
     const merged: RadioStation[] = [];
-    for (const s of [...serverStations, ...customStations, ...PUBLIC_RADIO_PRESETS]) {
+    for (const s of [
+      ...serverRadioCustom,
+      ...customStations,
+      ...serverStations,
+      ...PUBLIC_RADIO_PRESETS,
+    ]) {
       if (hiddenSet.has(s.id)) continue;
-      const key = s.url.toLowerCase();
+      const srvPatch = serverRadioOverrides[s.id];
+      const logoOverride = radioLogoOverrides[s.id];
+      const mergedStation: RadioStation = {
+        ...s,
+        ...(srvPatch || {}),
+        ...(logoOverride !== undefined && !srvPatch?.favicon
+          ? { favicon: logoOverride || undefined }
+          : {}),
+      };
+      const key = `${mergedStation.id}::${mergedStation.url.toLowerCase()}`;
       if (!seen.has(key)) {
         seen.add(key);
-        const logoOverride = radioLogoOverrides[s.id];
-        merged.push(
-          logoOverride !== undefined ? { ...s, favicon: logoOverride || undefined } : s
-        );
+        merged.push(mergedStation);
       }
     }
     return merged;
-  }, [catalog, customStations, hiddenSet, radioLogoOverrides]);
+  }, [
+    bridgeRadioStations,
+    catalog,
+    serverRadioCustom,
+    customStations,
+    hiddenSet,
+    serverRadioOverrides,
+    radioLogoOverrides,
+  ]);
+
+  const handleAddCustomRadioStation = useCallback(
+    async (station: Omit<RadioStation, 'id' | 'isCustom'>) => {
+      const localStation: RadioStation = {
+        ...station,
+        id: `custom_${Date.now()}`,
+        isCustom: true,
+      };
+      setServerRadioCustom((prev) => [localStation, ...prev]);
+      try {
+        const res = await saveServerRadioStation(localStation, bridgeSettings);
+        setServerRadioCustom(res.customStations || []);
+        setServerRadioOverrides(res.overrides || {});
+        setServerHiddenRadioIds(res.hiddenIds || []);
+      } catch {
+        setCustomStations((prev) => [localStation, ...prev]);
+      }
+    },
+    [bridgeSettings]
+  );
+
+  const handleUpdateRadioStation = useCallback(
+    async (id: string, updates: Partial<RadioStation>) => {
+      setServerRadioOverrides((prev) => ({
+        ...prev,
+        [id]: { ...(prev[id] || {}), ...updates },
+      }));
+      setServerRadioCustom((prev) => prev.map((s) => (s.id === id ? { ...s, ...updates } : s)));
+      setCustomStations((prev) => prev.map((s) => (s.id === id ? { ...s, ...updates } : s)));
+      if (updates.favicon !== undefined) {
+        setRadioLogoOverrides((prev) => ({ ...prev, [id]: updates.favicon || '' }));
+      }
+      setAudioSession((prev) =>
+        prev?.mode === 'radio' && prev.station?.id === id
+          ? { ...prev, station: { ...prev.station, ...updates } }
+          : prev
+      );
+      try {
+        const res = await updateServerRadioStation(id, updates, bridgeSettings);
+        setServerRadioCustom(res.customStations || []);
+        setServerRadioOverrides(res.overrides || {});
+        setServerHiddenRadioIds(res.hiddenIds || []);
+      } catch {
+        // Already updated optimistically
+      }
+    },
+    [bridgeSettings]
+  );
 
   const handleDeleteRadioStation = useCallback(
-    (id: string) => {
+    async (id: string) => {
       setCustomStations((prev) => prev.filter((s) => s.id !== id));
+      setServerRadioCustom((prev) => prev.filter((s) => s.id !== id));
       setHiddenRadioIds((prev) => (prev.includes(id) ? prev : [...prev, id]));
+      setServerHiddenRadioIds((prev) => (prev.includes(id) ? prev : [...prev, id]));
       if (audioSession?.mode === 'radio' && audioSession.station?.id === id) {
         const el = audioRef.current;
         if (el) {
@@ -622,20 +794,27 @@ export default function App() {
         setIsAudioPlaying(false);
         setRadioNowPlaying(null);
       }
+      try {
+        const res = await deleteServerRadioStation(id, bridgeSettings);
+        setServerRadioCustom(res.customStations || []);
+        setServerRadioOverrides(res.overrides || {});
+        setServerHiddenRadioIds(res.hiddenIds || []);
+      } catch {
+        // Optimistic delete applied
+      }
     },
-    [audioSession]
+    [audioSession, bridgeSettings]
   );
 
-  const handleUpdateRadioLogo = useCallback((id: string, logoUrl: string) => {
-    setRadioLogoOverrides((prev) => ({ ...prev, [id]: logoUrl }));
-    setCustomStations((prev) =>
-      prev.map((s) => (s.id === id ? { ...s, favicon: logoUrl || undefined } : s))
-    );
-    setAudioSession((prev) =>
-      prev?.mode === 'radio' && prev.station?.id === id
-        ? { ...prev, station: { ...prev.station, favicon: logoUrl || undefined } }
-        : prev
-    );
+  const handleRestoreRadioPresets = useCallback(async () => {
+    setHiddenRadioIds([]);
+    setServerHiddenRadioIds([]);
+    try {
+      const res = await restoreServerRadioPresets();
+      setServerHiddenRadioIds(res.hiddenIds || []);
+    } catch {
+      // Optimistic restore applied
+    }
   }, []);
 
   const handleOpenAlbumFromTrack = useCallback((track: MediaItem) => {
@@ -961,6 +1140,7 @@ export default function App() {
     { id: 'tv', label: 'TV Shows', icon: <Tv size={18} />, accent: '#3B82F6' },
     { id: 'livetv', label: 'Live TV', icon: <Cast size={18} />, accent: '#38BDF8' },
     { id: 'youtube', label: 'YouTube', icon: <Youtube size={18} />, accent: '#EF4444' },
+    { id: 'shorts', label: 'Shorts & Gallery', icon: <Smartphone size={18} />, accent: '#EC4899' },
     { id: 'music', label: 'Music', icon: <Music2 size={18} />, accent: '#06B6D4' },
     { id: 'comics', label: 'Comics', icon: <Layers size={18} />, accent: '#A855F7' },
     { id: 'books', label: 'Books & Audio', icon: <BookOpen size={18} />, accent: '#8B5CF6' },
@@ -1138,7 +1318,7 @@ export default function App() {
             className="flex items-center gap-3 text-left"
           >
             <img
-              src="/src/assets/images/omnigrid_isometric_stack_1796330620886.jpg"
+              src="/omnigrid-logo.svg"
               alt="OmniGrid Logo"
               className="h-9 w-9 rounded-lg border border-[#1E293B] object-cover"
             />
@@ -1335,12 +1515,86 @@ export default function App() {
             </div>
           </div>
 
-          <div className="flex items-center gap-2.5 shrink-0">
+          <div className="flex items-center gap-2 shrink-0">
+            <PWAInstallButton compact />
+
+            {/* Notifications Bell & Inbox Popover */}
+            <div className="relative">
+              <button
+                type="button"
+                onClick={() => {
+                  setShowNotifPanel((v) => !v);
+                  if (unreadCount > 0) markAllRead();
+                }}
+                aria-label="Notifications"
+                className="relative flex h-9 w-9 items-center justify-center rounded-full border border-[#1E293B] bg-[#111622] text-[#CBD5E1] hover:border-[#2563EB] hover:text-white"
+              >
+                <Bell size={15} />
+                {unreadCount > 0 && (
+                  <span className="absolute -top-0.5 -right-0.5 flex h-4 min-w-4 items-center justify-center rounded-full bg-[#EC4899] px-1 font-mono-data text-[10px] font-bold text-white">
+                    {unreadCount}
+                  </span>
+                )}
+              </button>
+
+              {showNotifPanel && (
+                <div className="absolute top-11 right-0 z-50 w-80 overflow-hidden rounded-2xl border border-[#1E293B] bg-[#0B0F18] shadow-2xl">
+                  <div className="flex items-center justify-between border-b border-[#1E293B] px-4 py-3">
+                    <span className="font-display text-xs font-bold text-[#F1F5F9]">
+                      Notifications ({notifications.length})
+                    </span>
+                    <div className="flex items-center gap-2">
+                      {!notificationsEnabled && (
+                        <button
+                          type="button"
+                          onClick={() => toggleNotifications(true)}
+                          className="text-[11px] font-semibold text-[#38BDF8] hover:underline"
+                        >
+                          Enable Push
+                        </button>
+                      )}
+                      {notifications.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={clearNotifications}
+                          className="text-[11px] text-[#94A3B8] hover:text-white"
+                        >
+                          Clear
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                  <div className="max-h-72 divide-y divide-[#1E293B]/70 overflow-y-auto">
+                    {notifications.length === 0 ? (
+                      <p className="px-4 py-6 text-center text-xs text-[#94A3B8]">
+                        No notifications yet. New media scans and Live TV reminders appear here.
+                      </p>
+                    ) : (
+                      notifications.map((n) => (
+                        <button
+                          key={n.id}
+                          type="button"
+                          onClick={() => {
+                            if (n.targetPillar) setActivePillar(n.targetPillar);
+                            setShowNotifPanel(false);
+                          }}
+                          className="block w-full px-4 py-3 text-left hover:bg-[#111622]"
+                        >
+                          <p className="text-xs font-semibold text-[#F1F5F9]">{n.title}</p>
+                          <p className="mt-0.5 text-[11px] text-[#94A3B8]">{n.body}</p>
+                        </button>
+                      ))
+                    )}
+                  </div>
+                </div>
+              )}
+            </div>
+
             <button
               type="button"
               onClick={() => syncAllCatalogs(bridgeSettings)}
               disabled={isSyncing}
-              className="inline-flex items-center gap-1.5 rounded-full border border-[#1E293B] bg-[#111622] px-3.5 py-1.5 text-xs font-medium text-[#F1F5F9] hover:bg-[#161D2D] disabled:opacity-50 whitespace-nowrap shrink-0"
+              className="hidden sm:inline-flex items-center gap-1.5 rounded-full border border-[#1E293B] bg-[#111622] px-3.5 py-1.5 text-xs font-medium text-[#F1F5F9] hover:bg-[#161D2D] disabled:opacity-50 whitespace-nowrap shrink-0"
             >
               <RefreshCw size={13} className={isSyncing ? 'animate-spin' : ''} />
               Rescan Server
@@ -1348,7 +1602,7 @@ export default function App() {
             <button
               type="button"
               onClick={() => fileInputRef.current?.click()}
-              className="inline-flex items-center gap-1.5 rounded-full bg-[#2563EB] px-4 py-1.5 text-xs font-medium text-white hover:bg-[#1D4ED8] whitespace-nowrap shrink-0"
+              className="hidden md:inline-flex items-center gap-1.5 rounded-full bg-[#2563EB] px-4 py-1.5 text-xs font-medium text-white hover:bg-[#1D4ED8] whitespace-nowrap shrink-0"
             >
               <FolderOpen size={14} />
               Open Local Media
@@ -1358,8 +1612,8 @@ export default function App() {
 
         {/* Active Pillar Viewport */}
         <main
-          className={`mx-auto w-full max-w-7xl flex-1 px-4 pt-6 lg:px-8 ${
-            audioSession ? 'pb-24' : 'pb-8'
+          className={`mx-auto w-full max-w-7xl flex-1 px-4 pt-5 lg:px-8 ${
+            audioSession ? 'pb-36 lg:pb-24' : 'pb-24 lg:pb-8'
           }`}
         >
           {activePillar === 'home' && (
@@ -1367,6 +1621,7 @@ export default function App() {
               connectedServer={connectedServer}
               hasServerMedia={serverTotalCount > 0}
               cinemaItems={cinemaItems}
+              shortsItems={shortsAndGalleryItems}
               musicItems={musicItems}
               audiobookItems={audiobookItems}
               bookItems={bookItems}
@@ -1422,6 +1677,7 @@ export default function App() {
                 setPendingVideoQuality(undefined);
                 setActiveVideo(item);
               }}
+              onEditMetadata={(item) => setEditingMetadataItem(item)}
               onOpenLocalFiles={() => fileInputRef.current?.click()}
               onGoToSettings={() => setActivePillar('settings')}
               onRefreshMetadata={handleRefreshAllMetadata}
@@ -1432,6 +1688,7 @@ export default function App() {
             <LiveTvView
               channels={liveTvChannels}
               programs={liveTvPrograms}
+              reminders={reminders}
               bridgeSettings={bridgeSettings}
               connectedServer={connectedServer}
               initialChannelId={pendingLiveTvChannelId}
@@ -1444,6 +1701,7 @@ export default function App() {
                 setLiveTvChannels((prev) => prev.filter((c) => c.id !== channelId))
               }
               onSetPrograms={setLiveTvPrograms}
+              onToggleReminder={toggleReminder}
               onUpdateBridgeSettings={setBridgeSettings}
               onGoToSettings={() => setActivePillar('settings')}
             />
@@ -1491,6 +1749,27 @@ export default function App() {
             />
           )}
 
+          {activePillar === 'shorts' && (
+            <ShortsView
+              items={shortsAndGalleryItems}
+              hasGalleryDir={Boolean(
+                serverConfig.galleryDir ||
+                  (serverConfig.galleryDirs && serverConfig.galleryDirs.length > 0) ||
+                  connectedServer?.libraries?.gallery
+              )}
+              isRefreshing={isSyncing}
+              onOpenDetail={(item) => setDetailMediaItem(item)}
+              onEditMetadata={(item) => setEditingMetadataItem(item)}
+              onOpenTheater={(item) => {
+                setPendingVideoQuality(undefined);
+                setActiveVideo(item);
+              }}
+              onRefresh={() => syncAllCatalogs(bridgeSettings)}
+              onGoToSettings={() => setActivePillar('settings')}
+              onOpenLocalFiles={() => fileInputRef.current?.click()}
+            />
+          )}
+
           {activePillar === 'music' && (
             <MusicView
               tracks={musicItems}
@@ -1522,22 +1801,19 @@ export default function App() {
               nowPlaying={radioNowPlaying}
               isPlaying={audioSession?.mode === 'radio' && isAudioPlaying}
               isRefreshingMeta={isRefreshingRadio}
+              isSyncingBridge={isSyncingRadio}
               pollIntervalSec={bridgeSettings.radioPollIntervalSec}
-              hiddenCount={hiddenRadioIds.length}
+              hiddenCount={effectiveHiddenIds.length}
               onPlayStation={startRadioStation}
               onTogglePlay={toggleAudioPlay}
               onRefreshNowPlaying={() => {
                 if (audioSession?.station) pollRadioMetadata(audioSession.station, true);
               }}
-              onAddCustomStation={(station) =>
-                setCustomStations((prev) => [
-                  { ...station, id: `custom_${Date.now()}`, isCustom: true },
-                  ...prev,
-                ])
-              }
+              onSyncBridge={() => syncRadioState(bridgeSettings)}
+              onAddCustomStation={handleAddCustomRadioStation}
               onDeleteStation={handleDeleteRadioStation}
-              onUpdateStationLogo={handleUpdateRadioLogo}
-              onRestoreHiddenPresets={() => setHiddenRadioIds([])}
+              onUpdateStation={handleUpdateRadioStation}
+              onRestoreHiddenPresets={handleRestoreRadioPresets}
             />
           )}
 
@@ -1597,6 +1873,17 @@ export default function App() {
               localItemCount={localItems.length}
               liveTvChannelCount={liveTvChannels.length}
               liveTvProgramCount={liveTvPrograms.length}
+              notificationsEnabled={notificationsEnabled}
+              notificationPermission={permissionState}
+              onToggleNotifications={toggleNotifications}
+              onTestNotification={() =>
+                addNotification({
+                  title: 'OmniGrid Test Notification',
+                  body: 'Push alerts and in-app notifications are active on this device.',
+                  kind: 'system',
+                  targetPillar: 'settings',
+                })
+              }
               onSaveServerConfig={handleSaveServerConfig}
               onSaveAndTest={handleSaveAndTestSettings}
               onSaveSourcesAndLiveTv={handleSaveSourcesAndLiveTv}
@@ -1610,7 +1897,7 @@ export default function App() {
       {/* Jellyfin-Style Media Detail Page */}
       <MediaDetailModal
         item={detailMediaItem}
-        allItems={[...cinemaItems, ...bookItems, ...audiobookItems]}
+        allItems={[...cinemaItems, ...shortsAndGalleryItems, ...bookItems, ...audiobookItems]}
         progressMap={progressMap}
         transcodingConfig={transcodingConfig}
         onClose={() => setDetailMediaItem(null)}
@@ -1634,6 +1921,7 @@ export default function App() {
           }
         }}
         onSelectSuggestion={(nextItem) => setDetailMediaItem(nextItem)}
+        onOpenMetadataEditor={(item) => setEditingMetadataItem(item)}
         onMetadataUpdated={(itemId, patch) => {
           setDetailMediaItem((prev) => (prev && prev.id === itemId ? { ...prev, ...patch } : prev));
           setActiveVideo((prev) => (prev && prev.id === itemId ? { ...prev, ...patch } : prev));
@@ -1642,6 +1930,28 @@ export default function App() {
             [itemId]: { ...(prev[itemId] || {}), ...patch },
           }));
           syncServerDirectories();
+        }}
+      />
+
+      {/* Jellyfin-Style Metadata Editor Modal */}
+      <MetadataEditorModal
+        item={editingMetadataItem}
+        onClose={() => setEditingMetadataItem(null)}
+        onSaved={(itemId, patch, updatedCatalog) => {
+          if (updatedCatalog) {
+            setServerCatalog(updatedCatalog);
+          } else {
+            syncServerDirectories();
+          }
+          setDetailMediaItem((prev) => (prev && prev.id === itemId ? { ...prev, ...patch } : prev));
+          setActiveVideo((prev) => (prev && prev.id === itemId ? { ...prev, ...patch } : prev));
+          setBridgeMetadataMap((prev) => ({
+            ...prev,
+            [itemId]: { ...(prev[itemId] || {}), ...patch },
+          }));
+          setLocalItems((prev) =>
+            prev.map((it) => (it.id === itemId ? { ...it, ...patch } : it))
+          );
         }}
       />
 
@@ -1748,6 +2058,48 @@ export default function App() {
           updateMediaSessionPlaybackState('none');
         }}
       />
+
+      {/* Thumb-Friendly Mobile Bottom Tab Bar */}
+      <nav
+        aria-label="Mobile Quick Navigation"
+        className="fixed inset-x-0 bottom-0 z-40 flex h-16 items-center justify-around border-t border-[#1E293B] bg-[#07090F]/95 px-2 pb-safe backdrop-blur-xl lg:hidden"
+      >
+        {(
+          [
+            { id: 'home', label: 'Home', icon: <Home size={19} />, accent: '#2563EB' },
+            { id: 'movies', label: 'Movies', icon: <Film size={19} />, accent: '#2563EB' },
+            { id: 'shorts', label: 'Shorts', icon: <Smartphone size={19} />, accent: '#EC4899' },
+            { id: 'music', label: 'Music', icon: <Music2 size={19} />, accent: '#06B6D4' },
+          ] as const
+        ).map((tabItem) => {
+          const isActive = activePillar === tabItem.id;
+          return (
+            <button
+              key={tabItem.id}
+              type="button"
+              onClick={() => {
+                setActivePillar(tabItem.id);
+                setMobileNavOpen(false);
+              }}
+              className="flex min-h-[48px] flex-1 flex-col items-center justify-center gap-0.5 rounded-lg text-[11px] font-medium transition-colors"
+              style={{ color: isActive ? tabItem.accent : '#94A3B8' }}
+            >
+              {tabItem.icon}
+              <span>{tabItem.label}</span>
+            </button>
+          );
+        })}
+        <button
+          type="button"
+          onClick={() => setMobileNavOpen(true)}
+          className="flex min-h-[48px] flex-1 flex-col items-center justify-center gap-0.5 rounded-lg text-[11px] font-medium text-[#94A3B8] hover:text-white"
+        >
+          <Menu size={19} />
+          <span>More</span>
+        </button>
+      </nav>
+
+      <OfflineIndicator />
     </div>
   );
 }

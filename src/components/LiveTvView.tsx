@@ -2,6 +2,8 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import Hls from 'hls.js';
 import {
   AlertCircle,
+  Bell,
+  BellRing,
   CalendarClock,
   Check,
   DownloadCloud,
@@ -21,12 +23,14 @@ import {
   BridgeVerifyResponse,
   LiveTvChannel,
   LiveTvProgram,
+  ProgramReminder,
 } from '../types/omnigrid';
 import { grabMedia } from '../services/bridge';
 
 interface LiveTvViewProps {
   channels: LiveTvChannel[];
   programs: LiveTvProgram[];
+  reminders?: ProgramReminder[];
   bridgeSettings: BridgeSettings;
   connectedServer: BridgeVerifyResponse | null;
   initialChannelId?: string | null;
@@ -35,6 +39,7 @@ interface LiveTvViewProps {
   onAddChannel: (channel: LiveTvChannel) => void;
   onRemoveChannel: (channelId: string) => void;
   onSetPrograms: (programs: LiveTvProgram[]) => void;
+  onToggleReminder?: (channel: LiveTvChannel, program: LiveTvProgram) => void;
   onUpdateBridgeSettings: (next: BridgeSettings) => void;
   onGoToSettings: () => void;
 }
@@ -80,6 +85,7 @@ function formatClock(ms: number): string {
 export const LiveTvView: React.FC<LiveTvViewProps> = ({
   channels,
   programs,
+  reminders = [],
   bridgeSettings,
   connectedServer,
   initialChannelId,
@@ -88,6 +94,7 @@ export const LiveTvView: React.FC<LiveTvViewProps> = ({
   onAddChannel,
   onRemoveChannel,
   onSetPrograms,
+  onToggleReminder,
   onUpdateBridgeSettings,
   onGoToSettings,
 }) => {
@@ -109,6 +116,8 @@ export const LiveTvView: React.FC<LiveTvViewProps> = ({
   const [customLogo, setCustomLogo] = useState('');
 
   const [activeChannel, setActiveChannel] = useState<LiveTvChannel | null>(null);
+  const [playbackMode, setPlaybackMode] = useState<'auto' | 'proxy' | 'ffmpeg-hls' | 'direct'>('auto');
+  const [streamStatus, setStreamStatus] = useState<string | null>(null);
   const [streamError, setStreamError] = useState<string | null>(null);
   const [dvrQueuedId, setDvrQueuedId] = useState<string | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
@@ -132,13 +141,14 @@ export const LiveTvView: React.FC<LiveTvViewProps> = ({
     if (initialChannelId && channels.length > 0) {
       const found = channels.find((c) => c.id === initialChannelId);
       if (found) {
+        setPlaybackMode('auto');
         setActiveChannel(found);
       }
       onClearInitialChannel?.();
     }
   }, [initialChannelId, channels, onClearInitialChannel]);
 
-  // Wire hls.js or native HLS playback when activeChannel changes
+  // Wire Native Safari HLS (first for iPadOS/iOS!), Hls.js, Direct, and FFmpeg Live HLS fallback
   useEffect(() => {
     const video = videoRef.current;
     if (hlsRef.current) {
@@ -146,47 +156,111 @@ export const LiveTvView: React.FC<LiveTvViewProps> = ({
       hlsRef.current = null;
     }
     setStreamError(null);
+    setStreamStatus(null);
 
     if (!activeChannel || !video) return;
 
     const rawUrl = activeChannel.url.trim();
-    const proxiedUrl = `/api/livetv/proxy?url=${encodeURIComponent(rawUrl)}`;
     const looksDirectMp4 = /\.(mp4|webm|mkv)(\?|$)/i.test(rawUrl);
+    const targetUrl =
+      playbackMode === 'direct'
+        ? rawUrl
+        : playbackMode === 'ffmpeg-hls'
+        ? `/api/livetv/hls/playlist.m3u8?url=${encodeURIComponent(rawUrl)}`
+        : `/api/livetv/proxy?url=${encodeURIComponent(rawUrl)}`;
 
-    if (!looksDirectMp4 && Hls.isSupported()) {
+    setStreamStatus(
+      playbackMode === 'ffmpeg-hls'
+        ? 'Transcoding live stream via FFmpeg HLS...'
+        : playbackMode === 'direct'
+        ? 'Connecting direct stream...'
+        : 'Tuning broadcast stream...'
+    );
+
+    let cancelled = false;
+    const clearTimer = () => {
+      if (stallTimer) window.clearTimeout(stallTimer);
+    };
+
+    const advanceFallback = (reason: string) => {
+      if (cancelled) return;
+      clearTimer();
+      if (playbackMode === 'auto') {
+        setPlaybackMode('ffmpeg-hls');
+      } else if (playbackMode === 'ffmpeg-hls') {
+        setPlaybackMode('direct');
+      } else {
+        setStreamStatus(null);
+        setStreamError(reason);
+      }
+    };
+
+    const stallTimer = window.setTimeout(() => {
+      if (!cancelled && video.readyState < 2) {
+        advanceFallback('Stream timed out. Try switching Stream Mode above.');
+      }
+    }, playbackMode === 'ffmpeg-hls' ? 14000 : 6500);
+
+    const handlePlaying = () => {
+      clearTimer();
+      setStreamStatus(null);
+      setStreamError(null);
+    };
+
+    const handleVideoError = () => {
+      advanceFallback('Live TV stream failed to decode in this browser mode.');
+    };
+
+    video.addEventListener('playing', handlePlaying);
+    video.addEventListener('canplay', handlePlaying);
+    video.addEventListener('error', handleVideoError);
+
+    // Check native Safari / iPadOS HLS BEFORE Hls.js to avoid MSE --:-- stalls on Apple WebKit
+    const canNativeHls = Boolean(
+      video.canPlayType('application/vnd.apple.mpegurl') ||
+        video.canPlayType('application/x-mpegurl')
+    );
+
+    if (canNativeHls || looksDirectMp4) {
+      video.src = looksDirectMp4 && playbackMode !== 'ffmpeg-hls' ? rawUrl : targetUrl;
+      video.play().catch(() => {});
+    } else if (Hls.isSupported()) {
       const hls = new Hls({
         enableWorker: true,
-        lowLatencyMode: true,
+        lowLatencyMode: playbackMode !== 'ffmpeg-hls',
+        manifestLoadingTimeOut: 10000,
+        fragLoadingTimeOut: 15000,
       });
       hlsRef.current = hls;
-      hls.loadSource(proxiedUrl);
+      hls.loadSource(targetUrl);
       hls.attachMedia(video);
       hls.on(Hls.Events.MANIFEST_PARSED, () => {
         video.play().catch(() => {});
       });
       hls.on(Hls.Events.ERROR, (_event, data) => {
         if (data.fatal) {
-          if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
-            setStreamError(
-              'Stream manifest or segment failed to load. Some IPTV broadcasters restrict region or require direct playback.'
-            );
-          } else {
-            setStreamError('Live TV stream encountered a fatal playback error.');
-          }
+          advanceFallback(
+            'Stream manifest or segment failed to load. Try FFmpeg HLS or Direct mode.'
+          );
         }
       });
     } else {
-      video.src = looksDirectMp4 ? rawUrl : proxiedUrl;
+      video.src = targetUrl;
       video.play().catch(() => {});
     }
 
     return () => {
+      cancelled = true;
+      clearTimer();
+      video.removeEventListener('playing', handlePlaying);
+      video.removeEventListener('canplay', handlePlaying);
+      video.removeEventListener('error', handleVideoError);
       if (hlsRef.current) {
         hlsRef.current.destroy();
         hlsRef.current = null;
       }
     };
-  }, [activeChannel]);
+  }, [activeChannel, playbackMode]);
 
   const groups = useMemo(() => {
     const set = new Set<string>(['All']);
@@ -646,29 +720,57 @@ export const LiveTvView: React.FC<LiveTvViewProps> = ({
                     {slots.length > 0 ? (
                       slots.map((slot, idx) => {
                         const isAiring = slot.startMs <= nowMs && slot.stopMs > nowMs;
+                        const reminderId = `${ch.id}_${slot.startMs}`;
+                        const isReminded = reminders.some((r) => r.id === reminderId);
                         return (
-                          <button
+                          <div
                             key={`${ch.id}_${slot.startMs}_${idx}`}
-                            type="button"
-                            onClick={() => setActiveChannel(ch)}
-                            className={`min-w-[200px] max-w-[260px] shrink-0 rounded-lg border p-2.5 text-left transition-colors ${
+                            className={`flex min-w-[210px] max-w-[270px] shrink-0 items-start justify-between gap-2 rounded-lg border p-2.5 text-left transition-colors ${
                               isAiring
                                 ? 'border-[#2563EB] bg-[#2563EB]/15'
                                 : 'border-[#1E293B] bg-[#0A0D14] hover:border-[#334155]'
                             }`}
                           >
-                            <p className="font-mono-data text-[11px] text-[#94A3B8]">
-                              {formatClock(slot.startMs)} – {formatClock(slot.stopMs)}
-                            </p>
-                            <p className="mt-0.5 truncate text-xs font-semibold text-[#F1F5F9]">
-                              {slot.title}
-                            </p>
-                            {slot.category && (
-                              <p className="truncate text-[11px] text-[#94A3B8]">
-                                {slot.category}
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setPlaybackMode('auto');
+                                setActiveChannel(ch);
+                              }}
+                              className="min-w-0 flex-1 text-left"
+                            >
+                              <p className="font-mono-data text-[11px] text-[#94A3B8]">
+                                {formatClock(slot.startMs)} – {formatClock(slot.stopMs)}
                               </p>
+                              <p className="mt-0.5 truncate text-xs font-semibold text-[#F1F5F9]">
+                                {slot.title}
+                              </p>
+                              {slot.category && (
+                                <p className="truncate text-[11px] text-[#94A3B8]">
+                                  {slot.category}
+                                </p>
+                              )}
+                            </button>
+                            {!isAiring && slot.startMs > nowMs && onToggleReminder && (
+                              <button
+                                type="button"
+                                onClick={() => onToggleReminder(ch, slot)}
+                                aria-label={
+                                  isReminded
+                                    ? `Remove reminder for ${slot.title}`
+                                    : `Remind me when ${slot.title} starts`
+                                }
+                                title={isReminded ? 'Reminder set' : 'Remind Me'}
+                                className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-md border transition-colors ${
+                                  isReminded
+                                    ? 'border-[#38BDF8] bg-[#38BDF8]/15 text-[#38BDF8]'
+                                    : 'border-[#1E293B] text-[#94A3B8] hover:text-white'
+                                }`}
+                              >
+                                {isReminded ? <BellRing size={13} /> : <Bell size={13} />}
+                              </button>
                             )}
-                          </button>
+                          </div>
                         );
                       })
                     ) : (
@@ -1007,7 +1109,31 @@ export const LiveTvView: React.FC<LiveTvViewProps> = ({
               </div>
             </div>
 
-            <div className="flex items-center gap-2 shrink-0">
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <div className="flex items-center gap-1 rounded-lg border border-[#1E293B] bg-[#111622] p-0.5 text-[11px]">
+                {(
+                  [
+                    { id: 'auto', label: 'Auto' },
+                    { id: 'proxy', label: 'Proxy' },
+                    { id: 'ffmpeg-hls', label: 'FFmpeg HLS' },
+                    { id: 'direct', label: 'Direct' },
+                  ] as const
+                ).map((modeOpt) => (
+                  <button
+                    key={modeOpt.id}
+                    type="button"
+                    onClick={() => setPlaybackMode(modeOpt.id)}
+                    className={`rounded-md px-2 py-1 font-medium transition-colors whitespace-nowrap ${
+                      playbackMode === modeOpt.id
+                        ? 'bg-[#2563EB] text-white'
+                        : 'text-[#94A3B8] hover:text-white'
+                    }`}
+                  >
+                    {modeOpt.label}
+                  </button>
+                ))}
+              </div>
+
               <button
                 type="button"
                 onClick={() => handleRecordChannel(activeChannel)}
@@ -1046,9 +1172,22 @@ export const LiveTvView: React.FC<LiveTvViewProps> = ({
                 playsInline
                 className="max-h-full w-full max-w-6xl rounded-xl border border-[#1E293B] bg-black"
               />
+              {streamStatus && !streamError && (
+                <div className="pointer-events-none absolute top-6 left-1/2 -translate-x-1/2 flex items-center gap-2 rounded-full border border-[#1E293B] bg-[#0A0D14]/90 px-4 py-1.5 text-xs text-[#38BDF8] shadow-xl">
+                  <RefreshCw size={12} className="animate-spin" />
+                  <span>{streamStatus}</span>
+                </div>
+              )}
               {streamError && (
-                <div className="absolute bottom-8 left-1/2 -translate-x-1/2 rounded-lg border border-red-500/40 bg-[#0A0D14]/95 px-4 py-2 text-xs text-red-200 shadow-xl">
-                  {streamError}
+                <div className="absolute bottom-8 left-1/2 -translate-x-1/2 flex flex-wrap items-center gap-3 rounded-lg border border-red-500/40 bg-[#0A0D14]/95 px-4 py-2.5 text-xs text-red-200 shadow-xl">
+                  <span>{streamError}</span>
+                  <button
+                    type="button"
+                    onClick={() => setPlaybackMode('ffmpeg-hls')}
+                    className="rounded bg-[#2563EB] px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-[#1D4ED8]"
+                  >
+                    Try FFmpeg HLS
+                  </button>
                 </div>
               )}
             </div>
@@ -1066,7 +1205,10 @@ export const LiveTvView: React.FC<LiveTvViewProps> = ({
                     <button
                       key={ch.id}
                       type="button"
-                      onClick={() => setActiveChannel(ch)}
+                      onClick={() => {
+                        setPlaybackMode('auto');
+                        setActiveChannel(ch);
+                      }}
                       className={`flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-xs transition-colors ${
                         isSelected
                           ? 'bg-[#2563EB] text-white'

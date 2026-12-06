@@ -1,7 +1,22 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { Film, FolderOpen, Info, Play, RefreshCw, Search, Settings, Sparkles } from 'lucide-react';
+import {
+  Edit3,
+  Film,
+  FolderOpen,
+  Info,
+  Play,
+  RefreshCw,
+  Search,
+  Settings,
+  Sparkles,
+} from 'lucide-react';
 import { MediaItem, PlaybackProgress } from '../types/omnigrid';
-import { formatBytes, formatDuration, groupCinemaByFolder } from '../utils/format';
+import {
+  formatBytes,
+  formatDuration,
+  groupCinemaByFolder,
+  isYouTubeItem,
+} from '../utils/format';
 import { MediaArtwork } from './MediaArtwork';
 import { StreamingRail } from './StreamingRail';
 
@@ -12,6 +27,7 @@ interface CinemaViewProps {
   isRefreshingMetadata?: boolean;
   onSelectVideo: (item: MediaItem) => void;
   onQuickPlay?: (item: MediaItem) => void;
+  onEditMetadata?: (item: MediaItem) => void;
   onOpenLocalFiles: () => void;
   onGoToSettings: () => void;
   onRefreshMetadata?: () => void;
@@ -24,6 +40,7 @@ export const CinemaView: React.FC<CinemaViewProps> = ({
   isRefreshingMetadata = false,
   onSelectVideo,
   onQuickPlay,
+  onEditMetadata,
   onOpenLocalFiles,
   onGoToSettings,
   onRefreshMetadata,
@@ -31,6 +48,9 @@ export const CinemaView: React.FC<CinemaViewProps> = ({
   const [search, setSearch] = useState('');
   const [activeTab, setActiveTab] = useState<'library' | 'suggestions'>('library');
   const [viewMode, setViewMode] = useState<'rails' | 'grid'>(mode === 'movies' ? 'grid' : 'rails');
+  const [thumbLayout, setThumbLayout] = useState<'poster' | 'landscape'>(
+    mode === 'movies' ? 'poster' : 'landscape'
+  );
   const [logoFailed, setLogoFailed] = useState(false);
 
   const filteredItems = useMemo(() => {
@@ -98,13 +118,34 @@ export const CinemaView: React.FC<CinemaViewProps> = ({
       .slice(0, 4);
   }, [items]);
 
-  const renderVideoCard = (item: MediaItem, widthClass = 'w-full') => {
+  const featuredLogoShowcase = useMemo(
+    () =>
+      [...items]
+        .filter((i) => i.logoUrl || i.backdropUrl || i.artworkUrl)
+        .sort((a, b) => {
+          const aScore = (a.logoUrl ? 6 : 0) + (a.backdropUrl ? 3 : 0) + (parseFloat(a.rating || '0') || 0);
+          const bScore = (b.logoUrl ? 6 : 0) + (b.backdropUrl ? 3 : 0) + (parseFloat(b.rating || '0') || 0);
+          return bScore - aScore;
+        })
+        .slice(0, 10),
+    [items]
+  );
+
+  const renderVideoCard = (
+    item: MediaItem,
+    widthClass = 'w-full',
+    forceLandscape = false
+  ) => {
     const prog = progressMap[item.id];
     const pct =
       prog && prog.durationSec > 0
         ? Math.min(100, Math.round((prog.positionSec / prog.durationSec) * 100))
         : 0;
-    const aspectClass = mode === 'movies' ? 'aspect-[2/3]' : 'aspect-video';
+    const isYt = isYouTubeItem(item);
+    const useLandscape = forceLandscape || isYt || thumbLayout === 'landscape';
+    const aspectClass = useLandscape ? 'aspect-video' : 'aspect-[2/3]';
+    const cardImage = useLandscape ? item.backdropUrl || item.artworkUrl : item.artworkUrl;
+
     return (
       <div key={item.id} className={`group relative ${widthClass} shrink-0 text-left`}>
         <button
@@ -114,12 +155,23 @@ export const CinemaView: React.FC<CinemaViewProps> = ({
         >
           <div className="relative overflow-hidden rounded-xl border border-[#1E293B] bg-[#111622]">
             <MediaArtwork
-              src={item.artworkUrl}
+              src={cardImage}
               alt={item.title}
               kind="cinema"
               aspectClass={aspectClass}
               className="transition-transform duration-300 group-hover:scale-105"
             />
+            {useLandscape && item.logoUrl && (
+              <>
+                <div className="pointer-events-none absolute inset-x-0 bottom-0 h-1/2 bg-gradient-to-t from-black/85 via-black/35 to-transparent" />
+                <img
+                  src={item.logoUrl}
+                  alt=""
+                  referrerPolicy="no-referrer"
+                  className="pointer-events-none absolute bottom-2.5 left-3 max-h-10 max-w-[72%] object-contain object-left drop-shadow-xl"
+                />
+              </>
+            )}
             <div className="absolute inset-0 flex items-center justify-center bg-black/0 transition-colors group-hover:bg-black/35">
               <div className="flex h-11 w-11 scale-90 items-center justify-center rounded-full bg-white/90 text-[#0A0D14] opacity-0 shadow-xl transition-all group-hover:scale-100 group-hover:opacity-100">
                 <Info size={18} />
@@ -147,19 +199,35 @@ export const CinemaView: React.FC<CinemaViewProps> = ({
           </p>
         </button>
 
-        {onQuickPlay && (
-          <button
-            type="button"
-            aria-label={`Quick play ${item.title}`}
-            onClick={(e) => {
-              e.stopPropagation();
-              onQuickPlay(item);
-            }}
-            className="absolute top-2.5 right-2.5 flex h-8 w-8 items-center justify-center rounded-full bg-[#2563EB] text-white opacity-0 shadow-lg transition-opacity group-hover:opacity-100 hover:bg-[#1D4ED8]"
-          >
-            <Play size={14} fill="currentColor" />
-          </button>
-        )}
+        <div className="absolute top-2.5 right-2.5 flex items-center gap-1.5 opacity-90 transition-opacity sm:opacity-0 sm:group-hover:opacity-100">
+          {onEditMetadata && (
+            <button
+              type="button"
+              aria-label={`Edit metadata for ${item.title}`}
+              title="Edit Metadata"
+              onClick={(e) => {
+                e.stopPropagation();
+                onEditMetadata(item);
+              }}
+              className="flex h-8 w-8 items-center justify-center rounded-full bg-black/75 text-[#CBD5E1] shadow-lg backdrop-blur-md hover:bg-[#1E293B] hover:text-white"
+            >
+              <Edit3 size={13} />
+            </button>
+          )}
+          {onQuickPlay && (
+            <button
+              type="button"
+              aria-label={`Quick play ${item.title}`}
+              onClick={(e) => {
+                e.stopPropagation();
+                onQuickPlay(item);
+              }}
+              className="flex h-8 w-8 items-center justify-center rounded-full bg-[#2563EB] text-white shadow-lg hover:bg-[#1D4ED8]"
+            >
+              <Play size={14} fill="currentColor" />
+            </button>
+          )}
+        </div>
       </div>
     );
   };
@@ -240,6 +308,16 @@ export const CinemaView: React.FC<CinemaViewProps> = ({
                   <Info size={15} />
                   Details &amp; Cast
                 </button>
+                {onEditMetadata && (
+                  <button
+                    type="button"
+                    onClick={() => onEditMetadata(spotlightItem)}
+                    className="inline-flex items-center gap-2 rounded-lg border border-white/15 bg-black/50 px-4 py-2.5 text-sm font-medium text-[#F1F5F9] backdrop-blur-md hover:bg-white/10 whitespace-nowrap shrink-0"
+                  >
+                    <Edit3 size={15} />
+                    Edit Metadata
+                  </button>
+                )}
               </div>
             </div>
           </div>
@@ -318,6 +396,31 @@ export const CinemaView: React.FC<CinemaViewProps> = ({
               <div className="flex items-center gap-1 rounded-lg border border-[#1E293B] bg-[#111622] p-1">
                 <button
                   type="button"
+                  onClick={() => setThumbLayout('poster')}
+                  className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                    thumbLayout === 'poster'
+                      ? 'bg-[#1E293B] text-white'
+                      : 'text-[#94A3B8] hover:text-[#F1F5F9]'
+                  }`}
+                >
+                  Poster (2:3)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setThumbLayout('landscape')}
+                  className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                    thumbLayout === 'landscape'
+                      ? 'bg-[#1E293B] text-white'
+                      : 'text-[#94A3B8] hover:text-[#F1F5F9]'
+                  }`}
+                >
+                  Landscape (16:9)
+                </button>
+              </div>
+
+              <div className="flex items-center gap-1 rounded-lg border border-[#1E293B] bg-[#111622] p-1">
+                <button
+                  type="button"
                   onClick={() => setViewMode('rails')}
                   className={`rounded-md px-3 py-1 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
                     viewMode === 'rails'
@@ -378,24 +481,33 @@ export const CinemaView: React.FC<CinemaViewProps> = ({
         </div>
       ) : activeTab === 'suggestions' ? (
         <div className="space-y-8">
+          {featuredLogoShowcase.length > 0 && (
+            <StreamingRail
+              title="Top Picks & Featured Showcase"
+              subtitle="Wide 16:9 thumbnails with transparent title logos"
+            >
+              {featuredLogoShowcase.map((item) => renderVideoCard(item, 'w-72 sm:w-80', true))}
+            </StreamingRail>
+          )}
+
           {continueWatchingItems.length > 0 && (
             <StreamingRail title="Continue Watching" subtitle="Pick up right where you left off">
               {continueWatchingItems.map((item) =>
-                renderVideoCard(item, mode === 'movies' ? 'w-44' : 'w-64')
+                renderVideoCard(item, thumbLayout === 'landscape' ? 'w-64' : 'w-44')
               )}
             </StreamingRail>
           )}
 
           <StreamingRail title="Recently Added" subtitle="Latest arrivals in your library">
             {recentlyAddedItems.map((item) =>
-              renderVideoCard(item, mode === 'movies' ? 'w-44' : 'w-64')
+              renderVideoCard(item, thumbLayout === 'landscape' ? 'w-64' : 'w-44')
             )}
           </StreamingRail>
 
           {topRatedItems.length > 0 && (
             <StreamingRail title="Featured & Highest Rated">
               {topRatedItems.map((item) =>
-                renderVideoCard(item, mode === 'movies' ? 'w-44' : 'w-64')
+                renderVideoCard(item, thumbLayout === 'landscape' ? 'w-64' : 'w-44')
               )}
             </StreamingRail>
           )}
@@ -407,7 +519,7 @@ export const CinemaView: React.FC<CinemaViewProps> = ({
               subtitle={`${genreItems.length} ${genreItems.length === 1 ? 'title' : 'titles'}`}
             >
               {genreItems.slice(0, 14).map((item) =>
-                renderVideoCard(item, mode === 'movies' ? 'w-44' : 'w-64')
+                renderVideoCard(item, thumbLayout === 'landscape' ? 'w-64' : 'w-44')
               )}
             </StreamingRail>
           ))}
@@ -429,7 +541,13 @@ export const CinemaView: React.FC<CinemaViewProps> = ({
           ))}
         </div>
       ) : (
-        <div className="grid grid-cols-2 gap-5 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5">
+        <div
+          className={
+            thumbLayout === 'landscape'
+              ? 'grid grid-cols-1 gap-5 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4'
+              : 'grid grid-cols-2 gap-5 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5'
+          }
+        >
           {filteredItems.map((item) => renderVideoCard(item))}
         </div>
       )}

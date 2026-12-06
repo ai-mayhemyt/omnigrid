@@ -4,6 +4,7 @@ import {
   BookOpen,
   Cpu,
   Download,
+  Edit3,
   Headphones,
   Play,
   RefreshCw,
@@ -19,7 +20,13 @@ import {
   TranscodingConfig,
 } from '../types/omnigrid';
 import { identifyMetadata, probeMediaItem } from '../services/bridge';
-import { formatBytes, formatDuration, getParentFolder } from '../utils/format';
+import {
+  formatBytes,
+  formatDuration,
+  getParentFolder,
+  isTvEpisode,
+  isYouTubeItem,
+} from '../utils/format';
 import { MediaArtwork } from './MediaArtwork';
 
 interface MediaDetailModalProps {
@@ -32,6 +39,7 @@ interface MediaDetailModalProps {
   onOpenBookOrAudio: (item: MediaItem) => void;
   onSelectSuggestion: (item: MediaItem) => void;
   onMetadataUpdated?: (itemId: string, patch: Partial<MediaItem>) => void;
+  onOpenMetadataEditor?: (item: MediaItem) => void;
 }
 
 export const MediaDetailModal: React.FC<MediaDetailModalProps> = ({
@@ -44,6 +52,7 @@ export const MediaDetailModal: React.FC<MediaDetailModalProps> = ({
   onOpenBookOrAudio,
   onSelectSuggestion,
   onMetadataUpdated,
+  onOpenMetadataEditor,
 }) => {
   const [selectedQuality, setSelectedQuality] = useState<TranscodeQuality>('direct');
   const [probeInfo, setProbeInfo] = useState<MediaProbeResponse | null>(null);
@@ -131,6 +140,7 @@ export const MediaDetailModal: React.FC<MediaDetailModalProps> = ({
 
   const isVideo = item.kind === 'cinema';
   const isAudiobook = item.kind === 'audiobook' || item.extension.toLowerCase() === '.m4b';
+  const isWideThumb = isTvEpisode(item) || isYouTubeItem(item);
   const savedProgress = progressMap[item.id];
   const hasResume = Boolean(savedProgress && savedProgress.positionSec > 5);
 
@@ -236,17 +246,13 @@ export const MediaDetailModal: React.FC<MediaDetailModalProps> = ({
 
         {/* Hero Content */}
         <div className="relative z-10 mx-auto flex max-w-7xl flex-col gap-7 px-5 pt-4 pb-10 md:flex-row md:items-end lg:px-10">
-          {/* Poster */}
-          <div className="w-40 shrink-0 sm:w-48 md:w-56">
+          {/* Poster / Horizontal Thumbnail */}
+          <div className={isWideThumb ? 'w-64 shrink-0 sm:w-72 md:w-80' : 'w-40 shrink-0 sm:w-48 md:w-56'}>
             <MediaArtwork
-              src={item.artworkUrl}
+              src={isWideThumb ? item.backdropUrl || item.artworkUrl : item.artworkUrl}
               alt={item.title}
               kind={item.kind}
-              aspectClass={
-                item.sourceLibrary === 'tv' || item.sourceLibrary === 'youtube'
-                  ? 'aspect-video'
-                  : 'aspect-[2/3]'
-              }
+              aspectClass={isWideThumb ? 'aspect-video' : 'aspect-[2/3]'}
               className="rounded-xl border border-white/15 shadow-2xl"
               iconSize={40}
             />
@@ -367,6 +373,17 @@ export const MediaDetailModal: React.FC<MediaDetailModalProps> = ({
                 >
                   <Search size={14} />
                   Identify
+                </button>
+              )}
+
+              {onOpenMetadataEditor && (
+                <button
+                  type="button"
+                  onClick={() => onOpenMetadataEditor(item)}
+                  className="inline-flex h-11 items-center gap-1.5 rounded-lg border border-white/15 bg-black/45 px-4 text-xs font-medium text-[#F1F5F9] backdrop-blur-md hover:bg-white/10 whitespace-nowrap shrink-0"
+                >
+                  <Edit3 size={14} />
+                  Edit Metadata
                 </button>
               )}
 
@@ -530,12 +547,9 @@ export const MediaDetailModal: React.FC<MediaDetailModalProps> = ({
             <h2 className="font-display text-lg font-bold text-[#F1F5F9]">More Like This</h2>
             <div className="flex gap-4 overflow-x-auto pb-2">
               {suggestedItems.map((sug) => {
-                const aspectClass =
-                  sug.sourceLibrary === 'tv' || sug.sourceLibrary === 'youtube'
-                    ? 'aspect-video'
-                    : 'aspect-[2/3]';
-                const widthClass =
-                  sug.sourceLibrary === 'tv' || sug.sourceLibrary === 'youtube' ? 'w-56' : 'w-40';
+                const sugWide = isTvEpisode(sug) || isYouTubeItem(sug);
+                const aspectClass = sugWide ? 'aspect-video' : 'aspect-[2/3]';
+                const widthClass = sugWide ? 'w-56' : 'w-40';
                 return (
                   <button
                     key={sug.id}
@@ -543,14 +557,25 @@ export const MediaDetailModal: React.FC<MediaDetailModalProps> = ({
                     onClick={() => onSelectSuggestion(sug)}
                     className={`group ${widthClass} shrink-0 text-left`}
                   >
-                    <div className="overflow-hidden rounded-xl border border-[#1E293B] bg-[#111622]">
+                    <div className="relative overflow-hidden rounded-xl border border-[#1E293B] bg-[#111622]">
                       <MediaArtwork
-                        src={sug.artworkUrl}
+                        src={sugWide ? sug.backdropUrl || sug.artworkUrl : sug.artworkUrl}
                         alt={sug.title}
                         kind={sug.kind}
                         aspectClass={aspectClass}
                         className="transition-transform duration-300 group-hover:scale-105"
                       />
+                      {sugWide && sug.logoUrl && (
+                        <>
+                          <div className="pointer-events-none absolute inset-x-0 bottom-0 h-1/2 bg-gradient-to-t from-black/80 to-transparent" />
+                          <img
+                            src={sug.logoUrl}
+                            alt=""
+                            referrerPolicy="no-referrer"
+                            className="pointer-events-none absolute bottom-2 left-2.5 max-h-8 max-w-[70%] object-contain drop-shadow-lg"
+                          />
+                        </>
+                      )}
                     </div>
                     <p className="mt-2 truncate text-sm font-medium text-[#F1F5F9] group-hover:text-white">
                       {sug.title}

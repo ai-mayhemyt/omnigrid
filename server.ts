@@ -330,7 +330,7 @@ function probeIcyStream(
 
 async function startServer() {
   const app = express();
-  app.use(express.json({ limit: '2mb' }));
+  app.use(express.json({ limit: '15mb' }));
 
   // Live ICY radio metadata + artwork resolver (mirrors MediaGrabber v2.3 RadioNowPlaying spec)
   app.get('/api/radio/now-playing', async (req: Request, res: Response) => {
@@ -957,63 +957,142 @@ async function startServer() {
     res.json({ programs: parseXmltvText(xml) });
   });
 
-  // Live TV HLS / IPTV Stream Proxy (rewrites relative m3u8 segments & avoids mixed-content/CORS blocks)
+  const LIVE_TV_HEADERS = {
+    'User-Agent':
+      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+    Accept: '*/*',
+  };
+
+  function rewriteLiveTvM3u8(text: string, baseUrl: string): string {
+    return text
+      .split(/\r?\n/)
+      .map((line) => {
+        const trimmed = line.trim();
+        if (!trimmed || trimmed.startsWith('#')) {
+          return line.replace(/URI="([^"]+)"/g, (_m, uri) => {
+            try {
+              const abs = new URL(uri, baseUrl).toString();
+              return `URI="/api/livetv/proxy?url=${encodeURIComponent(abs)}"`;
+            } catch {
+              return `URI="${uri}"`;
+            }
+          });
+        }
+        try {
+          const abs = new URL(trimmed, baseUrl).toString();
+          return `/api/livetv/proxy?url=${encodeURIComponent(abs)}`;
+        } catch {
+          return line;
+        }
+      })
+      .join('\n');
+  }
+
+  // Live TV HLS / IPTV Stream Proxy (streams raw TS without buffering, sniffs mislabeled m3u8 playlists, rewrites relative URLs)
   app.get('/api/livetv/proxy', async (req: Request, res: Response) => {
     const target = String(req.query.url || '').trim();
     if (!target || !isValidHttpUrl(target)) {
       res.status(400).json({ error: 'Valid stream url required' });
       return;
     }
+
+    const controller = new AbortController();
+    req.on('close', () => controller.abort());
+
     try {
       const upstream = await fetch(target, {
-        headers: { 'User-Agent': 'OmniGrid/3.0' },
+        headers: LIVE_TV_HEADERS,
+        redirect: 'follow',
+        signal: controller.signal,
       });
-      if (!upstream.ok) {
-        res.status(upstream.status).end();
+      if (!upstream.ok || !upstream.body) {
+        res.status(upstream.ok ? 502 : upstream.status).end();
         return;
       }
-      const contentType = upstream.headers.get('content-type') || 'application/octet-stream';
-      const isPlaylist =
-        target.toLowerCase().includes('.m3u8') ||
+
+      const contentType = (upstream.headers.get('content-type') || 'application/octet-stream').toLowerCase();
+      const base = upstream.url || target;
+      const lowerUrl = base.toLowerCase();
+      const isExplicitPlaylist =
+        lowerUrl.includes('.m3u8') ||
+        lowerUrl.includes('.m3u') ||
         contentType.includes('mpegurl') ||
         contentType.includes('x-mpegurl');
+      const isExplicitMediaSegment =
+        lowerUrl.includes('.ts') ||
+        lowerUrl.includes('.aac') ||
+        lowerUrl.includes('.m4s') ||
+        lowerUrl.includes('.mp4') ||
+        contentType.includes('mp2t') ||
+        contentType.startsWith('video/') ||
+        contentType.startsWith('audio/');
 
-      if (isPlaylist) {
+      if (isExplicitPlaylist) {
         const text = await upstream.text();
-        const base = upstream.url || target;
-        const rewritten = text
-          .split(/\r?\n/)
-          .map((line) => {
-            const trimmed = line.trim();
-            if (!trimmed || trimmed.startsWith('#')) {
-              // Rewrite URI="..." inside #EXT-X-KEY / #EXT-X-MAP if present
-              return line.replace(/URI="([^"]+)"/g, (_m, uri) => {
-                try {
-                  const abs = new URL(uri, base).toString();
-                  return `URI="/api/livetv/proxy?url=${encodeURIComponent(abs)}"`;
-                } catch {
-                  return `URI="${uri}"`;
-                }
-              });
-            }
-            try {
-              const abs = new URL(trimmed, base).toString();
-              return `/api/livetv/proxy?url=${encodeURIComponent(abs)}`;
-            } catch {
-              return line;
-            }
-          })
-          .join('\n');
         res.setHeader('Content-Type', 'application/vnd.apple.mpegurl');
         res.setHeader('Cache-Control', 'no-store');
-        res.send(rewritten);
+        res.send(rewriteLiveTvM3u8(text, base));
+        return;
+      }
+
+      if (isExplicitMediaSegment) {
+        res.setHeader('Content-Type', contentType);
+        res.setHeader('Cache-Control', 'no-store');
+        const nodeStream = Readable.fromWeb(
+          upstream.body as unknown as import('stream/web').ReadableStream
+        );
+        nodeStream.on('error', () => {
+          if (!res.headersSent) res.status(502).end();
+          else res.end();
+        });
+        nodeStream.pipe(res);
+        return;
+      }
+
+      // Sniff first chunk for mislabeled #EXTM3U playlists (e.g. text/plain or octet-stream) without hanging on continuous TS feeds
+      const reader = upstream.body.getReader();
+      const first = await reader.read();
+      if (first.done) {
+        res.end();
+        return;
+      }
+
+      const firstChunk = Buffer.from(first.value);
+      const headText = firstChunk.toString('utf8', 0, Math.min(firstChunk.length, 64)).trimStart();
+      if (headText.startsWith('#EXTM3U')) {
+        const chunks: Buffer[] = [firstChunk];
+        let totalBytes = firstChunk.length;
+        while (totalBytes < 2 * 1024 * 1024) {
+          const next = await reader.read();
+          if (next.done) break;
+          const buf = Buffer.from(next.value);
+          chunks.push(buf);
+          totalBytes += buf.length;
+        }
+        const fullText = Buffer.concat(chunks).toString('utf8');
+        res.setHeader('Content-Type', 'application/vnd.apple.mpegurl');
+        res.setHeader('Cache-Control', 'no-store');
+        res.send(rewriteLiveTvM3u8(fullText, base));
         return;
       }
 
       res.setHeader('Content-Type', contentType);
       res.setHeader('Cache-Control', 'no-store');
-      const buf = Buffer.from(await upstream.arrayBuffer());
-      res.send(buf);
+      res.write(firstChunk);
+      const pump = async () => {
+        try {
+          while (true) {
+            const next = await reader.read();
+            if (next.done) break;
+            if (!res.writableEnded) res.write(Buffer.from(next.value));
+          }
+        } catch {
+          // Upstream closed or client disconnected
+        } finally {
+          if (!res.writableEnded) res.end();
+        }
+      };
+      void pump();
     } catch {
       if (!res.headersSent) res.status(502).end();
     }
@@ -1047,10 +1126,23 @@ async function startServer() {
     endpointUrl?: string;
   }
 
+  interface ServerRadioStation {
+    id: string;
+    name: string;
+    url: string;
+    favicon?: string;
+    country?: string;
+    tags?: string;
+    bitrate?: number;
+    codec?: string;
+    isCustom?: boolean;
+  }
+
   interface ServerDirectoryConfig {
     moviesDir: string;
     tvDir: string;
     youtubeDir: string;
+    galleryDir?: string;
     musicDir: string;
     comicsDir: string;
     booksDir: string;
@@ -1058,6 +1150,7 @@ async function startServer() {
     moviesDirs?: string[];
     tvDirs?: string[];
     youtubeDirs?: string[];
+    galleryDirs?: string[];
     musicDirs?: string[];
     comicsDirs?: string[];
     booksDirs?: string[];
@@ -1068,6 +1161,9 @@ async function startServer() {
     bridgeToken?: string;
     transcoding?: TranscodingConfig;
     plugins?: PluginConfig[];
+    radioStations?: ServerRadioStation[];
+    hiddenRadioIds?: string[];
+    radioOverrides?: Record<string, Partial<ServerRadioStation>>;
   }
 
   interface MetadataRecord {
@@ -1120,9 +1216,14 @@ async function startServer() {
     posterUrl?: string;
     backdropUrl?: string;
     logoUrl?: string;
+    manualPoster?: boolean;
+    manualBackdrop?: boolean;
+    manualLogo?: boolean;
     subtitlePath?: string;
     lyricsPath?: string;
     extension: string;
+    isShort?: boolean;
+    mediaType?: 'video' | 'image';
   }
 
   const DEFAULT_TRANSCODING_CONFIG: TranscodingConfig = {
@@ -1198,11 +1299,23 @@ async function startServer() {
       version: '3.0.0',
       author: 'OmniGrid Core',
       category: 'metadata',
-      description: 'High-resolution cinema posters, backdrops, cast, and ratings (optional TMDB API Key).',
+      description: 'High-resolution cinema posters, backdrops, transparent logos, cast & ratings (optional TMDB API Key).',
       enabled: true,
       builtIn: true,
       supports: ['movies', 'tv'],
       apiKey: (process.env.TMDB_API_KEY || '').trim(),
+    },
+    {
+      id: 'fanart-tv',
+      name: 'Fanart.tv HD Logos & Backdrops',
+      version: '3.0.0',
+      author: 'OmniGrid Core',
+      category: 'metadata',
+      description: 'Transparent HD movie/TV clearlogos and wide landscape fanart backdrops (optional Fanart.tv API Key).',
+      enabled: true,
+      builtIn: true,
+      supports: ['movies', 'tv', 'music'],
+      apiKey: (process.env.FANART_API_KEY || '').trim(),
     },
     {
       id: 'omdb-ratings',
@@ -1443,6 +1556,7 @@ async function startServer() {
     const moviesDirs = normalizeDirList(process.env.OMNIGRID_MOVIES_DIR);
     const tvDirs = normalizeDirList(process.env.OMNIGRID_TV_DIR);
     const youtubeDirs = normalizeDirList(process.env.OMNIGRID_YOUTUBE_DIR);
+    const galleryDirs = normalizeDirList(process.env.OMNIGRID_GALLERY_DIR);
     const musicDirs = normalizeDirList(process.env.OMNIGRID_MUSIC_DIR);
     const comicsDirs = normalizeDirList(process.env.OMNIGRID_COMICS_DIR);
     const booksDirs = normalizeDirList(process.env.OMNIGRID_BOOKS_DIR);
@@ -1451,6 +1565,7 @@ async function startServer() {
       moviesDir: moviesDirs[0] || '',
       tvDir: tvDirs[0] || '',
       youtubeDir: youtubeDirs[0] || '',
+      galleryDir: galleryDirs[0] || '',
       musicDir: musicDirs[0] || '',
       comicsDir: comicsDirs[0] || '',
       booksDir: booksDirs[0] || '',
@@ -1458,6 +1573,7 @@ async function startServer() {
       moviesDirs,
       tvDirs,
       youtubeDirs,
+      galleryDirs,
       musicDirs,
       comicsDirs,
       booksDirs,
@@ -1468,6 +1584,9 @@ async function startServer() {
       bridgeToken: (process.env.MEDIAGRABBER_TOKEN || '').trim(),
       transcoding: { ...DEFAULT_TRANSCODING_CONFIG },
       plugins: mergePluginsWithDefaults(),
+      radioStations: [],
+      hiddenRadioIds: [],
+      radioOverrides: {},
     };
   }
 
@@ -1505,6 +1624,7 @@ async function startServer() {
     const moviesDirs = resolveDirs('moviesDir', 'moviesDirs');
     const tvDirs = resolveDirs('tvDir', 'tvDirs');
     const youtubeDirs = resolveDirs('youtubeDir', 'youtubeDirs');
+    const galleryDirs = resolveDirs('galleryDir', 'galleryDirs');
     const musicDirs = resolveDirs('musicDir', 'musicDirs');
     const comicsDirs = resolveDirs('comicsDir', 'comicsDirs');
     const booksDirs = resolveDirs('booksDir', 'booksDirs');
@@ -1514,6 +1634,7 @@ async function startServer() {
       moviesDir: moviesDirs[0] || '',
       tvDir: tvDirs[0] || '',
       youtubeDir: youtubeDirs[0] || '',
+      galleryDir: galleryDirs[0] || '',
       musicDir: musicDirs[0] || '',
       comicsDir: comicsDirs[0] || '',
       booksDir: booksDirs[0] || '',
@@ -1521,6 +1642,7 @@ async function startServer() {
       moviesDirs,
       tvDirs,
       youtubeDirs,
+      galleryDirs,
       musicDirs,
       comicsDirs,
       booksDirs,
@@ -1546,6 +1668,12 @@ async function startServer() {
         ...(parsed.transcoding || {}),
       },
       plugins: mergePluginsWithDefaults(parsed.plugins),
+      radioStations: Array.isArray(parsed.radioStations) ? parsed.radioStations : [],
+      hiddenRadioIds: Array.isArray(parsed.hiddenRadioIds) ? parsed.hiddenRadioIds : [],
+      radioOverrides:
+        parsed.radioOverrides && typeof parsed.radioOverrides === 'object'
+          ? parsed.radioOverrides
+          : {},
     };
   }
 
@@ -1554,8 +1682,24 @@ async function startServer() {
     const pickStr = (incoming: unknown, fallback: string) =>
       incoming !== undefined ? String(incoming).trim() : fallback;
     const pickDirs = (
-      singleKey: 'moviesDir' | 'tvDir' | 'youtubeDir' | 'musicDir' | 'comicsDir' | 'booksDir' | 'audiobooksDir',
-      multiKey: 'moviesDirs' | 'tvDirs' | 'youtubeDirs' | 'musicDirs' | 'comicsDirs' | 'booksDirs' | 'audiobooksDirs'
+      singleKey:
+        | 'moviesDir'
+        | 'tvDir'
+        | 'youtubeDir'
+        | 'galleryDir'
+        | 'musicDir'
+        | 'comicsDir'
+        | 'booksDir'
+        | 'audiobooksDir',
+      multiKey:
+        | 'moviesDirs'
+        | 'tvDirs'
+        | 'youtubeDirs'
+        | 'galleryDirs'
+        | 'musicDirs'
+        | 'comicsDirs'
+        | 'booksDirs'
+        | 'audiobooksDirs'
     ): string[] => {
       if (next[multiKey] !== undefined) {
         return normalizeDirList(undefined, next[multiKey]);
@@ -1571,6 +1715,7 @@ async function startServer() {
     const moviesDirs = pickDirs('moviesDir', 'moviesDirs');
     const tvDirs = pickDirs('tvDir', 'tvDirs');
     const youtubeDirs = pickDirs('youtubeDir', 'youtubeDirs');
+    const galleryDirs = pickDirs('galleryDir', 'galleryDirs');
     const musicDirs = pickDirs('musicDir', 'musicDirs');
     const comicsDirs = pickDirs('comicsDir', 'comicsDirs');
     const booksDirs = pickDirs('booksDir', 'booksDirs');
@@ -1580,6 +1725,7 @@ async function startServer() {
       moviesDir: moviesDirs[0] || '',
       tvDir: tvDirs[0] || '',
       youtubeDir: youtubeDirs[0] || '',
+      galleryDir: galleryDirs[0] || '',
       musicDir: musicDirs[0] || '',
       comicsDir: comicsDirs[0] || '',
       booksDir: booksDirs[0] || '',
@@ -1587,6 +1733,7 @@ async function startServer() {
       moviesDirs,
       tvDirs,
       youtubeDirs,
+      galleryDirs,
       musicDirs,
       comicsDirs,
       booksDirs,
@@ -1605,6 +1752,12 @@ async function startServer() {
       plugins: next.plugins
         ? mergePluginsWithDefaults(next.plugins, current.plugins)
         : current.plugins,
+      radioStations:
+        next.radioStations !== undefined ? next.radioStations : current.radioStations || [],
+      hiddenRadioIds:
+        next.hiddenRadioIds !== undefined ? next.hiddenRadioIds : current.hiddenRadioIds || [],
+      radioOverrides:
+        next.radioOverrides !== undefined ? next.radioOverrides : current.radioOverrides || {},
     };
     writeJsonAtomic(CONFIG_FILE_PATH, merged, CONFIG_BACKUP_PATH);
     return merged;
@@ -1699,6 +1852,45 @@ async function startServer() {
     }
     const { cleanTitle, year } = parseTitleAndYear(params.title);
     return `${params.libraryKey || params.kind}::${cleanTitle.toLowerCase()}::${year || params.year || ''}`;
+  }
+
+  async function lookupFanartTv(
+    mediaType: 'movies' | 'tv',
+    tmdbId: number | string,
+    config: ServerDirectoryConfig
+  ): Promise<{ logoUrl?: string; backdropUrl?: string }> {
+    const fanartPlugin = isPluginEnabled(config, 'fanart-tv');
+    if (!fanartPlugin?.apiKey || !tmdbId) return {};
+    try {
+      const endpoint =
+        mediaType === 'movies'
+          ? `https://webservice.fanart.tv/v3/movies/${encodeURIComponent(String(tmdbId))}?api_key=${encodeURIComponent(fanartPlugin.apiKey)}`
+          : `https://webservice.fanart.tv/v3/tv/${encodeURIComponent(String(tmdbId))}?api_key=${encodeURIComponent(fanartPlugin.apiKey)}`;
+      const res = await fetch(endpoint, { signal: AbortSignal.timeout(4500) });
+      if (!res.ok) return {};
+      const data = (await res.json()) as {
+        hdmovielogo?: Array<{ url?: string; lang?: string }>;
+        movielogo?: Array<{ url?: string; lang?: string }>;
+        hdtvlogo?: Array<{ url?: string; lang?: string }>;
+        clearlogo?: Array<{ url?: string; lang?: string }>;
+        moviebackground?: Array<{ url?: string }>;
+        showbackground?: Array<{ url?: string }>;
+      };
+      const logos =
+        data.hdmovielogo ||
+        data.hdtvlogo ||
+        data.clearlogo ||
+        data.movielogo ||
+        [];
+      const enLogo = logos.find((l) => l.lang === 'en') || logos[0];
+      const bgs = data.moviebackground || data.showbackground || [];
+      return {
+        logoUrl: enLogo?.url,
+        backdropUrl: bgs[0]?.url,
+      };
+    } catch {
+      return {};
+    }
   }
 
   async function resolveOnlineMetadata(
@@ -1912,6 +2104,12 @@ async function startServer() {
                   }
                 }
 
+                if ((!logoUrl || !bestBackdrop) && hit.id) {
+                  const fanart = await lookupFanartTv('tv', hit.id, config);
+                  if (!logoUrl && fanart.logoUrl) logoUrl = fanart.logoUrl;
+                  if (!bestBackdrop && fanart.backdropUrl) bestBackdrop = fanart.backdropUrl;
+                }
+
                 const record: MetadataRecord = {
                   cacheKey: params.cacheKey,
                   title: params.title,
@@ -2117,6 +2315,12 @@ async function startServer() {
                   } catch {
                     // Keep search hit data
                   }
+                }
+
+                if ((!logoUrl || !bestBackdrop) && hit.id) {
+                  const fanart = await lookupFanartTv('movies', hit.id, config);
+                  if (!logoUrl && fanart.logoUrl) logoUrl = fanart.logoUrl;
+                  if (!bestBackdrop && fanart.backdropUrl) bestBackdrop = fanart.backdropUrl;
                 }
 
                 const record: MetadataRecord = {
@@ -2431,6 +2635,8 @@ async function startServer() {
   const BOOK_EXTS = new Set(['.epub', '.pdf', '.mobi', '.azw3', '.cbz', '.cbr']);
   const AUDIOBOOK_EXTS = new Set(['.m4b', '.mp3', '.m4a', '.opus', '.ogg']);
   const IMAGE_EXTS = ['.jpg', '.jpeg', '.png', '.webp'];
+  const GALLERY_IMAGE_EXTS = new Set(['.jpg', '.jpeg', '.png', '.webp', '.gif']);
+  const GALLERY_EXTS = new Set([...VIDEO_EXTS, ...GALLERY_IMAGE_EXTS]);
   const SKIP_DIRS = new Set([
     'node_modules',
     '.git',
@@ -2542,7 +2748,7 @@ async function startServer() {
 
   async function scanDirectoryLibrary(
     rootDir: string,
-    libraryKey: 'movies' | 'tv' | 'youtube' | 'music' | 'comics' | 'books' | 'audiobooks',
+    libraryKey: 'movies' | 'tv' | 'youtube' | 'gallery' | 'music' | 'comics' | 'books' | 'audiobooks',
     allowedExts: Set<string>,
     kind: 'cinema' | 'music' | 'book' | 'audiobook',
     config: ServerDirectoryConfig
@@ -2566,6 +2772,8 @@ async function startServer() {
       cast?: string[];
       genres?: string[];
       rating?: string;
+      isShort?: boolean;
+      mediaType?: 'video' | 'image';
       streamUrl: string;
       downloadUrl: string;
       artworkUrl?: string;
@@ -2635,16 +2843,32 @@ async function startServer() {
         const baseName = entry.name.slice(0, entry.name.length - ext.length);
         const relFromRoot = path.relative(resolvedRoot, fullPath).replace(/\\/g, '/');
         const relativePath =
-          libraryKey === 'youtube' ? `${rootFolderName}/${relFromRoot}` : relFromRoot;
+          libraryKey === 'youtube' || libraryKey === 'gallery'
+            ? `${rootFolderName}/${relFromRoot}`
+            : relFromRoot;
         const relParts = relFromRoot.split('/').filter(Boolean);
         const parentFolder = relParts.length > 1 ? relParts[relParts.length - 2] : undefined;
         const grandparentFolder = relParts.length > 2 ? relParts[relParts.length - 3] : undefined;
 
         const id = makeServerFileId(fullPath, libraryKey);
-        const artworkPath = findSidecarArtwork(currentDir, baseName);
-        const backdropPath = kind === 'cinema' ? findSidecarBackdrop(currentDir, baseName) : undefined;
-        const logoPath = kind === 'cinema' ? findSidecarLogo(currentDir, baseName) : undefined;
-        const subtitlePath = kind === 'cinema' ? findSidecarSubtitle(currentDir, baseName) : undefined;
+        const isGalleryImage = libraryKey === 'gallery' && GALLERY_IMAGE_EXTS.has(ext);
+        const mediaType: 'video' | 'image' | undefined =
+          libraryKey === 'gallery' ? (isGalleryImage ? 'image' : 'video') : undefined;
+        const artworkPath = isGalleryImage
+          ? fullPath
+          : findSidecarArtwork(currentDir, baseName);
+        const backdropPath =
+          kind === 'cinema' && !isGalleryImage
+            ? findSidecarBackdrop(currentDir, baseName)
+            : undefined;
+        const logoPath =
+          kind === 'cinema' && !isGalleryImage
+            ? findSidecarLogo(currentDir, baseName)
+            : undefined;
+        const subtitlePath =
+          kind === 'cinema' && !isGalleryImage
+            ? findSidecarSubtitle(currentDir, baseName)
+            : undefined;
         const lyricsPath = kind === 'music' ? findSidecarLyrics(currentDir, baseName) : undefined;
 
         let title = baseName;
@@ -2694,7 +2918,7 @@ async function startServer() {
               if (title === baseName) title = parsedTrack.trackTitle;
             }
           }
-        } else if (libraryKey === 'youtube') {
+        } else if (libraryKey === 'youtube' || libraryKey === 'gallery') {
           artist = parentFolder;
         } else if (kind === 'cinema') {
           const parsed = parseTitleAndYear(baseName);
@@ -2720,8 +2944,20 @@ async function startServer() {
           year,
           relativePath,
         });
-        const cachedMeta = metadataCache.get(cacheKey);
-        if (cachedMeta) {
+        const idOverride = metadataCache.get(`id::${id}`);
+        const cachedMeta = idOverride || metadataCache.get(cacheKey);
+        if (idOverride) {
+          if (idOverride.title) title = idOverride.title;
+          if (idOverride.artist !== undefined) artist = idOverride.artist || undefined;
+          if (idOverride.album !== undefined) album = idOverride.album || undefined;
+          if (idOverride.year !== undefined) year = idOverride.year || undefined;
+          if (idOverride.overview !== undefined) overview = idOverride.overview || undefined;
+          if (idOverride.tagline !== undefined) tagline = idOverride.tagline || undefined;
+          if (idOverride.runtimeMin !== undefined) runtimeMin = idOverride.runtimeMin;
+          if (idOverride.cast !== undefined) cast = idOverride.cast;
+          if (idOverride.genres !== undefined) genres = idOverride.genres;
+          if (idOverride.rating !== undefined) rating = idOverride.rating || undefined;
+        } else if (cachedMeta) {
           if (!artist && cachedMeta.artist) artist = cachedMeta.artist;
           if ((!album || album === 'Single') && cachedMeta.album) album = cachedMeta.album;
           if (!year && cachedMeta.year) year = cachedMeta.year;
@@ -2736,6 +2972,18 @@ async function startServer() {
         const posterUrl = cachedMeta?.posterUrl;
         const backdropUrl = cachedMeta?.backdropUrl;
         const logoUrl = cachedMeta?.logoUrl;
+        const manualPoster = Boolean(idOverride?.posterUrl);
+        const manualBackdrop = Boolean(idOverride?.backdropUrl);
+        const manualLogo = Boolean(idOverride?.logoUrl);
+
+        const hayLower = `${title} ${entry.name} ${relativePath}`.toLowerCase();
+        const isShort =
+          (libraryKey === 'gallery' && !isGalleryImage) ||
+          hayLower.includes('#short') ||
+          hayLower.includes('/shorts/') ||
+          hayLower.includes('/tiktok/') ||
+          hayLower.includes('tiktok') ||
+          hayLower.includes('reels');
 
         serverFileIndex.set(id, {
           id,
@@ -2758,22 +3006,28 @@ async function startServer() {
           posterUrl,
           backdropUrl,
           logoUrl,
+          manualPoster,
+          manualBackdrop,
+          manualLogo,
           subtitlePath,
           lyricsPath,
           extension: ext,
+          isShort,
+          mediaType,
         });
 
+        const stamp = cachedMeta?.updatedAt ? `&v=${cachedMeta.updatedAt}` : '';
         const resolvedArtworkUrl =
           artworkPath || hasEmbeddedCover || posterUrl
-            ? `/api/server/artwork?id=${encodeURIComponent(id)}`
+            ? `/api/server/artwork?id=${encodeURIComponent(id)}${stamp}`
             : undefined;
         const resolvedBackdropUrl =
           backdropPath || backdropUrl
-            ? `/api/server/artwork?id=${encodeURIComponent(id)}&variant=backdrop`
+            ? `/api/server/artwork?id=${encodeURIComponent(id)}&variant=backdrop${stamp}`
             : undefined;
         const resolvedLogoUrl =
           logoPath || logoUrl
-            ? `/api/server/artwork?id=${encodeURIComponent(id)}&variant=logo`
+            ? `/api/server/artwork?id=${encodeURIComponent(id)}&variant=logo${stamp}`
             : undefined;
 
         items.push({
@@ -2795,6 +3049,8 @@ async function startServer() {
           cast,
           genres,
           rating,
+          isShort,
+          mediaType,
           streamUrl: `/api/server/stream?id=${encodeURIComponent(id)}`,
           downloadUrl: `/api/server/stream?id=${encodeURIComponent(id)}&download=1`,
           artworkUrl: resolvedArtworkUrl,
@@ -2822,7 +3078,7 @@ async function startServer() {
 
   async function scanMultipleDirectoriesLibrary(
     dirs: string[],
-    libraryKey: 'movies' | 'tv' | 'youtube' | 'music' | 'comics' | 'books' | 'audiobooks',
+    libraryKey: 'movies' | 'tv' | 'youtube' | 'gallery' | 'music' | 'comics' | 'books' | 'audiobooks',
     allowedExts: Set<string>,
     kind: 'cinema' | 'music' | 'book' | 'audiobook',
     config: ServerDirectoryConfig
@@ -2857,20 +3113,23 @@ async function startServer() {
       multi?: string[]
     ) => (multi && multi.length > 0 ? multi : normalizeDirList(single));
 
-    const [moviesRes, tvRes, ytRes, musicRes, comicsRes, booksRes, audioRes] = await Promise.all([
-      scanMultipleDirectoriesLibrary(getDirs(config.moviesDir, config.moviesDirs), 'movies', VIDEO_EXTS, 'cinema', config),
-      scanMultipleDirectoriesLibrary(getDirs(config.tvDir, config.tvDirs), 'tv', VIDEO_EXTS, 'cinema', config),
-      scanMultipleDirectoriesLibrary(getDirs(config.youtubeDir, config.youtubeDirs), 'youtube', VIDEO_EXTS, 'cinema', config),
-      scanMultipleDirectoriesLibrary(getDirs(config.musicDir, config.musicDirs), 'music', AUDIO_EXTS, 'music', config),
-      scanMultipleDirectoriesLibrary(getDirs(config.comicsDir, config.comicsDirs), 'comics', COMIC_EXTS, 'book', config),
-      scanMultipleDirectoriesLibrary(getDirs(config.booksDir, config.booksDirs), 'books', BOOK_EXTS, 'book', config),
-      scanMultipleDirectoriesLibrary(getDirs(config.audiobooksDir, config.audiobooksDirs), 'audiobooks', AUDIOBOOK_EXTS, 'audiobook', config),
-    ]);
+    const [moviesRes, tvRes, ytRes, galleryRes, musicRes, comicsRes, booksRes, audioRes] =
+      await Promise.all([
+        scanMultipleDirectoriesLibrary(getDirs(config.moviesDir, config.moviesDirs), 'movies', VIDEO_EXTS, 'cinema', config),
+        scanMultipleDirectoriesLibrary(getDirs(config.tvDir, config.tvDirs), 'tv', VIDEO_EXTS, 'cinema', config),
+        scanMultipleDirectoriesLibrary(getDirs(config.youtubeDir, config.youtubeDirs), 'youtube', VIDEO_EXTS, 'cinema', config),
+        scanMultipleDirectoriesLibrary(getDirs(config.galleryDir || '', config.galleryDirs), 'gallery', GALLERY_EXTS, 'cinema', config),
+        scanMultipleDirectoriesLibrary(getDirs(config.musicDir, config.musicDirs), 'music', AUDIO_EXTS, 'music', config),
+        scanMultipleDirectoriesLibrary(getDirs(config.comicsDir, config.comicsDirs), 'comics', COMIC_EXTS, 'book', config),
+        scanMultipleDirectoriesLibrary(getDirs(config.booksDir, config.booksDirs), 'books', BOOK_EXTS, 'book', config),
+        scanMultipleDirectoriesLibrary(getDirs(config.audiobooksDir, config.audiobooksDirs), 'audiobooks', AUDIOBOOK_EXTS, 'audiobook', config),
+      ]);
 
     const errors: Record<string, string> = {};
     if (moviesRes.error) errors.moviesDir = moviesRes.error;
     if (tvRes.error) errors.tvDir = tvRes.error;
     if (ytRes.error) errors.youtubeDir = ytRes.error;
+    if (galleryRes.error) errors.galleryDir = galleryRes.error;
     if (musicRes.error) errors.musicDir = musicRes.error;
     if (comicsRes.error) errors.comicsDir = comicsRes.error;
     if (booksRes.error) errors.booksDir = booksRes.error;
@@ -2906,6 +3165,7 @@ async function startServer() {
       movies: stripInternal(moviesRes.items),
       tvShows: stripInternal(tvRes.items),
       youtube: stripInternal(ytRes.items),
+      gallery: stripInternal(galleryRes.items),
       music: stripInternal(musicRes.items),
       comics: stripInternal(comicsRes.items),
       books: stripInternal(booksRes.items),
@@ -2914,6 +3174,7 @@ async function startServer() {
         movies: moviesRes.items.length,
         tvShows: tvRes.items.length,
         youtube: ytRes.items.length,
+        gallery: galleryRes.items.length,
         music: musicRes.items.length,
         comics: comicsRes.items.length,
         books: booksRes.items.length,
@@ -3045,6 +3306,88 @@ async function startServer() {
     }
   });
 
+  // MediaGrabber Gallery Bridge Endpoint (fetches Gallery photos/videos/Shorts/TikToks from MediaGrabber)
+  app.get('/api/bridge/gallery', async (req: Request, res: Response) => {
+    const config = loadServerConfig();
+    const baseBridge = (
+      String(req.query.server || '') ||
+      config.bridgeUrl ||
+      ''
+    )
+      .trim()
+      .replace(/\/+$/, '');
+    const token = (String(req.query.token || '') || config.bridgeToken || '').trim();
+
+    if (!baseBridge || !isValidHttpUrl(baseBridge)) {
+      res.json({ items: [] });
+      return;
+    }
+
+    const headers: Record<string, string> = {};
+    if (token) headers.Authorization = `Bearer ${token}`;
+
+    const candidatePaths = [
+      '/api/omnigrid/gallery',
+      '/api/omnigrid/catalog?library=gallery&limit=250',
+      '/api/gallery',
+    ];
+
+    for (const p of candidatePaths) {
+      try {
+        const upstream = await fetch(`${baseBridge}${p}`, {
+          headers,
+          signal: AbortSignal.timeout(5000),
+        });
+        if (!upstream.ok) continue;
+        const data = (await upstream.json()) as {
+          items?: Array<Record<string, unknown>>;
+          gallery?: Array<Record<string, unknown>>;
+          cinema?: Array<Record<string, unknown>>;
+          files?: Array<Record<string, unknown>>;
+        };
+        const rawList = data.items || data.gallery || data.cinema || data.files || [];
+        if (!Array.isArray(rawList) || rawList.length === 0) continue;
+
+        const normalized = rawList.map((raw, idx) => {
+          const filename = String(raw.filename || raw.name || `gallery_${idx}`);
+          const ext = (
+            String(raw.extension || path.extname(filename) || '.mp4')
+          ).toLowerCase();
+          const isImg = GALLERY_IMAGE_EXTS.has(ext) || raw.mediaType === 'image';
+          const streamPath = String(raw.streamUrl || raw.url || raw.path || '');
+          const artworkPath = raw.artworkUrl
+            ? String(raw.artworkUrl)
+            : isImg
+              ? streamPath
+              : undefined;
+          return {
+            id: String(raw.id || `mg_gal_${idx}_${filename}`),
+            kind: 'cinema' as const,
+            sourceLibrary: 'gallery',
+            filename,
+            extension: ext,
+            relativePath: String(raw.relativePath || `Gallery/${filename}`),
+            sizeBytes: Number(raw.sizeBytes || raw.size || 0),
+            modifiedAt: String(raw.modifiedAt || new Date().toISOString()),
+            title: String(raw.title || filename.replace(/\.[^/.]+$/, '')),
+            artist: raw.artist ? String(raw.artist) : 'MediaGrabber Gallery',
+            streamUrl: streamPath,
+            downloadUrl: raw.downloadUrl ? String(raw.downloadUrl) : streamPath,
+            artworkUrl: artworkPath,
+            isShort: !isImg,
+            mediaType: isImg ? ('image' as const) : ('video' as const),
+          };
+        });
+        res.json({ items: normalized });
+        return;
+      } catch {
+        // Try next candidate path
+      }
+    }
+
+    res.json({ items: [] });
+  });
+
   app.get('/api/server/config', (_req: Request, res: Response) => {
     const full = loadServerConfig();
     res.json({
@@ -3065,6 +3408,7 @@ async function startServer() {
       | 'moviesDir'
       | 'tvDir'
       | 'youtubeDir'
+      | 'galleryDir'
       | 'musicDir'
       | 'comicsDir'
       | 'booksDir'
@@ -3076,6 +3420,7 @@ async function startServer() {
       'moviesDir',
       'tvDir',
       'youtubeDir',
+      'galleryDir',
       'musicDir',
       'comicsDir',
       'booksDir',
@@ -3093,6 +3438,7 @@ async function startServer() {
       | 'moviesDirs'
       | 'tvDirs'
       | 'youtubeDirs'
+      | 'galleryDirs'
       | 'musicDirs'
       | 'comicsDirs'
       | 'booksDirs'
@@ -3101,6 +3447,7 @@ async function startServer() {
       'moviesDirs',
       'tvDirs',
       'youtubeDirs',
+      'galleryDirs',
       'musicDirs',
       'comicsDirs',
       'booksDirs',
@@ -3862,6 +4209,231 @@ async function startServer() {
     fs.createReadStream(segPath).pipe(res);
   });
 
+  // Live TV FFmpeg HLS Relay (handles raw MPEG-TS, AC3 audio, iPadOS Safari & tricky IPTV feeds)
+  app.get('/api/livetv/hls/playlist.m3u8', async (req: Request, res: Response) => {
+    const targetUrl = String(req.query.url || '').trim();
+    if (!targetUrl || !isValidHttpUrl(targetUrl)) {
+      res.status(400).json({ error: 'Valid stream url is required.' });
+      return;
+    }
+
+    const config = loadServerConfig();
+    const tc = config.transcoding || DEFAULT_TRANSCODING_CONFIG;
+    const ffmpeg = await resolveBinaryPath(tc.ffmpegPath || '', 'ffmpeg');
+    if (!ffmpeg.path) {
+      res.status(503).json({ error: 'FFmpeg binary is not installed or configured.' });
+      return;
+    }
+
+    const sessionKey = crypto
+      .createHash('sha1')
+      .update(`livetv::${targetUrl}`)
+      .digest('hex')
+      .slice(0, 16);
+    const jobKey = `ltv_${sessionKey}`;
+    const jobDir = path.join(HLS_ROOT_DIR, jobKey);
+    const playlistPath = path.join(jobDir, 'index.m3u8');
+
+    let job = hlsJobs.get(jobKey);
+    if (!job) {
+      fs.mkdirSync(jobDir, { recursive: true });
+      const segPattern = path.join(jobDir, 'seg_%04d.ts');
+      const sessionId = `hls_${jobKey}`;
+
+      const launchLive = (copyVideo: boolean) => {
+        const args: string[] = [
+          '-hide_banner',
+          '-loglevel',
+          'error',
+          '-headers',
+          `User-Agent: ${LIVE_TV_HEADERS['User-Agent']}\r\n`,
+          '-reconnect',
+          '1',
+          '-reconnect_streamed',
+          '1',
+          '-reconnect_delay_max',
+          '5',
+          '-fflags',
+          '+genpts',
+          '-analyzeduration',
+          '8M',
+          '-probesize',
+          '8M',
+          '-i',
+          targetUrl,
+          '-map',
+          '0:v:0?',
+          '-map',
+          '0:a:0?',
+          '-sn',
+          '-max_muxing_queue_size',
+          '2048',
+        ];
+        if (copyVideo) {
+          args.push('-c:v', 'copy');
+        } else {
+          args.push('-c:v', 'libx264', '-preset', 'ultrafast', '-tune', 'zerolatency', '-pix_fmt', 'yuv420p');
+        }
+        args.push(
+          '-c:a',
+          'aac',
+          '-ac',
+          '2',
+          '-b:a',
+          '192k',
+          '-f',
+          'hls',
+          '-hls_time',
+          '2',
+          '-hls_list_size',
+          '8',
+          '-hls_flags',
+          'delete_segments+append_list',
+          '-hls_segment_filename',
+          segPattern,
+          playlistPath
+        );
+        return spawn(ffmpeg.path!, args, { shell: false });
+      };
+
+      const proc = launchLive(true);
+      const currentJob = {
+        dir: jobDir,
+        proc,
+        lastAccess: Date.now(),
+        sessionId,
+        readyPromise: undefined as Promise<boolean> | undefined,
+      };
+
+      activeStreamSessions.set(sessionId, {
+        id: sessionId,
+        title: `Live TV (${new URL(targetUrl).hostname})`,
+        mode: 'Transcode',
+        quality: 'Live HLS Relay',
+        clientIp: req.ip || 'client',
+        startedAt: Date.now(),
+        kill: () => cleanupHlsJob(jobKey),
+      });
+
+      currentJob.readyPromise = new Promise<boolean>((resolve) => {
+        let settled = false;
+        let retriedTranscode = false;
+
+        const poll = setInterval(() => {
+          if (settled) return;
+          if (fs.existsSync(playlistPath) && fs.readFileSync(playlistPath, 'utf8').includes('.ts')) {
+            settled = true;
+            clearInterval(poll);
+            resolve(true);
+          }
+        }, 200);
+
+        const timer = setTimeout(() => {
+          clearInterval(poll);
+          if (!settled) {
+            settled = true;
+            resolve(fs.existsSync(playlistPath));
+          }
+        }, 12000);
+
+        proc.on('exit', (code) => {
+          if (!settled && code !== 0 && !retriedTranscode) {
+            retriedTranscode = true;
+            const fallbackProc = launchLive(false);
+            currentJob.proc = fallbackProc;
+            fallbackProc.on('exit', () => {
+              if (!settled && !fs.existsSync(playlistPath)) {
+                settled = true;
+                clearInterval(poll);
+                clearTimeout(timer);
+                resolve(false);
+              }
+            });
+          }
+        });
+      });
+
+      hlsJobs.set(jobKey, currentJob);
+      job = currentJob;
+    }
+
+    job.lastAccess = Date.now();
+    await job.readyPromise;
+
+    if (!fs.existsSync(playlistPath)) {
+      cleanupHlsJob(jobKey);
+      res.status(502).json({ error: 'FFmpeg failed to start Live TV HLS relay.' });
+      return;
+    }
+
+    const rawM3u8 = fs.readFileSync(playlistPath, 'utf8');
+    const rewritten = rawM3u8.replace(
+      /^(seg_\d+\.ts)$/gm,
+      `/api/livetv/hls/${sessionKey}/$1`
+    );
+    res.setHeader('Content-Type', 'application/vnd.apple.mpegurl');
+    res.setHeader('Cache-Control', 'no-store');
+    res.send(rewritten);
+  });
+
+  app.get('/api/livetv/hls/:sessionKey/:segment', (req: Request, res: Response) => {
+    const sessionKey = String(req.params.sessionKey || '');
+    const segment = String(req.params.segment || '');
+    if (!/^[a-f0-9]{16}$/.test(sessionKey) || !/^seg_\d{4}\.ts$/.test(segment)) {
+      res.status(400).end();
+      return;
+    }
+    const jobKey = `ltv_${sessionKey}`;
+    const job = hlsJobs.get(jobKey);
+    if (job) job.lastAccess = Date.now();
+
+    const segPath = path.join(HLS_ROOT_DIR, jobKey, segment);
+    if (!fs.existsSync(segPath)) {
+      res.status(404).end();
+      return;
+    }
+
+    const stat = fs.statSync(segPath);
+    res.setHeader('Content-Length', stat.size);
+    res.setHeader('Content-Type', 'video/mp2t');
+    fs.createReadStream(segPath).pipe(res);
+  });
+
+  function sendDataUriImage(dataUri: string, res: Response): boolean {
+    const m = dataUri.match(/^data:(image\/[a-z0-9.+-]+);base64,([A-Za-z0-9+/=]+)$/i);
+    if (!m) return false;
+    try {
+      const buf = Buffer.from(m[2], 'base64');
+      res.setHeader('Content-Type', m[1]);
+      res.setHeader('Cache-Control', 'no-cache');
+      res.send(buf);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  async function sendRemoteOrDataImage(url: string | undefined, res: Response): Promise<boolean> {
+    if (!url) return false;
+    if (url.startsWith('data:image/')) {
+      return sendDataUriImage(url, res);
+    }
+    if (isValidHttpUrl(url)) {
+      try {
+        const upstream = await fetch(url, { signal: AbortSignal.timeout(5000) });
+        if (upstream.ok) {
+          res.setHeader('Content-Type', upstream.headers.get('content-type') || 'image/jpeg');
+          res.setHeader('Cache-Control', 'public, max-age=86400');
+          res.send(Buffer.from(await upstream.arrayBuffer()));
+          return true;
+        }
+      } catch {
+        // Ignore upstream artwork error
+      }
+    }
+    return false;
+  }
+
   app.get('/api/server/artwork', async (req: Request, res: Response) => {
     await ensureServerIndexPopulated();
     const id = String(req.query.id || '').trim();
@@ -3873,53 +4445,32 @@ async function startServer() {
     }
 
     if (variant === 'logo') {
+      if (entry.manualLogo && (await sendRemoteOrDataImage(entry.logoUrl, res))) return;
       if (entry.logoPath && fs.existsSync(entry.logoPath)) {
         res.setHeader('Content-Type', getMimeType(path.extname(entry.logoPath)));
         res.setHeader('Cache-Control', 'public, max-age=3600');
         fs.createReadStream(entry.logoPath).pipe(res);
         return;
       }
-      if (entry.logoUrl && isValidHttpUrl(entry.logoUrl)) {
-        try {
-          const upstream = await fetch(entry.logoUrl, { signal: AbortSignal.timeout(5000) });
-          if (upstream.ok) {
-            res.setHeader('Content-Type', upstream.headers.get('content-type') || 'image/png');
-            res.setHeader('Cache-Control', 'public, max-age=86400');
-            res.send(Buffer.from(await upstream.arrayBuffer()));
-            return;
-          }
-        } catch {
-          // Ignore
-        }
-      }
+      if (await sendRemoteOrDataImage(entry.logoUrl, res)) return;
       res.status(404).end();
       return;
     }
 
     if (variant === 'backdrop') {
+      if (entry.manualBackdrop && (await sendRemoteOrDataImage(entry.backdropUrl, res))) return;
       if (entry.backdropPath && fs.existsSync(entry.backdropPath)) {
         res.setHeader('Content-Type', getMimeType(path.extname(entry.backdropPath)));
         res.setHeader('Cache-Control', 'public, max-age=3600');
         fs.createReadStream(entry.backdropPath).pipe(res);
         return;
       }
-      const bgUrl = entry.backdropUrl || entry.posterUrl;
-      if (bgUrl && isValidHttpUrl(bgUrl)) {
-        try {
-          const upstream = await fetch(bgUrl, { signal: AbortSignal.timeout(5000) });
-          if (upstream.ok) {
-            res.setHeader('Content-Type', upstream.headers.get('content-type') || 'image/jpeg');
-            res.setHeader('Cache-Control', 'public, max-age=86400');
-            res.send(Buffer.from(await upstream.arrayBuffer()));
-            return;
-          }
-        } catch {
-          // Ignore
-        }
-      }
+      if (await sendRemoteOrDataImage(entry.backdropUrl || entry.posterUrl, res)) return;
       res.status(404).end();
       return;
     }
+
+    if (entry.manualPoster && (await sendRemoteOrDataImage(entry.posterUrl, res))) return;
 
     // 1. Sidecar image file on disk
     if (entry.artworkPath && fs.existsSync(entry.artworkPath)) {
@@ -3946,21 +4497,7 @@ async function startServer() {
     }
 
     // 3. Cached/fetched Jellyfin-style online poster (proxy via server so remote CORS/referrers never fail)
-    const posterUrl = entry.posterUrl;
-    if (posterUrl && isValidHttpUrl(posterUrl)) {
-      try {
-        const upstream = await fetch(posterUrl, { signal: AbortSignal.timeout(5000) });
-        if (upstream.ok) {
-          res.setHeader('Content-Type', upstream.headers.get('content-type') || 'image/jpeg');
-          res.setHeader('Cache-Control', 'public, max-age=86400');
-          const buf = Buffer.from(await upstream.arrayBuffer());
-          res.send(buf);
-          return;
-        }
-      } catch {
-        // Ignore upstream artwork error
-      }
-    }
+    if (await sendRemoteOrDataImage(entry.posterUrl, res)) return;
 
     res.status(404).end();
   });
@@ -4344,6 +4881,100 @@ async function startServer() {
     res.json({ ok: true, record, catalog });
   });
 
+  function isValidImageInput(raw?: unknown): string | undefined {
+    if (typeof raw !== 'string') return undefined;
+    const trimmed = raw.trim();
+    if (!trimmed) return undefined;
+    if (
+      trimmed.startsWith('data:image/') ||
+      trimmed.startsWith('/api/') ||
+      isValidHttpUrl(trimmed)
+    ) {
+      return trimmed;
+    }
+    return undefined;
+  }
+
+  app.post('/api/metadata/edit', async (req: Request, res: Response) => {
+    const body = (req.body || {}) as Record<string, unknown>;
+    const id = String(body.id || '').trim();
+    const title = String(body.title || '').trim();
+    if (!id || !title) {
+      res.status(400).json({ error: 'Item id and title are required.' });
+      return;
+    }
+
+    const idKey = `id::${id}`;
+    const existing = metadataCache.get(idKey);
+    const runtimeRaw = body.runtimeMin !== undefined ? Number(body.runtimeMin) : existing?.runtimeMin;
+    const cleanRuntime =
+      runtimeRaw !== undefined && Number.isFinite(runtimeRaw) && runtimeRaw > 0
+        ? Math.round(runtimeRaw)
+        : undefined;
+
+    const cleanArr = (val: unknown, fallback?: string[]): string[] | undefined => {
+      if (Array.isArray(val)) {
+        const items = val.map((v) => String(v).trim()).filter(Boolean);
+        return items.length > 0 ? items : undefined;
+      }
+      if (typeof val === 'string') {
+        const items = val
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean);
+        return items.length > 0 ? items : undefined;
+      }
+      return fallback;
+    };
+
+    const record: MetadataRecord = {
+      cacheKey: idKey,
+      title,
+      artist: body.artist !== undefined ? String(body.artist).trim() || undefined : existing?.artist,
+      album: body.album !== undefined ? String(body.album).trim() || undefined : existing?.album,
+      year:
+        body.year !== undefined
+          ? String(body.year).trim() || undefined
+          : existing?.year,
+      overview:
+        body.overview !== undefined ? String(body.overview).trim() || undefined : existing?.overview,
+      tagline:
+        body.tagline !== undefined ? String(body.tagline).trim() || undefined : existing?.tagline,
+      rating:
+        body.rating !== undefined ? String(body.rating).trim() || undefined : existing?.rating,
+      runtimeMin: cleanRuntime,
+      genres: cleanArr(body.genres, existing?.genres),
+      cast: cleanArr(body.cast, existing?.cast),
+      posterUrl:
+        body.posterUrl !== undefined
+          ? isValidImageInput(body.posterUrl)
+          : existing?.posterUrl,
+      backdropUrl:
+        body.backdropUrl !== undefined
+          ? isValidImageInput(body.backdropUrl)
+          : existing?.backdropUrl,
+      logoUrl:
+        body.logoUrl !== undefined
+          ? isValidImageInput(body.logoUrl)
+          : existing?.logoUrl,
+      provider: 'Manual Edit',
+      updatedAt: Date.now(),
+    };
+
+    metadataCache.set(idKey, record);
+    try {
+      const obj: Record<string, MetadataRecord> = {};
+      for (const [k, v] of metadataCache.entries()) obj[k] = v;
+      writeJsonAtomic(METADATA_CACHE_PATH, obj);
+    } catch {
+      scheduleSaveMetadataCache();
+    }
+
+    const config = loadServerConfig();
+    const catalog = await scanAllServerLibraries(config);
+    res.json({ ok: true, record, catalog });
+  });
+
   // Admin Dashboard Endpoints (System Telemetry, FFmpeg, Active Streams, Plugins, Bridge Sync)
   app.get('/api/admin/overview', async (_req: Request, res: Response) => {
     const config = loadServerConfig();
@@ -4574,6 +5205,258 @@ async function startServer() {
       activeStreamSessions.delete(id);
     }
     res.json({ ok: true });
+  });
+
+  // Server-Persisted Radio Station Manager + MediaGrabber / Navidrome Radio Sync
+  async function fetchBridgeRadioStations(
+    serverUrl?: string,
+    token?: string
+  ): Promise<ServerRadioStation[]> {
+    const base = (serverUrl || '').trim().replace(/\/+$/, '');
+    if (!base || !isValidHttpUrl(base)) return [];
+    const headers: Record<string, string> = {};
+    if (token) headers.Authorization = `Bearer ${token}`;
+
+    const candidatePaths = [
+      '/api/omnigrid/catalog?library=radio&limit=250',
+      '/api/omnigrid/radio',
+      '/api/radio/stations',
+      '/api/radio',
+    ];
+    for (const p of candidatePaths) {
+      try {
+        const upstream = await fetch(`${base}${p}`, {
+          headers,
+          signal: AbortSignal.timeout(4500),
+        });
+        if (!upstream.ok) continue;
+        const data = (await upstream.json()) as {
+          radio?: Array<Record<string, unknown>>;
+          stations?: Array<Record<string, unknown>>;
+          items?: Array<Record<string, unknown>>;
+        };
+        const raw = Array.isArray(data)
+          ? (data as Array<Record<string, unknown>>)
+          : data.radio || data.stations || data.items || [];
+        if (!Array.isArray(raw) || raw.length === 0) continue;
+        return raw
+          .map((s, idx) => ({
+            id: String(s.id || s.stationuuid || `mg_radio_${idx}`),
+            name: String(s.name || s.title || `Station ${idx + 1}`),
+            url: String(s.url || s.streamUrl || s.homePageUrl || '').trim(),
+            favicon: s.favicon ? String(s.favicon) : s.logoUrl ? String(s.logoUrl) : undefined,
+            country: s.country ? String(s.country) : undefined,
+            tags: s.tags ? String(s.tags) : s.genre ? String(s.genre) : 'MediaGrabber Radio',
+            bitrate: s.bitrate ? Number(s.bitrate) : undefined,
+            codec: s.codec ? String(s.codec) : undefined,
+          }))
+          .filter((s) => isValidHttpUrl(s.url));
+      } catch {
+        // Try next candidate
+      }
+    }
+    return [];
+  }
+
+  async function pushBridgeRadioSync(
+    serverUrl: string | undefined,
+    token: string | undefined,
+    method: 'POST' | 'PUT' | 'DELETE',
+    stationId: string,
+    payload?: Partial<ServerRadioStation>
+  ): Promise<void> {
+    const base = (serverUrl || '').trim().replace(/\/+$/, '');
+    if (!base || !isValidHttpUrl(base)) return;
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (token) headers.Authorization = `Bearer ${token}`;
+    const endpoints =
+      method === 'POST'
+        ? ['/api/omnigrid/radio', '/api/radio/stations']
+        : [`/api/omnigrid/radio/${encodeURIComponent(stationId)}`, `/api/radio/stations/${encodeURIComponent(stationId)}`];
+    for (const p of endpoints) {
+      try {
+        const res = await fetch(`${base}${p}`, {
+          method,
+          headers,
+          body: payload ? JSON.stringify(payload) : undefined,
+          signal: AbortSignal.timeout(3500),
+        });
+        if (res.ok) return;
+      } catch {
+        // Best-effort bridge sync
+      }
+    }
+  }
+
+  app.get('/api/server/radio', async (req: Request, res: Response) => {
+    const config = loadServerConfig();
+    const bridgeUrl = String(req.query.server || config.bridgeUrl || '').trim();
+    const bridgeToken = String(req.query.token || config.bridgeToken || '').trim();
+    const bridgeStations = bridgeUrl
+      ? await fetchBridgeRadioStations(bridgeUrl, bridgeToken)
+      : [];
+    res.json({
+      ok: true,
+      customStations: config.radioStations || [],
+      overrides: config.radioOverrides || {},
+      hiddenIds: config.hiddenRadioIds || [],
+      bridgeStations,
+    });
+  });
+
+  app.post('/api/server/radio', async (req: Request, res: Response) => {
+    const body = (req.body || {}) as {
+      station?: Partial<ServerRadioStation>;
+      bridgeServer?: string;
+      bridgeToken?: string;
+    };
+    const st = body.station || {};
+    const name = String(st.name || '').trim();
+    const url = String(st.url || '').trim();
+    if (!name || !isValidHttpUrl(url)) {
+      res.status(400).json({ error: 'Valid station name and http(s) stream URL are required.' });
+      return;
+    }
+
+    const config = loadServerConfig();
+    const newStation: ServerRadioStation = {
+      id: st.id && String(st.id).trim() ? String(st.id).trim() : `srv_radio_${Date.now()}`,
+      name,
+      url,
+      favicon: st.favicon ? String(st.favicon).trim() || undefined : undefined,
+      tags: st.tags ? String(st.tags).trim() || 'Custom Stream' : 'Custom Stream',
+      country: st.country ? String(st.country).trim() : undefined,
+      bitrate: st.bitrate ? Number(st.bitrate) : undefined,
+      codec: st.codec ? String(st.codec) : undefined,
+      isCustom: true,
+    };
+
+    const nextStations = [
+      newStation,
+      ...(config.radioStations || []).filter((s) => s.id !== newStation.id),
+    ];
+    const saved = saveServerConfig({ radioStations: nextStations });
+    void pushBridgeRadioSync(
+      body.bridgeServer || saved.bridgeUrl,
+      body.bridgeToken || saved.bridgeToken,
+      'POST',
+      newStation.id,
+      newStation
+    );
+
+    res.json({
+      ok: true,
+      customStations: saved.radioStations || [],
+      overrides: saved.radioOverrides || {},
+      hiddenIds: saved.hiddenRadioIds || [],
+    });
+  });
+
+  app.put('/api/server/radio/:id', async (req: Request, res: Response) => {
+    const id = String(req.params.id || '').trim();
+    const body = (req.body || {}) as {
+      updates?: Partial<ServerRadioStation>;
+      bridgeServer?: string;
+      bridgeToken?: string;
+    };
+    const updates = body.updates || {};
+    if (!id) {
+      res.status(400).json({ error: 'Station id is required.' });
+      return;
+    }
+    if (updates.url !== undefined && updates.url.trim() && !isValidHttpUrl(updates.url.trim())) {
+      res.status(400).json({ error: 'Stream URL must be a valid http(s) URL.' });
+      return;
+    }
+
+    const config = loadServerConfig();
+    const currentStations = config.radioStations || [];
+    const customIdx = currentStations.findIndex((s) => s.id === id);
+
+    let saved: ServerDirectoryConfig;
+    if (customIdx >= 0) {
+      const nextStations = currentStations.map((s) =>
+        s.id === id
+          ? {
+              ...s,
+              ...(updates.name !== undefined ? { name: updates.name.trim() || s.name } : {}),
+              ...(updates.url !== undefined ? { url: updates.url.trim() || s.url } : {}),
+              ...(updates.favicon !== undefined ? { favicon: updates.favicon.trim() || undefined } : {}),
+              ...(updates.tags !== undefined ? { tags: updates.tags.trim() || undefined } : {}),
+            }
+          : s
+      );
+      saved = saveServerConfig({ radioStations: nextStations });
+    } else {
+      const prevOverrides = config.radioOverrides || {};
+      const nextOverride: Partial<ServerRadioStation> = {
+        ...(prevOverrides[id] || {}),
+        ...(updates.name !== undefined ? { name: updates.name.trim() || undefined } : {}),
+        ...(updates.url !== undefined ? { url: updates.url.trim() || undefined } : {}),
+        ...(updates.favicon !== undefined ? { favicon: updates.favicon.trim() } : {}),
+        ...(updates.tags !== undefined ? { tags: updates.tags.trim() } : {}),
+      };
+      saved = saveServerConfig({
+        radioOverrides: { ...prevOverrides, [id]: nextOverride },
+      });
+    }
+
+    void pushBridgeRadioSync(
+      body.bridgeServer || saved.bridgeUrl,
+      body.bridgeToken || saved.bridgeToken,
+      'PUT',
+      id,
+      updates
+    );
+
+    res.json({
+      ok: true,
+      customStations: saved.radioStations || [],
+      overrides: saved.radioOverrides || {},
+      hiddenIds: saved.hiddenRadioIds || [],
+    });
+  });
+
+  app.delete('/api/server/radio/:id', async (req: Request, res: Response) => {
+    const id = String(req.params.id || '').trim();
+    const bridgeServer = String(req.query.bridgeServer || '').trim();
+    const bridgeToken = String(req.query.bridgeToken || '').trim();
+    const config = loadServerConfig();
+
+    const nextStations = (config.radioStations || []).filter((s) => s.id !== id);
+    const nextHidden = Array.from(new Set([...(config.hiddenRadioIds || []), id]));
+    const nextOverrides = { ...(config.radioOverrides || {}) };
+    delete nextOverrides[id];
+
+    const saved = saveServerConfig({
+      radioStations: nextStations,
+      hiddenRadioIds: nextHidden,
+      radioOverrides: nextOverrides,
+    });
+
+    void pushBridgeRadioSync(
+      bridgeServer || saved.bridgeUrl,
+      bridgeToken || saved.bridgeToken,
+      'DELETE',
+      id
+    );
+
+    res.json({
+      ok: true,
+      customStations: saved.radioStations || [],
+      overrides: saved.radioOverrides || {},
+      hiddenIds: saved.hiddenRadioIds || [],
+    });
+  });
+
+  app.post('/api/server/radio/restore', (_req: Request, res: Response) => {
+    const saved = saveServerConfig({ hiddenRadioIds: [] });
+    res.json({
+      ok: true,
+      customStations: saved.radioStations || [],
+      overrides: saved.radioOverrides || {},
+      hiddenIds: saved.hiddenRadioIds || [],
+    });
   });
 
   function stripHtmlTags(html: string): string {
