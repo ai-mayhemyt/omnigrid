@@ -119,6 +119,7 @@ export const LiveTvView: React.FC<LiveTvViewProps> = ({
   const [playbackMode, setPlaybackMode] = useState<'auto' | 'proxy' | 'ffmpeg-hls' | 'direct'>('auto');
   const [streamStatus, setStreamStatus] = useState<string | null>(null);
   const [streamError, setStreamError] = useState<string | null>(null);
+  const [isMutedAutoplay, setIsMutedAutoplay] = useState(false);
   const [dvrQueuedId, setDvrQueuedId] = useState<string | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
 
@@ -126,6 +127,13 @@ export const LiveTvView: React.FC<LiveTvViewProps> = ({
   const hlsRef = useRef<Hls | null>(null);
   const m3uFileRef = useRef<HTMLInputElement | null>(null);
   const epgFileRef = useRef<HTMLInputElement | null>(null);
+
+  const selectChannel = (ch: LiveTvChannel) => {
+    setPlaybackMode('auto');
+    setStreamError(null);
+    setIsMutedAutoplay(false);
+    setActiveChannel(ch);
+  };
 
   useEffect(() => {
     const timer = window.setInterval(() => setNowMs(Date.now()), 30_000);
@@ -141,8 +149,7 @@ export const LiveTvView: React.FC<LiveTvViewProps> = ({
     if (initialChannelId && channels.length > 0) {
       const found = channels.find((c) => c.id === initialChannelId);
       if (found) {
-        setPlaybackMode('auto');
-        setActiveChannel(found);
+        selectChannel(found);
       }
       onClearInitialChannel?.();
     }
@@ -157,22 +164,27 @@ export const LiveTvView: React.FC<LiveTvViewProps> = ({
     }
     setStreamError(null);
     setStreamStatus(null);
+    setIsMutedAutoplay(false);
 
     if (!activeChannel || !video) return;
 
     const rawUrl = activeChannel.url.trim();
     const looksDirectMp4 = /\.(mp4|webm|mkv)(\?|$)/i.test(rawUrl);
+    const looksRawTsFeed = /\.ts(\?|$)/i.test(rawUrl) && !/\.m3u8?/i.test(rawUrl);
+    const effectiveMode =
+      playbackMode === 'auto' && looksRawTsFeed ? 'ffmpeg-hls' : playbackMode;
+
     const targetUrl =
-      playbackMode === 'direct'
+      effectiveMode === 'direct'
         ? rawUrl
-        : playbackMode === 'ffmpeg-hls'
+        : effectiveMode === 'ffmpeg-hls'
         ? `/api/livetv/hls/playlist.m3u8?url=${encodeURIComponent(rawUrl)}`
         : `/api/livetv/proxy?url=${encodeURIComponent(rawUrl)}`;
 
     setStreamStatus(
-      playbackMode === 'ffmpeg-hls'
+      effectiveMode === 'ffmpeg-hls'
         ? 'Transcoding live stream via FFmpeg HLS...'
-        : playbackMode === 'direct'
+        : effectiveMode === 'direct'
         ? 'Connecting direct stream...'
         : 'Tuning broadcast stream...'
     );
@@ -185,9 +197,9 @@ export const LiveTvView: React.FC<LiveTvViewProps> = ({
     const advanceFallback = (reason: string) => {
       if (cancelled) return;
       clearTimer();
-      if (playbackMode === 'auto') {
+      if (playbackMode === 'auto' && effectiveMode !== 'ffmpeg-hls') {
         setPlaybackMode('ffmpeg-hls');
-      } else if (playbackMode === 'ffmpeg-hls') {
+      } else if (playbackMode === 'auto' || playbackMode === 'ffmpeg-hls') {
         setPlaybackMode('direct');
       } else {
         setStreamStatus(null);
@@ -199,7 +211,7 @@ export const LiveTvView: React.FC<LiveTvViewProps> = ({
       if (!cancelled && video.readyState < 2) {
         advanceFallback('Stream timed out. Try switching Stream Mode above.');
       }
-    }, playbackMode === 'ffmpeg-hls' ? 14000 : 6500);
+    }, effectiveMode === 'ffmpeg-hls' ? 16000 : 8000);
 
     const handlePlaying = () => {
       clearTimer();
@@ -211,7 +223,18 @@ export const LiveTvView: React.FC<LiveTvViewProps> = ({
       advanceFallback('Live TV stream failed to decode in this browser mode.');
     };
 
+    const safePlay = () => {
+      video.play().catch((err) => {
+        if (err?.name === 'NotAllowedError' && !video.muted) {
+          video.muted = true;
+          setIsMutedAutoplay(true);
+          video.play().catch(() => {});
+        }
+      });
+    };
+
     video.addEventListener('playing', handlePlaying);
+    video.addEventListener('loadeddata', handlePlaying);
     video.addEventListener('canplay', handlePlaying);
     video.addEventListener('error', handleVideoError);
 
@@ -222,20 +245,20 @@ export const LiveTvView: React.FC<LiveTvViewProps> = ({
     );
 
     if (canNativeHls || looksDirectMp4) {
-      video.src = looksDirectMp4 && playbackMode !== 'ffmpeg-hls' ? rawUrl : targetUrl;
-      video.play().catch(() => {});
+      video.src = looksDirectMp4 && effectiveMode !== 'ffmpeg-hls' ? rawUrl : targetUrl;
+      safePlay();
     } else if (Hls.isSupported()) {
       const hls = new Hls({
         enableWorker: true,
-        lowLatencyMode: playbackMode !== 'ffmpeg-hls',
-        manifestLoadingTimeOut: 10000,
-        fragLoadingTimeOut: 15000,
+        lowLatencyMode: effectiveMode !== 'ffmpeg-hls',
+        manifestLoadingTimeOut: 12000,
+        fragLoadingTimeOut: 16000,
       });
       hlsRef.current = hls;
       hls.loadSource(targetUrl);
       hls.attachMedia(video);
       hls.on(Hls.Events.MANIFEST_PARSED, () => {
-        video.play().catch(() => {});
+        safePlay();
       });
       hls.on(Hls.Events.ERROR, (_event, data) => {
         if (data.fatal) {
@@ -246,13 +269,14 @@ export const LiveTvView: React.FC<LiveTvViewProps> = ({
       });
     } else {
       video.src = targetUrl;
-      video.play().catch(() => {});
+      safePlay();
     }
 
     return () => {
       cancelled = true;
       clearTimer();
       video.removeEventListener('playing', handlePlaying);
+      video.removeEventListener('loadeddata', handlePlaying);
       video.removeEventListener('canplay', handlePlaying);
       video.removeEventListener('error', handleVideoError);
       if (hlsRef.current) {
@@ -603,7 +627,7 @@ export const LiveTvView: React.FC<LiveTvViewProps> = ({
               >
                 <button
                   type="button"
-                  onClick={() => setActiveChannel(ch)}
+                  onClick={() => selectChannel(ch)}
                   className="flex flex-1 flex-col p-4 text-left"
                 >
                   <div className="flex items-center gap-3.5">
@@ -691,7 +715,7 @@ export const LiveTvView: React.FC<LiveTvViewProps> = ({
                   {/* Channel Column */}
                   <button
                     type="button"
-                    onClick={() => setActiveChannel(ch)}
+                    onClick={() => selectChannel(ch)}
                     className="flex w-full shrink-0 items-center gap-3 text-left lg:w-60"
                   >
                     <div className="flex h-10 w-10 shrink-0 items-center justify-center overflow-hidden rounded-lg border border-[#1E293B] bg-[#07090F]">
@@ -776,7 +800,7 @@ export const LiveTvView: React.FC<LiveTvViewProps> = ({
                     ) : (
                       <button
                         type="button"
-                        onClick={() => setActiveChannel(ch)}
+                        onClick={() => selectChannel(ch)}
                         className="flex min-w-[240px] items-center justify-between gap-4 rounded-lg border border-[#1E293B] bg-[#0A0D14] px-3.5 py-2.5 text-left hover:border-[#2563EB]"
                       >
                         <div>
@@ -858,7 +882,7 @@ export const LiveTvView: React.FC<LiveTvViewProps> = ({
 
                 <button
                   type="button"
-                  onClick={() => setActiveChannel(ch)}
+                  onClick={() => selectChannel(ch)}
                   className="inline-flex h-10 items-center gap-1.5 rounded-lg bg-[#2563EB] px-4 text-xs font-semibold text-white hover:bg-[#1D4ED8] whitespace-nowrap shrink-0"
                 >
                   <Play size={14} fill="currentColor" />
@@ -1172,6 +1196,20 @@ export const LiveTvView: React.FC<LiveTvViewProps> = ({
                 playsInline
                 className="max-h-full w-full max-w-6xl rounded-xl border border-[#1E293B] bg-black"
               />
+              {isMutedAutoplay && !streamError && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (videoRef.current) {
+                      videoRef.current.muted = false;
+                    }
+                    setIsMutedAutoplay(false);
+                  }}
+                  className="absolute top-6 right-6 rounded-full border border-white/25 bg-[#0A0D14]/90 px-3.5 py-1.5 text-xs font-semibold text-white shadow-xl hover:bg-[#2563EB]"
+                >
+                  Tap to Unmute
+                </button>
+              )}
               {streamStatus && !streamError && (
                 <div className="pointer-events-none absolute top-6 left-1/2 -translate-x-1/2 flex items-center gap-2 rounded-full border border-[#1E293B] bg-[#0A0D14]/90 px-4 py-1.5 text-xs text-[#38BDF8] shadow-xl">
                   <RefreshCw size={12} className="animate-spin" />

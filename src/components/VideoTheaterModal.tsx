@@ -245,10 +245,20 @@ export const VideoTheaterModal: React.FC<VideoTheaterModalProps> = ({
       hlsRef.current = null;
     }
 
+    const safePlay = () => {
+      el.play().catch((err) => {
+        if (err?.name === 'NotAllowedError' && !el.muted) {
+          el.muted = true;
+          setMuted(true);
+          el.play().catch(() => {});
+        }
+      });
+    };
+
     if (!isTranscoding) {
       hlsFallbackMp4Ref.current = false;
       el.src = activeVideo.streamUrl;
-      el.play().catch(() => {});
+      safePlay();
 
       // Watchdog: if Direct Play hangs without rendering frames for >5.5s, fall back to Remux or 720p
       if (canTranscode && !autoFallbackAttempted && transcodingConfig?.autoTranscodeUnsupported !== false) {
@@ -279,7 +289,7 @@ export const VideoTheaterModal: React.FC<VideoTheaterModalProps> = ({
     if (!hlsFallbackMp4Ref.current && el.canPlayType('application/vnd.apple.mpegurl')) {
       // Native Safari / iPadOS / iOS HLS playback
       el.src = hlsUrl;
-      el.play().catch(() => {});
+      safePlay();
     } else if (!hlsFallbackMp4Ref.current && Hls.isSupported()) {
       const hls = new Hls({
         enableWorker: true,
@@ -289,7 +299,7 @@ export const VideoTheaterModal: React.FC<VideoTheaterModalProps> = ({
       hls.loadSource(hlsUrl);
       hls.attachMedia(el);
       hls.on(Hls.Events.MANIFEST_PARSED, () => {
-        el.play().catch(() => {});
+        safePlay();
       });
       hls.on(Hls.Events.ERROR, (_event, data) => {
         if (data.fatal) {
@@ -298,7 +308,7 @@ export const VideoTheaterModal: React.FC<VideoTheaterModalProps> = ({
           if (!hlsFallbackMp4Ref.current) {
             hlsFallbackMp4Ref.current = true;
             el.src = mp4Url;
-            el.play().catch(() => {});
+            safePlay();
           } else if (streamMode === 'remux') {
             // Remux failed (e.g., non-H264 stream); escalate to full 720p transcode
             hlsFallbackMp4Ref.current = false;
@@ -313,7 +323,7 @@ export const VideoTheaterModal: React.FC<VideoTheaterModalProps> = ({
       });
     } else {
       el.src = mp4Url;
-      el.play().catch(() => {});
+      safePlay();
     }
 
     return () => {
@@ -386,9 +396,6 @@ export const VideoTheaterModal: React.FC<VideoTheaterModalProps> = ({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [activeVideo, onSelectVideo]);
 
-  if (!activeVideo) return null;
-
-  const activeTrackUrl = localSubUrl || activeVideo.subtitleUrl;
   const totalKnownDuration =
     probeInfo?.durationSec && probeInfo.durationSec > 0
       ? probeInfo.durationSec
@@ -396,13 +403,14 @@ export const VideoTheaterModal: React.FC<VideoTheaterModalProps> = ({
       ? videoRef.current!.duration
       : 0;
 
-  const isTv = activeVideo.sourceLibrary === 'tv' || isTvEpisode(activeVideo);
-  const seriesKey = isTv ? getTvSeriesKey(activeVideo) : '';
+  const isTv = Boolean(activeVideo && (activeVideo.sourceLibrary === 'tv' || isTvEpisode(activeVideo)));
+  const seriesKey = activeVideo && isTv ? getTvSeriesKey(activeVideo) : '';
   const savedSeriesIntro = seriesKey ? savedIntroMarkers[seriesKey] : undefined;
 
   // Determine Skip Intro window: embedded FFprobe chapter > saved series marker > default TV intro window
+  // Keep this hook unconditionally above the early null return so React hook order never changes.
   const introWindow = useMemo(() => {
-    if (!isTv) return null;
+    if (!activeVideo || !isTv) return null;
     if (probeInfo?.introChapter) {
       return {
         startSec: Math.max(0, probeInfo.introChapter.startSec),
@@ -425,7 +433,11 @@ export const VideoTheaterModal: React.FC<VideoTheaterModalProps> = ({
       };
     }
     return null;
-  }, [isTv, probeInfo?.introChapter, savedSeriesIntro, totalKnownDuration]);
+  }, [activeVideo, isTv, probeInfo?.introChapter, savedSeriesIntro, totalKnownDuration]);
+
+  if (!activeVideo) return null;
+
+  const activeTrackUrl = localSubUrl || activeVideo.subtitleUrl;
 
   const showSkipIntro = Boolean(
     introWindow &&
@@ -859,9 +871,13 @@ export const VideoTheaterModal: React.FC<VideoTheaterModalProps> = ({
               controls
               autoPlay
               playsInline
-              crossOrigin="anonymous"
+              muted={muted}
+              crossOrigin={activeTrackUrl ? 'anonymous' : undefined}
               onPlaying={() => {
                 playbackStartedRef.current = true;
+                clearStallTimer();
+              }}
+              onLoadedData={() => {
                 clearStallTimer();
               }}
               onCanPlay={() => {

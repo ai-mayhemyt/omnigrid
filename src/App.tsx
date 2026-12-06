@@ -1211,7 +1211,6 @@ export default function App() {
       {/* Hidden Shared HTML5 Audio Element */}
       <audio
         ref={audioRef}
-        crossOrigin="anonymous"
         onPlay={() => {
           setIsAudioPlaying(true);
           updateMediaSessionPlaybackState('playing');

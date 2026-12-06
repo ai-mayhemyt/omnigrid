@@ -812,21 +812,24 @@ async function startServer() {
           tvgId: attrMatch('tvg-id') || undefined,
           number: attrMatch('tvg-chno') || attrMatch('channel-number') || undefined,
         };
-      } else if (!line.startsWith('#') && isValidHttpUrl(line)) {
-        const meta = pendingMeta || {
-          name: `Channel ${channels.length + 1}`,
-          group: 'General',
-        };
-        channels.push({
-          id: `livetv_${channels.length}_${Buffer.from(line).toString('base64url').slice(0, 12)}`,
-          number: meta.number,
-          name: meta.name,
-          logo: meta.logo,
-          group: meta.group,
-          tvgId: meta.tvgId,
-          url: line,
-        });
-        pendingMeta = null;
+      } else if (!line.startsWith('#')) {
+        const cleanUrl = line.split('|')[0].trim();
+        if (isValidHttpUrl(cleanUrl)) {
+          const meta = pendingMeta || {
+            name: `Channel ${channels.length + 1}`,
+            group: 'General',
+          };
+          channels.push({
+            id: `livetv_${channels.length}_${Buffer.from(cleanUrl).toString('base64url').slice(0, 12)}`,
+            number: meta.number,
+            name: meta.name,
+            logo: meta.logo,
+            group: meta.group,
+            tvgId: meta.tvgId,
+            url: cleanUrl,
+          });
+          pendingMeta = null;
+        }
       }
     }
     return channels;
@@ -1000,44 +1003,66 @@ async function startServer() {
     req.on('close', () => controller.abort());
 
     try {
+      const upstreamHeaders: Record<string, string> = { ...LIVE_TV_HEADERS };
+      if (typeof req.headers.range === 'string' && req.headers.range) {
+        upstreamHeaders.Range = req.headers.range;
+      }
+
       const upstream = await fetch(target, {
-        headers: LIVE_TV_HEADERS,
+        headers: upstreamHeaders,
         redirect: 'follow',
         signal: controller.signal,
       });
-      if (!upstream.ok || !upstream.body) {
+      if ((!upstream.ok && upstream.status !== 206) || !upstream.body) {
         res.status(upstream.ok ? 502 : upstream.status).end();
         return;
       }
 
       const contentType = (upstream.headers.get('content-type') || 'application/octet-stream').toLowerCase();
       const base = upstream.url || target;
-      const lowerUrl = base.toLowerCase();
+      let pathname = '';
+      try {
+        pathname = new URL(base).pathname.toLowerCase();
+      } catch {
+        pathname = base.toLowerCase().split('?')[0];
+      }
+
       const isExplicitPlaylist =
-        lowerUrl.includes('.m3u8') ||
-        lowerUrl.includes('.m3u') ||
+        pathname.endsWith('.m3u8') ||
+        pathname.endsWith('.m3u') ||
         contentType.includes('mpegurl') ||
         contentType.includes('x-mpegurl');
       const isExplicitMediaSegment =
-        lowerUrl.includes('.ts') ||
-        lowerUrl.includes('.aac') ||
-        lowerUrl.includes('.m4s') ||
-        lowerUrl.includes('.mp4') ||
+        pathname.endsWith('.ts') ||
+        pathname.endsWith('.aac') ||
+        pathname.endsWith('.m4s') ||
+        pathname.endsWith('.mp4') ||
         contentType.includes('mp2t') ||
         contentType.startsWith('video/') ||
         contentType.startsWith('audio/');
 
       if (isExplicitPlaylist) {
-        const text = await upstream.text();
+        const text = (await upstream.text()).replace(/^\uFEFF/, '');
         res.setHeader('Content-Type', 'application/vnd.apple.mpegurl');
         res.setHeader('Cache-Control', 'no-store');
         res.send(rewriteLiveTvM3u8(text, base));
         return;
       }
 
-      if (isExplicitMediaSegment) {
+      const forwardMediaHeaders = () => {
+        res.status(upstream.status === 206 ? 206 : 200);
         res.setHeader('Content-Type', contentType);
         res.setHeader('Cache-Control', 'no-store');
+        const acceptRanges = upstream.headers.get('accept-ranges');
+        const contentRange = upstream.headers.get('content-range');
+        const contentLength = upstream.headers.get('content-length');
+        res.setHeader('Accept-Ranges', acceptRanges || 'bytes');
+        if (contentRange) res.setHeader('Content-Range', contentRange);
+        if (contentLength) res.setHeader('Content-Length', contentLength);
+      };
+
+      if (isExplicitMediaSegment) {
+        forwardMediaHeaders();
         const nodeStream = Readable.fromWeb(
           upstream.body as unknown as import('stream/web').ReadableStream
         );
@@ -1058,7 +1083,10 @@ async function startServer() {
       }
 
       const firstChunk = Buffer.from(first.value);
-      const headText = firstChunk.toString('utf8', 0, Math.min(firstChunk.length, 64)).trimStart();
+      const headText = firstChunk
+        .toString('utf8', 0, Math.min(firstChunk.length, 128))
+        .replace(/^\uFEFF/, '')
+        .trimStart();
       if (headText.startsWith('#EXTM3U')) {
         const chunks: Buffer[] = [firstChunk];
         let totalBytes = firstChunk.length;
@@ -1069,15 +1097,14 @@ async function startServer() {
           chunks.push(buf);
           totalBytes += buf.length;
         }
-        const fullText = Buffer.concat(chunks).toString('utf8');
+        const fullText = Buffer.concat(chunks).toString('utf8').replace(/^\uFEFF/, '');
         res.setHeader('Content-Type', 'application/vnd.apple.mpegurl');
         res.setHeader('Cache-Control', 'no-store');
         res.send(rewriteLiveTvM3u8(fullText, base));
         return;
       }
 
-      res.setHeader('Content-Type', contentType);
-      res.setHeader('Cache-Control', 'no-store');
+      forwardMediaHeaders();
       res.write(firstChunk);
       const pump = async () => {
         try {
@@ -4245,16 +4272,14 @@ async function startServer() {
           '-hide_banner',
           '-loglevel',
           'error',
-          '-headers',
-          `User-Agent: ${LIVE_TV_HEADERS['User-Agent']}\r\n`,
+          '-user_agent',
+          LIVE_TV_HEADERS['User-Agent'],
           '-reconnect',
-          '1',
-          '-reconnect_streamed',
           '1',
           '-reconnect_delay_max',
           '5',
           '-fflags',
-          '+genpts',
+          '+genpts+discardcorrupt',
           '-analyzeduration',
           '8M',
           '-probesize',
@@ -4272,7 +4297,20 @@ async function startServer() {
         if (copyVideo) {
           args.push('-c:v', 'copy');
         } else {
-          args.push('-c:v', 'libx264', '-preset', 'ultrafast', '-tune', 'zerolatency', '-pix_fmt', 'yuv420p');
+          args.push(
+            '-c:v',
+            'libx264',
+            '-preset',
+            'ultrafast',
+            '-tune',
+            'zerolatency',
+            '-pix_fmt',
+            'yuv420p',
+            '-g',
+            '48',
+            '-sc_threshold',
+            '0'
+          );
         }
         args.push(
           '-c:a',
@@ -4288,7 +4326,7 @@ async function startServer() {
           '-hls_list_size',
           '8',
           '-hls_flags',
-          'delete_segments+append_list',
+          'temp_file+delete_segments',
           '-hls_segment_filename',
           segPattern,
           playlistPath
@@ -4328,19 +4366,27 @@ async function startServer() {
           }
         }, 200);
 
-        const timer = setTimeout(() => {
+        let timer = setTimeout(() => {
           clearInterval(poll);
           if (!settled) {
             settled = true;
             resolve(fs.existsSync(playlistPath));
           }
-        }, 12000);
+        }, 14000);
 
         proc.on('exit', (code) => {
           if (!settled && code !== 0 && !retriedTranscode) {
             retriedTranscode = true;
+            clearTimeout(timer);
             const fallbackProc = launchLive(false);
             currentJob.proc = fallbackProc;
+            timer = setTimeout(() => {
+              clearInterval(poll);
+              if (!settled) {
+                settled = true;
+                resolve(fs.existsSync(playlistPath));
+              }
+            }, 15000);
             fallbackProc.on('exit', () => {
               if (!settled && !fs.existsSync(playlistPath)) {
                 settled = true;
@@ -4394,7 +4440,25 @@ async function startServer() {
     }
 
     const stat = fs.statSync(segPath);
-    res.setHeader('Content-Length', stat.size);
+    const total = stat.size;
+    const range = req.headers.range;
+    res.setHeader('Cache-Control', 'no-store');
+    if (range) {
+      const m = range.match(/bytes=(\d+)-(\d*)/);
+      if (m) {
+        const start = parseInt(m[1], 10);
+        const end = m[2] ? Math.min(parseInt(m[2], 10), total - 1) : total - 1;
+        res.status(206);
+        res.setHeader('Content-Range', `bytes ${start}-${end}/${total}`);
+        res.setHeader('Accept-Ranges', 'bytes');
+        res.setHeader('Content-Length', end - start + 1);
+        res.setHeader('Content-Type', 'video/mp2t');
+        fs.createReadStream(segPath, { start, end }).pipe(res);
+        return;
+      }
+    }
+    res.setHeader('Accept-Ranges', 'bytes');
+    res.setHeader('Content-Length', total);
     res.setHeader('Content-Type', 'video/mp2t');
     fs.createReadStream(segPath).pipe(res);
   });
