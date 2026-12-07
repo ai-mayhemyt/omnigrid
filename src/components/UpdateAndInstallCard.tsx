@@ -16,7 +16,7 @@ import { checkForUpdates, saveUpdateChannelConfig } from '../services/bridge-meg
 
 export const UpdateAndInstallCard: React.FC = () => {
   const [report, setReport] = useState<UpdateCheckReport | null>(null);
-  const [repoInput, setRepoInput] = useState('ai-mayhemyt/mediagrabber');
+  const [repoInput, setRepoInput] = useState('ai-mayhemyt/omnigrid');
   const [channel, setChannel] = useState<UpdateChannel>('release');
   const [checking, setChecking] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -63,7 +63,7 @@ export const UpdateAndInstallCard: React.FC = () => {
     }
   };
 
-  const repoSlug = repoInput.trim() || 'ai-mayhemyt/mediagrabber';
+  const repoSlug = repoInput.trim() || 'ai-mayhemyt/omnigrid';
   const latestReleaseTag = report?.release?.version || 'latest';
 
   const commandBlocks: Record<

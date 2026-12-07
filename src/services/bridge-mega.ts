@@ -532,6 +532,6 @@ export async function saveUpdateChannelConfig(
   if (!res.ok) throw new Error(data.error || 'Failed to save update channel');
   return {
     preferredChannel: data.preferredChannel || 'release',
-    repo: data.repo || 'ai-mayhemyt/mediagrabber',
+    repo: data.repo || 'ai-mayhemyt/omnigrid',
   };
 }

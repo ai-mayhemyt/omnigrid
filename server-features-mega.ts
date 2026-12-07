@@ -112,7 +112,7 @@ const DEFAULT_MEGA_STATE: MegaStateFile = {
   radioSchedules: [],
   radioPresets: [],
   updateChannel: 'release',
-  updateRepo: 'ai-mayhemyt/mediagrabber',
+  updateRepo: 'ai-mayhemyt/omnigrid',
 };
 
 const ALLOWED_EXTERNAL_HOSTS = new Set([
@@ -525,7 +525,9 @@ export function registerOmniGridMegaRoutes(ctx: FeatureRoutesContext) {
           radioPresets: Array.isArray(parsed.radioPresets) ? parsed.radioPresets : [],
           updateChannel: parsed.updateChannel === 'nightly' ? 'nightly' : 'release',
           updateRepo:
-            typeof parsed.updateRepo === 'string' && /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(parsed.updateRepo)
+            typeof parsed.updateRepo === 'string' &&
+            parsed.updateRepo !== 'ai-mayhemyt/mediagrabber' &&
+            /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(parsed.updateRepo)
               ? parsed.updateRepo
               : DEFAULT_MEGA_STATE.updateRepo,
         };

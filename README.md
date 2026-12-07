@@ -149,8 +149,8 @@ Pair your **MediaGrabber** server in **Settings** (`Server URL` + `Bearer Token`
 
 2. **Clone (or update) and build OmniGrid:**
    ```bash
-   git clone https://github.com/ai-mayhemyt/mediagrabber.git
-   cd mediagrabber
+   git clone https://github.com/ai-mayhemyt/omnigrid.git
+   cd omnigrid
    git pull && npm install && npm run build
    ```
 
