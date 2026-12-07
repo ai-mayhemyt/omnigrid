@@ -332,10 +332,14 @@ export interface GrabRequest {
   url?: string;
   urls?: string[];
   mode: 'video' | 'audio';
+  target_library?: 'youtube' | 'gallery';
   options?: {
     embed_subtitles?: boolean;
     sponsorblock?: boolean;
     playlist_mode?: 'single' | 'playlist';
+    target_library?: 'youtube' | 'gallery';
+    destination?: 'youtube' | 'gallery';
+    is_short?: boolean;
   };
 }
 

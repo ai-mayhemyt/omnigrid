@@ -1,7 +1,8 @@
-import React, { useState } from 'react';
-import { CheckCircle2, DownloadCloud, AlertCircle, Send } from 'lucide-react';
+import React, { useMemo, useState } from 'react';
+import { CheckCircle2, DownloadCloud, AlertCircle, Send, Sparkles } from 'lucide-react';
 import { BridgeSettings, BridgeVerifyResponse } from '../types/omnigrid';
 import { grabMedia } from '../services/bridge';
+import { isShortOrSocialVideoUrl } from '../utils/format';
 
 interface RemoteGrabViewProps {
   bridgeSettings: BridgeSettings;
@@ -14,6 +15,7 @@ interface GrabHistoryItem {
   id: string;
   urls: string[];
   mode: 'video' | 'audio';
+  destination: 'gallery' | 'youtube';
   status: 'queued' | 'error';
   message: string;
   timestamp: string;
@@ -27,66 +29,112 @@ export const RemoteGrabView: React.FC<RemoteGrabViewProps> = ({
 }) => {
   const [urlInput, setUrlInput] = useState('');
   const [mode, setMode] = useState<'video' | 'audio'>('video');
+  const [destinationMode, setDestinationMode] = useState<'auto' | 'gallery' | 'youtube'>('auto');
   const [embedSubtitles, setEmbedSubtitles] = useState(true);
   const [sponsorBlock, setSponsorBlock] = useState(true);
   const [playlistMode, setPlaylistMode] = useState<'single' | 'playlist'>('single');
   const [submitting, setSubmitting] = useState(false);
   const [history, setHistory] = useState<GrabHistoryItem[]>([]);
 
+  const parsedUrls = useMemo(
+    () =>
+      urlInput
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .filter(Boolean),
+    [urlInput]
+  );
+
+  const detectedShortUrls = useMemo(
+    () => parsedUrls.filter((u) => isShortOrSocialVideoUrl(u)),
+    [parsedUrls]
+  );
+
+  const sendBatch = async (urls: string[], targetLibrary: 'gallery' | 'youtube') => {
+    const isShortTarget = targetLibrary === 'gallery';
+    const payload =
+      urls.length === 1
+        ? {
+            url: urls[0],
+            mode,
+            target_library: targetLibrary,
+            options: {
+              embed_subtitles: embedSubtitles,
+              sponsorblock: sponsorBlock,
+              playlist_mode: playlistMode,
+              target_library: targetLibrary,
+              destination: targetLibrary,
+              is_short: isShortTarget,
+            },
+          }
+        : {
+            urls,
+            mode,
+            target_library: targetLibrary,
+            options: {
+              embed_subtitles: embedSubtitles,
+              sponsorblock: sponsorBlock,
+              playlist_mode: playlistMode,
+              target_library: targetLibrary,
+              destination: targetLibrary,
+              is_short: isShortTarget,
+            },
+          };
+
+    const res = await grabMedia(bridgeSettings, payload);
+    setHistory((prev) => [
+      {
+        id: `${Date.now()}_${targetLibrary}`,
+        urls,
+        mode,
+        destination: targetLibrary,
+        status: 'queued',
+        message:
+          typeof res.message === 'string'
+            ? res.message
+            : `Queued ${urls.length} ${mode} job${urls.length > 1 ? 's' : ''} → ${
+                isShortTarget ? 'Gallery & Shorts' : 'YouTube Library'
+              }.`,
+        timestamp: new Date().toLocaleTimeString(),
+      },
+      ...prev,
+    ]);
+  };
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    const lines = urlInput
-      .split(/\r?\n/)
-      .map((l) => l.trim())
-      .filter(Boolean);
-    if (lines.length === 0) return;
+    if (parsedUrls.length === 0) return;
 
     setSubmitting(true);
     try {
-      const payload =
-        lines.length === 1
-          ? {
-              url: lines[0],
-              mode,
-              options: {
-                embed_subtitles: embedSubtitles,
-                sponsorblock: sponsorBlock,
-                playlist_mode: playlistMode,
-              },
-            }
-          : {
-              urls: lines,
-              mode,
-              options: {
-                embed_subtitles: embedSubtitles,
-                sponsorblock: sponsorBlock,
-                playlist_mode: playlistMode,
-              },
-            };
+      if (destinationMode === 'auto' && mode === 'video') {
+        const shortUrls = parsedUrls.filter((u) => isShortOrSocialVideoUrl(u));
+        const regularUrls = parsedUrls.filter((u) => !isShortOrSocialVideoUrl(u));
+        if (shortUrls.length > 0) {
+          await sendBatch(shortUrls, 'gallery');
+        }
+        if (regularUrls.length > 0) {
+          await sendBatch(regularUrls, 'youtube');
+        }
+      } else {
+        const chosenTarget: 'gallery' | 'youtube' =
+          destinationMode === 'gallery' ? 'gallery' : 'youtube';
+        await sendBatch(parsedUrls, chosenTarget);
+      }
 
-      const res = await grabMedia(bridgeSettings, payload);
-      setHistory((prev) => [
-        {
-          id: `${Date.now()}`,
-          urls: lines,
-          mode,
-          status: 'queued',
-          message:
-            typeof res.message === 'string'
-              ? res.message
-              : `Queued ${lines.length} ${mode} job${lines.length > 1 ? 's' : ''} in MediaGrabber.`,
-          timestamp: new Date().toLocaleTimeString(),
-        },
-        ...prev,
-      ]);
       setUrlInput('');
       setTimeout(() => onRefreshCatalog(), 2500);
     } catch (err) {
       setHistory((prev) => [
         {
           id: `${Date.now()}`,
-          urls: lines,
+          urls: parsedUrls,
           mode,
+          destination:
+            destinationMode === 'gallery' ||
+            (destinationMode === 'auto' && detectedShortUrls.length > 0)
+              ? 'gallery'
+              : 'youtube',
           status: 'error',
           message: err instanceof Error ? err.message : 'Failed to submit grab request.',
           timestamp: new Date().toLocaleTimeString(),
@@ -146,12 +194,24 @@ export const RemoteGrabView: React.FC<RemoteGrabViewProps> = ({
               required
               value={urlInput}
               onChange={(e) => setUrlInput(e.target.value)}
-              placeholder="https://www.youtube.com/watch?v=..."
+              placeholder="https://www.youtube.com/watch?v=... or /shorts/... or https://www.tiktok.com/..."
               className="w-full rounded-lg border border-[#1E293B] bg-[#0A0D14] p-3 font-mono-data text-sm text-[#F1F5F9] placeholder:text-[#94A3B8]/50"
             />
+            {detectedShortUrls.length > 0 && mode === 'video' && (
+              <div className="flex items-center gap-2 rounded-lg border border-[#EC4899]/35 bg-[#EC4899]/10 px-3 py-2 text-xs text-pink-200">
+                <Sparkles size={14} className="shrink-0 text-[#EC4899]" />
+                <span>
+                  Detected {detectedShortUrls.length} Short / TikTok / Reel link
+                  {detectedShortUrls.length > 1 ? 's' : ''} —{' '}
+                  {destinationMode === 'youtube'
+                    ? 'manual override set to YouTube folder.'
+                    : 'routing to Gallery & Shorts folder.'}
+                </span>
+              </div>
+            )}
           </div>
 
-          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
             <div className="space-y-1.5">
               <span className="block text-xs font-medium text-[#94A3B8]">Download Mode</span>
               <div className="flex gap-1 rounded-lg border border-[#1E293B] bg-[#0A0D14] p-1">
@@ -187,6 +247,34 @@ export const RemoteGrabView: React.FC<RemoteGrabViewProps> = ({
                     }`}
                   >
                     {pm}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="space-y-1.5">
+              <span className="block text-xs font-medium text-[#94A3B8]">Destination Folder</span>
+              <div className="flex gap-1 rounded-lg border border-[#1E293B] bg-[#0A0D14] p-1">
+                {(
+                  [
+                    { id: 'auto', label: 'Auto' },
+                    { id: 'gallery', label: 'Gallery' },
+                    { id: 'youtube', label: 'YouTube' },
+                  ] as const
+                ).map((dest) => (
+                  <button
+                    key={dest.id}
+                    type="button"
+                    onClick={() => setDestinationMode(dest.id)}
+                    className={`flex-1 rounded-md py-1.5 text-xs font-medium transition-colors ${
+                      destinationMode === dest.id
+                        ? dest.id === 'gallery'
+                          ? 'bg-[#EC4899] text-white'
+                          : 'bg-[#2563EB] text-white'
+                        : 'text-[#94A3B8] hover:text-[#F1F5F9]'
+                    }`}
+                  >
+                    {dest.label}
                   </button>
                 ))}
               </div>
@@ -246,7 +334,8 @@ export const RemoteGrabView: React.FC<RemoteGrabViewProps> = ({
                 <div className="min-w-0 flex-1 space-y-1">
                   <p className="text-sm font-medium text-[#F1F5F9]">{item.message}</p>
                   <p className="font-mono-data truncate text-xs text-[#94A3B8]">
-                    {item.mode.toUpperCase()} · {item.urls[0]}
+                    {item.mode.toUpperCase()} →{' '}
+                    {item.destination === 'gallery' ? 'GALLERY' : 'YOUTUBE'} · {item.urls[0]}
                     {item.urls.length > 1 ? ` (+${item.urls.length - 1} more)` : ''} ·{' '}
                     {item.timestamp}
                   </p>

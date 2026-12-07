@@ -27,6 +27,7 @@ import {
   extractYouTubeVideoId,
   formatBytes,
   groupYouTubeFolderByChannel,
+  isShortOrSocialVideoUrl,
   YouTubeFolderGroup,
 } from '../utils/format';
 import { MediaArtwork } from './MediaArtwork';
@@ -258,16 +259,27 @@ export const YouTubeView: React.FC<YouTubeViewProps> = ({
     setIsSyncingFolders(false);
   };
 
-  const handleGrabToMediaGrabber = async (videoUrl: string, key: string) => {
+  const handleGrabToMediaGrabber = async (videoUrl: string, key: string, title?: string) => {
     if (!connectedServer) {
       setAddError('Connect your MediaGrabber server in Settings to send downloads remotely.');
       return;
     }
+    const isShort =
+      isShortOrSocialVideoUrl(videoUrl) || (title ? /#shorts?\b/i.test(title) : false);
+    const targetLibrary: 'gallery' | 'youtube' = isShort ? 'gallery' : 'youtube';
     try {
       await grabMedia(bridgeSettings, {
         url: videoUrl,
         mode: 'video',
-        options: { embed_subtitles: true, sponsorblock: true, playlist_mode: 'single' },
+        target_library: targetLibrary,
+        options: {
+          embed_subtitles: true,
+          sponsorblock: true,
+          playlist_mode: 'single',
+          target_library: targetLibrary,
+          destination: targetLibrary,
+          is_short: isShort,
+        },
       });
       setGrabStatusMap((prev) => ({ ...prev, [key]: 'queued' }));
       setTimeout(() => onRefreshCatalog(), 3000);
@@ -756,7 +768,7 @@ export const YouTubeView: React.FC<YouTubeViewProps> = ({
                         url: video.url,
                       })
                     }
-                    onGrab={() => handleGrabToMediaGrabber(video.url, video.videoId)}
+                    onGrab={() => handleGrabToMediaGrabber(video.url, video.videoId, video.title)}
                     formatDate={formatDate}
                   />
                 ))
@@ -1077,7 +1089,7 @@ export const YouTubeView: React.FC<YouTubeViewProps> = ({
                         url: video.url,
                       })
                     }
-                    onGrab={() => handleGrabToMediaGrabber(video.url, video.videoId)}
+                    onGrab={() => handleGrabToMediaGrabber(video.url, video.videoId, video.title)}
                     formatDate={formatDate}
                   />
                 ))}
@@ -1212,7 +1224,13 @@ export const YouTubeView: React.FC<YouTubeViewProps> = ({
             <div className="flex items-center gap-2 shrink-0">
               <button
                 type="button"
-                onClick={() => handleGrabToMediaGrabber(activeEmbed.url, activeEmbed.videoId)}
+                onClick={() =>
+                  handleGrabToMediaGrabber(
+                    activeEmbed.url,
+                    activeEmbed.videoId,
+                    activeEmbed.title
+                  )
+                }
                 className="inline-flex items-center gap-1.5 rounded-lg bg-[#2563EB] px-3.5 py-1.5 text-xs font-medium text-white hover:bg-[#1D4ED8] whitespace-nowrap shrink-0"
               >
                 {grabStatusMap[activeEmbed.videoId] === 'queued' ? (

@@ -702,6 +702,30 @@ export async function grabMedia(
   });
 }
 
+export interface OrganizeShortsResponse {
+  ok: boolean;
+  movedCount: number;
+  skippedCount: number;
+  movedFiles: Array<{ from: string; to: string; title: string }>;
+  errors: string[];
+  targetDir: string;
+  catalog: ServerCatalogResponse;
+}
+
+export async function organizeShortsToGallery(): Promise<OrganizeShortsResponse> {
+  const res = await fetch('/api/server/organize-shorts', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+  });
+  const data = (await res.json().catch(() => ({}))) as Partial<OrganizeShortsResponse> & {
+    error?: string;
+  };
+  if (!res.ok) {
+    throw new Error(data.error || `Failed to organize Shorts into Gallery (${res.status})`);
+  }
+  return data as OrganizeShortsResponse;
+}
+
 export async function fetchEpubChapters(
   settings: BridgeSettings,
   item: MediaItem

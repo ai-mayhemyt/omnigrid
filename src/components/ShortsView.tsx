@@ -25,11 +25,15 @@ import { formatBytes } from '../utils/format';
 interface ShortsViewProps {
   items: MediaItem[];
   hasGalleryDir: boolean;
+  youtubeShortsCount?: number;
   isRefreshing?: boolean;
+  isOrganizing?: boolean;
+  organizeNotice?: string | null;
   onOpenDetail: (item: MediaItem) => void;
   onEditMetadata?: (item: MediaItem) => void;
   onOpenTheater?: (item: MediaItem) => void;
   onRefresh?: () => void;
+  onOrganizeToGallery?: () => void;
   onGoToSettings: () => void;
   onOpenLocalFiles: () => void;
 }
@@ -37,11 +41,15 @@ interface ShortsViewProps {
 export const ShortsView: React.FC<ShortsViewProps> = ({
   items,
   hasGalleryDir,
+  youtubeShortsCount = 0,
   isRefreshing = false,
+  isOrganizing = false,
+  organizeNotice = null,
   onOpenDetail,
   onEditMetadata,
   onOpenTheater,
   onRefresh,
+  onOrganizeToGallery,
   onGoToSettings,
   onOpenLocalFiles,
 }) => {
@@ -115,6 +123,7 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
         v.play().catch(() => {
           // If unmuted autoplay is blocked, retry muted
           v.muted = true;
+          setMuted(true);
           v.play().catch(() => {});
         });
       } else {
@@ -232,6 +241,52 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
           )}
         </div>
       </div>
+
+      {/* Organize YouTube Shorts -> Gallery Folder Strip */}
+      {(youtubeShortsCount > 0 || organizeNotice) && (
+        <div className="flex flex-col justify-between gap-3 rounded-xl border border-[#EC4899]/35 bg-[#111622] px-4 py-3 sm:flex-row sm:items-center">
+          <div className="min-w-0 space-y-0.5">
+            {youtubeShortsCount > 0 ? (
+              <p className="text-xs font-medium text-[#F1F5F9]">
+                {youtubeShortsCount} Short{youtubeShortsCount > 1 ? 's' : ''} detected inside your
+                YouTube folder{' '}
+                <span className="text-[#94A3B8]">
+                  (already filtered out of 16:9 YouTube view).
+                </span>
+              </p>
+            ) : null}
+            {organizeNotice && (
+              <p className="text-xs text-emerald-300">{organizeNotice}</p>
+            )}
+          </div>
+          {youtubeShortsCount > 0 && (
+            <div className="flex shrink-0 items-center gap-2">
+              {hasGalleryDir && onOrganizeToGallery ? (
+                <button
+                  type="button"
+                  disabled={isOrganizing}
+                  onClick={onOrganizeToGallery}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-[#EC4899] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[#DB2777] disabled:opacity-50 whitespace-nowrap"
+                >
+                  <RefreshCw size={13} className={isOrganizing ? 'animate-spin' : ''} />
+                  {isOrganizing
+                    ? 'Moving Shorts...'
+                    : `Move ${youtubeShortsCount} Short${youtubeShortsCount > 1 ? 's' : ''} → Gallery`}
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={onGoToSettings}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-[#EC4899]/50 bg-[#EC4899]/15 px-3.5 py-1.5 text-xs font-semibold text-pink-200 hover:bg-[#EC4899]/25 whitespace-nowrap"
+                >
+                  <Settings size={13} />
+                  Set Gallery Folder to Move Files
+                </button>
+              )}
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Empty State */}
       {filteredItems.length === 0 ? (

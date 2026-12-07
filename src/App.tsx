@@ -52,6 +52,7 @@ import {
   fetchServerCatalog,
   fetchServerConfig,
   fetchServerRadio,
+  organizeShortsToGallery,
   refreshAllMetadata,
   restoreServerRadioPresets,
   saveServerBridgeConfig,
@@ -183,6 +184,8 @@ export default function App() {
     Record<string, Partial<MediaItem>>
   >({});
   const [isRefreshingMetadata, setIsRefreshingMetadata] = useState(false);
+  const [isOrganizingShorts, setIsOrganizingShorts] = useState(false);
+  const [shortsOrganizeNotice, setShortsOrganizeNotice] = useState<string | null>(null);
   const [isSavingServerConfig, setIsSavingServerConfig] = useState(false);
   const [serverSaveMessage, setServerSaveMessage] = useState<string | null>(null);
 
@@ -674,6 +677,35 @@ export default function App() {
       ]),
     [serverCatalog, galleryBridgeItems, cinemaItems, dedupeById]
   );
+
+  const youtubeSourceShortsCount = useMemo(
+    () => shortsAndGalleryItems.filter((i) => i.sourceLibrary === 'youtube').length,
+    [shortsAndGalleryItems]
+  );
+
+  const handleOrganizeShortsToGallery = useCallback(async () => {
+    setIsOrganizingShorts(true);
+    setShortsOrganizeNotice(null);
+    try {
+      const res = await organizeShortsToGallery();
+      if (res.catalog) setServerCatalog(res.catalog);
+      if (res.movedCount > 0) {
+        setShortsOrganizeNotice(
+          `Moved ${res.movedCount} Short${res.movedCount > 1 ? 's' : ''} into ${res.targetDir}`
+        );
+      } else if (res.errors.length > 0) {
+        setShortsOrganizeNotice(`Completed with warnings: ${res.errors[0]}`);
+      } else {
+        setShortsOrganizeNotice('All detected Shorts are already in your Gallery folder.');
+      }
+    } catch (err) {
+      setShortsOrganizeNotice(
+        err instanceof Error ? err.message : 'Unable to move YouTube Shorts into Gallery.'
+      );
+    } finally {
+      setIsOrganizingShorts(false);
+    }
+  }, []);
 
   const serverTotalCount = serverCatalog
     ? serverCatalog.counts.movies +
@@ -1756,7 +1788,10 @@ export default function App() {
                   (serverConfig.galleryDirs && serverConfig.galleryDirs.length > 0) ||
                   connectedServer?.libraries?.gallery
               )}
+              youtubeShortsCount={youtubeSourceShortsCount}
               isRefreshing={isSyncing}
+              isOrganizing={isOrganizingShorts}
+              organizeNotice={shortsOrganizeNotice}
               onOpenDetail={(item) => setDetailMediaItem(item)}
               onEditMetadata={(item) => setEditingMetadataItem(item)}
               onOpenTheater={(item) => {
@@ -1764,6 +1799,7 @@ export default function App() {
                 setActiveVideo(item);
               }}
               onRefresh={() => syncAllCatalogs(bridgeSettings)}
+              onOrganizeToGallery={handleOrganizeShortsToGallery}
               onGoToSettings={() => setActivePillar('settings')}
               onOpenLocalFiles={() => fileInputRef.current?.click()}
             />

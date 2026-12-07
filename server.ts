@@ -1208,6 +1208,10 @@ async function startServer() {
     posterUrl?: string;
     backdropUrl?: string;
     logoUrl?: string;
+    width?: number;
+    height?: number;
+    aspectRatio?: number;
+    isShort?: boolean;
     provider: string;
     updatedAt: number;
   }
@@ -1250,6 +1254,7 @@ async function startServer() {
     lyricsPath?: string;
     extension: string;
     isShort?: boolean;
+    aspectRatio?: number;
     mediaType?: 'video' | 'image';
   }
 
@@ -2773,6 +2778,140 @@ async function startServer() {
     return fs.existsSync(full) ? full : undefined;
   }
 
+  function inspectYtdlpInfoJson(
+    dirPath: string,
+    baseName: string
+  ): { isShort: boolean; aspectRatio?: number; width?: number; height?: number } | null {
+    const infoPath = path.join(dirPath, `${baseName}.info.json`);
+    if (!fs.existsSync(infoPath)) return null;
+    try {
+      const stat = fs.statSync(infoPath);
+      if (stat.size > 2 * 1024 * 1024) return null;
+      const raw = fs.readFileSync(infoPath, 'utf8');
+      const parsed = JSON.parse(raw) as {
+        webpage_url?: string;
+        original_url?: string;
+        extractor_key?: string;
+        extractor?: string;
+        width?: number;
+        height?: number;
+        aspect_ratio?: number;
+        tags?: string[];
+        title?: string;
+      };
+      const urlText = `${parsed.webpage_url || ''} ${parsed.original_url || ''}`.toLowerCase();
+      const extractorText = `${parsed.extractor_key || ''} ${parsed.extractor || ''}`.toLowerCase();
+      const tagText = Array.isArray(parsed.tags) ? parsed.tags.join(' ').toLowerCase() : '';
+      const width = typeof parsed.width === 'number' && parsed.width > 0 ? parsed.width : undefined;
+      const height = typeof parsed.height === 'number' && parsed.height > 0 ? parsed.height : undefined;
+      let aspectRatio =
+        width && height
+          ? Number((width / height).toFixed(3))
+          : typeof parsed.aspect_ratio === 'number' && parsed.aspect_ratio > 0
+            ? Number(parsed.aspect_ratio.toFixed(3))
+            : undefined;
+
+      const isVertical = aspectRatio !== undefined && aspectRatio > 0 && aspectRatio < 0.88;
+      const isShortSource =
+        urlText.includes('/shorts/') ||
+        urlText.includes('tiktok.com') ||
+        urlText.includes('instagram.com/reel') ||
+        urlText.includes('facebook.com/reel') ||
+        urlText.includes('snapchat.com/spotlight') ||
+        extractorText.includes('tiktok') ||
+        extractorText.includes('instagram') ||
+        tagText.includes('shorts');
+
+      return {
+        isShort: Boolean(isVertical || isShortSource),
+        aspectRatio,
+        width,
+        height,
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  async function probeVideoDimensions(
+    ffprobePath: string,
+    filePath: string
+  ): Promise<{ width: number; height: number; aspectRatio: number; isShort: boolean } | null> {
+    try {
+      const { stdout } = await execFileAsync(
+        ffprobePath,
+        [
+          '-v',
+          'quiet',
+          '-print_format',
+          'json',
+          '-select_streams',
+          'v:0',
+          '-show_entries',
+          'stream=width,height',
+          filePath,
+        ],
+        4500
+      );
+      const parsed = JSON.parse(stdout) as {
+        streams?: Array<{ width?: number; height?: number }>;
+      };
+      const stream = parsed.streams?.[0];
+      const width = typeof stream?.width === 'number' ? stream.width : 0;
+      const height = typeof stream?.height === 'number' ? stream.height : 0;
+      if (width <= 0 || height <= 0) return null;
+      const aspectRatio = Number((width / height).toFixed(3));
+      return {
+        width,
+        height,
+        aspectRatio,
+        isShort: aspectRatio < 0.88,
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  let dimensionBgRunning = false;
+  function triggerBackgroundDimensionProbe(
+    candidates: Array<{ id: string; filePath: string; title: string }>,
+    config: ServerDirectoryConfig
+  ) {
+    if (dimensionBgRunning) return;
+    const uncached = candidates.filter((c) => !metadataCache.has(`dim::${c.id}`));
+    if (uncached.length === 0) return;
+
+    dimensionBgRunning = true;
+    (async () => {
+      const ffprobe = await resolveBinaryPath(config.transcoding?.ffprobePath || '', 'ffprobe');
+      if (!ffprobe.path) {
+        dimensionBgRunning = false;
+        return;
+      }
+      for (const item of uncached.slice(0, 40)) {
+        if (!fs.existsSync(item.filePath)) continue;
+        const dims = await probeVideoDimensions(ffprobe.path, item.filePath);
+        if (dims) {
+          metadataCache.set(`dim::${item.id}`, {
+            cacheKey: `dim::${item.id}`,
+            title: item.title,
+            width: dims.width,
+            height: dims.height,
+            aspectRatio: dims.aspectRatio,
+            isShort: dims.isShort,
+            provider: 'ffprobe-dim',
+            updatedAt: Date.now(),
+          });
+          scheduleSaveMetadataCache();
+        }
+        await new Promise((r) => setTimeout(r, 40));
+      }
+      dimensionBgRunning = false;
+    })().catch(() => {
+      dimensionBgRunning = false;
+    });
+  }
+
   async function scanDirectoryLibrary(
     rootDir: string,
     libraryKey: 'movies' | 'tv' | 'youtube' | 'gallery' | 'music' | 'comics' | 'books' | 'audiobooks',
@@ -2800,6 +2939,7 @@ async function startServer() {
       genres?: string[];
       rating?: string;
       isShort?: boolean;
+      aspectRatio?: number;
       mediaType?: 'video' | 'image';
       streamUrl: string;
       downloadUrl: string;
@@ -2811,6 +2951,8 @@ async function startServer() {
       chaptersUrl?: string;
       pagesUrl?: string;
       _cacheKey?: string;
+      _fullPath?: string;
+      _rootDir?: string;
     }> = [];
 
     if (!rootDir) return { items, error: undefined as string | undefined };
@@ -3004,8 +3146,20 @@ async function startServer() {
         const manualLogo = Boolean(idOverride?.logoUrl);
 
         const hayLower = `${title} ${entry.name} ${relativePath}`.toLowerCase();
+        const dimRecord =
+          libraryKey === 'youtube' || libraryKey === 'gallery'
+            ? metadataCache.get(`dim::${id}`)
+            : undefined;
+        const infoMeta =
+          (libraryKey === 'youtube' || libraryKey === 'gallery') && !isGalleryImage
+            ? inspectYtdlpInfoJson(currentDir, baseName)
+            : null;
+        const aspectRatio = dimRecord?.aspectRatio ?? infoMeta?.aspectRatio;
         const isShort =
           (libraryKey === 'gallery' && !isGalleryImage) ||
+          Boolean(dimRecord?.isShort) ||
+          Boolean(infoMeta?.isShort) ||
+          (typeof aspectRatio === 'number' && aspectRatio > 0 && aspectRatio < 0.88) ||
           hayLower.includes('#short') ||
           hayLower.includes('/shorts/') ||
           hayLower.includes('/tiktok/') ||
@@ -3040,6 +3194,7 @@ async function startServer() {
           lyricsPath,
           extension: ext,
           isShort,
+          aspectRatio,
           mediaType,
         });
 
@@ -3077,6 +3232,7 @@ async function startServer() {
           genres,
           rating,
           isShort,
+          aspectRatio,
           mediaType,
           streamUrl: `/api/server/stream?id=${encodeURIComponent(id)}`,
           downloadUrl: `/api/server/stream?id=${encodeURIComponent(id)}&download=1`,
@@ -3095,6 +3251,8 @@ async function startServer() {
           pagesUrl:
             ext === '.cbz' ? `/api/server/cbz/pages?id=${encodeURIComponent(id)}` : undefined,
           _cacheKey: cacheKey,
+          _fullPath: fullPath,
+          _rootDir: resolvedRoot,
         });
       }
     }
@@ -3184,8 +3342,15 @@ async function startServer() {
       }));
     triggerBackgroundMetadataEnrichment(bgCandidates, config);
 
-    const stripInternal = <T extends { _cacheKey?: string }>(arr: T[]) =>
-      arr.map(({ _cacheKey: _unused, ...rest }) => rest);
+    const dimCandidates = [...ytRes.items, ...galleryRes.items]
+      .filter((i) => i.mediaType !== 'image' && Boolean(i._fullPath) && !metadataCache.has(`dim::${i.id}`))
+      .map((i) => ({ id: i.id, filePath: i._fullPath!, title: i.title }));
+    if (dimCandidates.length > 0) {
+      triggerBackgroundDimensionProbe(dimCandidates, config);
+    }
+
+    const stripInternal = <T extends { _cacheKey?: string; _fullPath?: string; _rootDir?: string }>(arr: T[]) =>
+      arr.map(({ _cacheKey: _unused, _fullPath: _fp, _rootDir: _rd, ...rest }) => rest);
 
     return {
       generatedAt: new Date().toISOString(),
@@ -3547,6 +3712,230 @@ async function startServer() {
     const config = loadServerConfig();
     const catalog = await scanAllServerLibraries(config);
     res.json(catalog);
+  });
+
+  function moveFileCrossDeviceSafe(srcPath: string, destPath: string): void {
+    try {
+      fs.renameSync(srcPath, destPath);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code === 'EXDEV') {
+        fs.copyFileSync(srcPath, destPath);
+        fs.unlinkSync(srcPath);
+      } else {
+        throw err;
+      }
+    }
+  }
+
+  function resolveUniqueDestBase(destDir: string, baseName: string, ext: string): string {
+    const cleanBase = baseName.trim() || 'short_clip';
+    if (!fs.existsSync(path.join(destDir, `${cleanBase}${ext}`))) {
+      return cleanBase;
+    }
+    let counter = 2;
+    while (counter < 1000) {
+      const candidate = `${cleanBase} (${counter})`;
+      if (!fs.existsSync(path.join(destDir, `${candidate}${ext}`))) {
+        return candidate;
+      }
+      counter++;
+    }
+    return `${cleanBase}_${Date.now()}`;
+  }
+
+  app.post('/api/server/organize-shorts', async (_req: Request, res: Response) => {
+    const config = loadServerConfig();
+    const getDirs = (single: string, multi?: string[]) =>
+      multi && multi.length > 0 ? multi : normalizeDirList(single);
+
+    const youtubeDirs = getDirs(config.youtubeDir, config.youtubeDirs);
+    const galleryDirs = getDirs(config.galleryDir || '', config.galleryDirs);
+
+    if (galleryDirs.length === 0) {
+      res.status(400).json({
+        error: 'No Gallery / Shorts folder is configured. Set one in Settings first.',
+      });
+      return;
+    }
+
+    const resolvedGalleryRoot = path.resolve(galleryDirs[0]);
+    try {
+      fs.mkdirSync(resolvedGalleryRoot, { recursive: true });
+      if (!fs.statSync(resolvedGalleryRoot).isDirectory()) {
+        res.status(400).json({ error: `Gallery path is not a directory: ${resolvedGalleryRoot}` });
+        return;
+      }
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : `Cannot access Gallery folder: ${resolvedGalleryRoot}`,
+      });
+      return;
+    }
+
+    if (youtubeDirs.length === 0) {
+      const catalog = await scanAllServerLibraries(config);
+      res.json({
+        ok: true,
+        movedCount: 0,
+        skippedCount: 0,
+        movedFiles: [],
+        errors: [],
+        targetDir: path.join(resolvedGalleryRoot, 'Shorts'),
+        catalog,
+      });
+      return;
+    }
+
+    const targetShortsRoot = path.join(resolvedGalleryRoot, 'Shorts');
+    fs.mkdirSync(targetShortsRoot, { recursive: true });
+
+    const ytScan = await scanMultipleDirectoriesLibrary(
+      youtubeDirs,
+      'youtube',
+      VIDEO_EXTS,
+      'cinema',
+      config
+    );
+
+    const ffprobe = await resolveBinaryPath(config.transcoding?.ffprobePath || '', 'ffprobe');
+    const resolvedYoutubeRoots = youtubeDirs.map((d) => path.resolve(d));
+
+    const movedFiles: Array<{ from: string; to: string; title: string }> = [];
+    const errors: string[] = [];
+    let skippedCount = 0;
+
+    for (const item of ytScan.items) {
+      const srcPath = item._fullPath ? path.resolve(item._fullPath) : '';
+      const srcRoot = item._rootDir ? path.resolve(item._rootDir) : '';
+      if (
+        !srcPath ||
+        !srcRoot ||
+        !resolvedYoutubeRoots.some((r) => srcPath.startsWith(r + path.sep)) ||
+        !fs.existsSync(srcPath)
+      ) {
+        skippedCount++;
+        continue;
+      }
+
+      let isShortVideo = Boolean(item.isShort);
+      if (!isShortVideo && !metadataCache.has(`dim::${item.id}`) && ffprobe.path) {
+        const dims = await probeVideoDimensions(ffprobe.path, srcPath);
+        if (dims) {
+          metadataCache.set(`dim::${item.id}`, {
+            cacheKey: `dim::${item.id}`,
+            title: item.title,
+            width: dims.width,
+            height: dims.height,
+            aspectRatio: dims.aspectRatio,
+            isShort: dims.isShort,
+            provider: 'ffprobe-dim',
+            updatedAt: Date.now(),
+          });
+          scheduleSaveMetadataCache();
+          isShortVideo = dims.isShort;
+        }
+      }
+
+      if (!isShortVideo) {
+        skippedCount++;
+        continue;
+      }
+
+      try {
+        const relInsideRoot = path.relative(srcRoot, srcPath);
+        const relDir = path.dirname(relInsideRoot);
+        const cleanSubdir =
+          relDir && relDir !== '.' && relDir.toLowerCase() !== 'shorts'
+            ? relDir
+            : '';
+        const destDir = cleanSubdir
+          ? path.resolve(targetShortsRoot, cleanSubdir)
+          : targetShortsRoot;
+
+        // Enforce strict confinement inside resolvedGalleryRoot
+        if (
+          destDir !== resolvedGalleryRoot &&
+          !destDir.startsWith(resolvedGalleryRoot + path.sep)
+        ) {
+          errors.push(`Skipped unsafe destination for ${item.filename}`);
+          continue;
+        }
+
+        fs.mkdirSync(destDir, { recursive: true });
+        const ext = path.extname(srcPath);
+        const srcDir = path.dirname(srcPath);
+        const baseName = path.basename(srcPath, ext);
+        const destBase = resolveUniqueDestBase(destDir, baseName, ext);
+        const destPath = path.join(destDir, `${destBase}${ext}`);
+
+        if (!destPath.startsWith(resolvedGalleryRoot + path.sep)) {
+          errors.push(`Skipped unsafe target file path for ${item.filename}`);
+          continue;
+        }
+
+        moveFileCrossDeviceSafe(srcPath, destPath);
+
+        // Move matching exact-basename sidecar files (.info.json, thumbnails, subtitles, .nfo)
+        const sidecarSuffixes = [
+          '.info.json',
+          '.description',
+          '.nfo',
+          '.jpg',
+          '.jpeg',
+          '.png',
+          '.webp',
+          '.vtt',
+          '.en.vtt',
+          '.srt',
+          '.en.srt',
+        ];
+        for (const suffix of sidecarSuffixes) {
+          const sidecarSrc = path.join(srcDir, `${baseName}${suffix}`);
+          if (fs.existsSync(sidecarSrc) && fs.statSync(sidecarSrc).isFile()) {
+            const sidecarDest = path.join(destDir, `${destBase}${suffix}`);
+            if (!fs.existsSync(sidecarDest)) {
+              try {
+                moveFileCrossDeviceSafe(sidecarSrc, sidecarDest);
+              } catch {
+                // Keep non-fatal sidecar errors from aborting the move
+              }
+            }
+          }
+        }
+
+        // Preserve any manual id:: override & cached dimensions under the new gallery ID
+        const newId = makeServerFileId(destPath, 'gallery');
+        const oldOverride = metadataCache.get(`id::${item.id}`);
+        if (oldOverride) {
+          metadataCache.set(`id::${newId}`, { ...oldOverride, cacheKey: `id::${newId}` });
+          metadataCache.delete(`id::${item.id}`);
+        }
+        const oldDim = metadataCache.get(`dim::${item.id}`);
+        if (oldDim) {
+          metadataCache.set(`dim::${newId}`, { ...oldDim, cacheKey: `dim::${newId}` });
+          metadataCache.delete(`dim::${item.id}`);
+        }
+        scheduleSaveMetadataCache();
+
+        movedFiles.push({ from: srcPath, to: destPath, title: item.title });
+      } catch (err) {
+        errors.push(
+          `${item.filename}: ${err instanceof Error ? err.message : 'Failed to move file'}`
+        );
+      }
+    }
+
+    const catalog = await scanAllServerLibraries(config);
+    res.json({
+      ok: true,
+      movedCount: movedFiles.length,
+      skippedCount,
+      movedFiles,
+      errors,
+      targetDir: targetShortsRoot,
+      catalog,
+    });
   });
 
   app.get('/api/server/stream', async (req: Request, res: Response) => {

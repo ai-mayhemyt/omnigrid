@@ -260,6 +260,8 @@ export function splitCinemaCategories(
   const tvShows: MediaItem[] = [];
   const youtubeVideos: MediaItem[] = [];
   for (const item of cinemaItems) {
+    // Route vertical Shorts/TikToks/Reels exclusively to Shorts & Gallery even if yt-dlp saved them into YouTube
+    if (isShortOrVerticalItem(item)) continue;
     if (item.sourceLibrary === 'youtube') {
       youtubeVideos.push(item);
     } else if (item.sourceLibrary === 'tv') {
@@ -293,6 +295,22 @@ export function isShortOrVerticalItem(item: MediaItem): boolean {
     haystack.includes('\\tiktok\\') ||
     haystack.includes('tiktok') ||
     haystack.includes('reels')
+  );
+}
+
+export function isShortOrSocialVideoUrl(rawUrl: string): boolean {
+  const lower = rawUrl.trim().toLowerCase();
+  if (!lower) return false;
+  return (
+    lower.includes('youtube.com/shorts/') ||
+    lower.includes('youtu.be/shorts/') ||
+    lower.includes('tiktok.com/') ||
+    lower.includes('vm.tiktok.com/') ||
+    lower.includes('vt.tiktok.com/') ||
+    lower.includes('instagram.com/reel') ||
+    lower.includes('instagram.com/reels') ||
+    lower.includes('facebook.com/reel') ||
+    lower.includes('snapchat.com/spotlight')
   );
 }
 
