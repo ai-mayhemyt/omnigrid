@@ -1,7 +1,8 @@
 import 'dotenv/config';
 import { execFile, spawn } from 'child_process';
 import crypto from 'crypto';
-import express, { Request, Response } from 'express';
+import express from 'express';
+import type { Request, Response } from 'express';
 import fs from 'fs';
 import http from 'http';
 import https from 'https';
@@ -11,7 +12,6 @@ import os from 'os';
 import path from 'path';
 import { Readable } from 'stream';
 import { fileURLToPath } from 'url';
-import { createServer as createViteServer } from 'vite';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -6086,6 +6086,7 @@ async function startServer() {
   const httpServer = http.createServer(app);
 
   if (!IS_PROD) {
+    const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: {
         middlewareMode: true,
@@ -6096,15 +6097,59 @@ async function startServer() {
     app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(__dirname, 'dist');
-    app.use(express.static(distDir));
-    app.use((_req, res) => {
-      res.sendFile(path.join(distDir, 'index.html'));
+    const indexHtml = path.join(distDir, 'index.html');
+    if (!fs.existsSync(indexHtml)) {
+      console.warn(
+        `[OmniGrid] Warning: ${indexHtml} not found. Run "npm run build" before starting production mode.`
+      );
+    }
+    app.use(
+      express.static(distDir, {
+        setHeaders: (res, filePath) => {
+          const base = path.basename(filePath);
+          if (base === 'index.html' || base === 'sw.js' || base === 'registerSW.js') {
+            res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+          }
+        },
+      })
+    );
+    app.use((req, res, next) => {
+      if (
+        req.method !== 'GET' ||
+        req.path.startsWith('/api/') ||
+        req.path.startsWith('/assets/') ||
+        req.path.startsWith('/src/') ||
+        Boolean(path.extname(req.path))
+      ) {
+        res.status(404).end();
+        return;
+      }
+      res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+      res.sendFile(indexHtml);
     });
   }
+
+  httpServer.on('error', (err: NodeJS.ErrnoException) => {
+    if (err.code === 'EADDRINUSE') {
+      console.error(
+        `[OmniGrid] Port ${PORT} is already in use. Stop the existing process or run with a different PORT.`
+      );
+    } else if (err.code === 'EACCES') {
+      console.error(
+        `[OmniGrid] Permission denied binding to port ${PORT}. Use port >= 1024 or run via systemd/sudo.`
+      );
+    } else {
+      console.error('[OmniGrid] Server startup error:', err);
+    }
+    process.exit(1);
+  });
 
   httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(`OmniGrid server running on http://0.0.0.0:${PORT}`);
   });
 }
 
-startServer();
+startServer().catch((err) => {
+  console.error('[OmniGrid] Fatal startup error:', err);
+  process.exit(1);
+});

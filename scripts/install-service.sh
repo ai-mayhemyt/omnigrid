@@ -96,9 +96,26 @@ StandardError=journal
 WantedBy=multi-user.target
 EOF
 
+if [[ -f "${DATA_DIR}/omnigrid.pid" ]]; then
+  OLD_PID="$(cat "${DATA_DIR}/omnigrid.pid" 2>/dev/null || true)"
+  if [[ -n "${OLD_PID}" ]] && kill -0 "${OLD_PID}" 2>/dev/null; then
+    echo "Stopping previous background OmniGrid process (PID ${OLD_PID})..."
+    kill "${OLD_PID}" 2>/dev/null || true
+    sleep 1
+  fi
+  rm -f "${DATA_DIR}/omnigrid.pid"
+fi
+
 systemctl daemon-reload
 systemctl enable omnigrid.service
 systemctl restart omnigrid.service
+sleep 1.5
+
+if ! systemctl is-active --quiet omnigrid.service; then
+  echo "Error: omnigrid.service failed to start. Recent logs:"
+  journalctl -u omnigrid.service -n 30 --no-pager || true
+  exit 1
+fi
 
 echo ""
 echo "OmniGrid systemd service installed and started on port ${PORT}."
