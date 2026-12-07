@@ -1,4 +1,5 @@
 import React, { useState } from 'react';
+import { createPortal } from 'react-dom';
 import { Download, Share, Smartphone, X } from 'lucide-react';
 import { usePWAInstall } from '../hooks/usePWAInstall';
 
@@ -43,56 +44,59 @@ export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({ compact = fa
           Install App
         </button>
 
-        {showIOSGuide && (
-          <div
-            className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm"
-            role="dialog"
-            aria-modal="true"
-            aria-label="Install OmniGrid on iOS"
-          >
-            <div className="w-full max-w-sm rounded-2xl border border-[#1E293B] bg-[#0B0F18] p-6 shadow-2xl">
-              <div className="flex items-center justify-between">
-                <h3 className="font-display text-base font-bold text-[#F1F5F9]">
-                  Install OmniGrid App
-                </h3>
+        {showIOSGuide &&
+          typeof document !== 'undefined' &&
+          createPortal(
+            <div
+              className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm"
+              role="dialog"
+              aria-modal="true"
+              aria-label="Install OmniGrid on iOS"
+            >
+              <div className="w-full max-w-sm rounded-2xl border border-[#1E293B] bg-[#0B0F18] p-6 shadow-2xl">
+                <div className="flex items-center justify-between">
+                  <h3 className="font-display text-base font-bold text-[#F1F5F9]">
+                    Install OmniGrid App
+                  </h3>
+                  <button
+                    type="button"
+                    onClick={() => setShowIOSGuide(false)}
+                    aria-label="Close Install Guide"
+                    className="rounded-lg p-1 text-[#94A3B8] hover:text-white"
+                  >
+                    <X size={16} />
+                  </button>
+                </div>
+                <div className="mt-3 space-y-2.5 text-sm text-[#CBD5E1]">
+                  <p className="flex items-center gap-2">
+                    <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-[#2563EB]/20 font-mono-data text-xs text-[#38BDF8]">
+                      1
+                    </span>
+                    <span>
+                      Tap the <Share size={13} className="mx-1 inline text-[#38BDF8]" />
+                      <strong>Share</strong> button in Safari.
+                    </span>
+                  </p>
+                  <p className="flex items-center gap-2">
+                    <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-[#2563EB]/20 font-mono-data text-xs text-[#38BDF8]">
+                      2
+                    </span>
+                    <span>
+                      Scroll down and tap <strong>Add to Home Screen</strong>.
+                    </span>
+                  </p>
+                </div>
                 <button
                   type="button"
                   onClick={() => setShowIOSGuide(false)}
-                  aria-label="Close Install Guide"
-                  className="rounded-lg p-1 text-[#94A3B8] hover:text-white"
+                  className="mt-5 w-full rounded-lg bg-[#2563EB] py-2.5 text-xs font-semibold text-white hover:bg-[#1D4ED8]"
                 >
-                  <X size={16} />
+                  Got It
                 </button>
               </div>
-              <div className="mt-3 space-y-2.5 text-sm text-[#CBD5E1]">
-                <p className="flex items-center gap-2">
-                  <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-[#2563EB]/20 font-mono-data text-xs text-[#38BDF8]">
-                    1
-                  </span>
-                  <span>
-                    Tap the <Share size={13} className="mx-1 inline text-[#38BDF8]" />
-                    <strong>Share</strong> button in Safari.
-                  </span>
-                </p>
-                <p className="flex items-center gap-2">
-                  <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-[#2563EB]/20 font-mono-data text-xs text-[#38BDF8]">
-                    2
-                  </span>
-                  <span>
-                    Scroll down and tap <strong>Add to Home Screen</strong>.
-                  </span>
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={() => setShowIOSGuide(false)}
-                className="mt-5 w-full rounded-lg bg-[#2563EB] py-2.5 text-xs font-semibold text-white hover:bg-[#1D4ED8]"
-              >
-                Got It
-              </button>
-            </div>
-          </div>
-        )}
+            </div>,
+            document.body
+          )}
       </>
     );
   }

@@ -2191,8 +2191,8 @@ export default function App() {
       {/* Main Content Shell */}
       <div className="flex min-w-0 flex-1 flex-col">
         {/* Floating Translucent Streaming Top Bar */}
-        <header className="sticky top-0 z-30 flex items-center justify-between gap-4 border-b border-[#1E293B]/80 bg-[#0A0D14]/80 px-4 py-3 backdrop-blur-xl lg:px-8">
-          <div className="flex min-w-0 flex-1 items-center gap-3">
+        <header className="sticky top-0 z-30 flex flex-wrap items-center justify-between gap-2.5 border-b border-[#1E293B]/80 bg-[#0A0D14]/85 px-4 py-2.5 backdrop-blur-xl lg:px-6">
+          <div className="flex min-w-[180px] flex-1 items-center gap-2.5">
             <button
               type="button"
               onClick={() => setMobileNavOpen(true)}
@@ -2202,8 +2202,8 @@ export default function App() {
               <Menu size={18} />
             </button>
 
-            <div className="relative flex w-full max-w-md items-center gap-2">
-              <div className="relative flex-1">
+            <div className="relative flex min-w-0 w-full max-w-md items-center gap-2">
+              <div className="relative min-w-0 flex-1">
                 <Search
                   size={15}
                   className="pointer-events-none absolute top-1/2 left-3.5 -translate-y-1/2 text-[#94A3B8]"
@@ -2213,14 +2213,14 @@ export default function App() {
                   value={globalQuery}
                   onChange={(e) => setGlobalQuery(e.target.value)}
                   placeholder="Search cinema, Live TV, YouTube, music, books..."
-                  className="h-9 w-full rounded-full border border-[#1E293B] bg-[#111622]/90 pr-4 pl-10 text-sm text-[#F1F5F9] placeholder:text-[#94A3B8]/60 transition-colors focus:border-[#2563EB]"
+                  className="h-9 w-full min-w-0 rounded-full border border-[#1E293B] bg-[#111622]/90 pr-3 pl-9 text-sm text-[#F1F5F9] placeholder:text-[#94A3B8]/60 transition-colors focus:border-[#2563EB]"
                 />
               </div>
               <button
                 type="button"
                 onClick={() => setShowGlobalSearch(true)}
                 title="Command Palette Search (Cmd/Ctrl + K)"
-                className="hidden sm:inline-flex h-9 items-center gap-1 rounded-full border border-[#1E293B] bg-[#111622] px-3 font-mono-data text-[11px] text-[#94A3B8] hover:border-[#2563EB] hover:text-white whitespace-nowrap shrink-0"
+                className="hidden xl:inline-flex h-9 items-center gap-1 rounded-full border border-[#1E293B] bg-[#111622] px-3 font-mono-data text-[11px] text-[#94A3B8] hover:border-[#2563EB] hover:text-white whitespace-nowrap shrink-0"
               >
                 ⌘K
               </button>
@@ -2324,7 +2324,7 @@ export default function App() {
             </div>
           </div>
 
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex flex-wrap items-center justify-end gap-1.5 sm:gap-2 max-w-full">
             <PWAInstallButton compact />
 
             <button
@@ -2332,21 +2332,22 @@ export default function App() {
               onClick={() => setTvMode((t) => !t)}
               title="Toggle TV / Remote D-Pad Mode"
               aria-label="Toggle TV D-Pad Mode"
-              className={`hidden sm:inline-flex h-9 items-center gap-1.5 rounded-full border px-3 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+              className={`hidden sm:inline-flex h-9 items-center gap-1.5 rounded-full border px-2.5 xl:px-3 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
                 tvMode
                   ? 'border-[#38BDF8] bg-[#38BDF8]/15 text-[#38BDF8]'
                   : 'border-[#1E293B] bg-[#111622] text-[#CBD5E1] hover:text-white'
               }`}
             >
               <Gamepad2 size={14} />
-              <span>{tvMode ? 'TV Mode On' : 'TV Mode'}</span>
+              <span className="hidden 2xl:inline">{tvMode ? 'TV Mode On' : 'TV Mode'}</span>
             </button>
 
             <button
               type="button"
               onClick={() => setShowProfileGate(true)}
               aria-label={`Active Profile: ${activeProfile.name}`}
-              className="inline-flex h-9 items-center gap-2 rounded-full border border-[#1E293B] bg-[#111622] pr-3 pl-1.5 text-xs font-medium text-[#F1F5F9] hover:border-[#2563EB] whitespace-nowrap shrink-0"
+              title={`Profile: ${activeProfile.name}`}
+              className="inline-flex h-9 items-center gap-2 rounded-full border border-[#1E293B] bg-[#111622] px-1.5 xl:pr-3 text-xs font-medium text-[#F1F5F9] hover:border-[#2563EB] whitespace-nowrap shrink-0"
             >
               <span
                 className="flex h-6 w-6 items-center justify-center rounded-full text-xs"
@@ -2354,7 +2355,7 @@ export default function App() {
               >
                 {activeProfile.avatarEmoji || activeProfile.name.charAt(0).toUpperCase()}
               </span>
-              <span className="hidden md:inline">{activeProfile.name}</span>
+              <span className="hidden xl:inline">{activeProfile.name}</span>
             </button>
 
             {/* Notifications Bell & Inbox Popover */}
@@ -2463,18 +2464,22 @@ export default function App() {
               type="button"
               onClick={() => syncAllCatalogs(bridgeSettings)}
               disabled={isSyncing}
-              className="hidden sm:inline-flex items-center gap-1.5 rounded-full border border-[#1E293B] bg-[#111622] px-3.5 py-1.5 text-xs font-medium text-[#F1F5F9] hover:bg-[#161D2D] disabled:opacity-50 whitespace-nowrap shrink-0"
+              title="Rescan Server"
+              aria-label="Rescan Server"
+              className="hidden sm:inline-flex h-9 items-center gap-1.5 rounded-full border border-[#1E293B] bg-[#111622] px-2.5 xl:px-3.5 text-xs font-medium text-[#F1F5F9] hover:bg-[#161D2D] disabled:opacity-50 whitespace-nowrap shrink-0"
             >
               <RefreshCw size={13} className={isSyncing ? 'animate-spin' : ''} />
-              Rescan Server
+              <span className="hidden xl:inline">Rescan Server</span>
             </button>
             <button
               type="button"
               onClick={() => fileInputRef.current?.click()}
-              className="hidden md:inline-flex items-center gap-1.5 rounded-full bg-[#2563EB] px-4 py-1.5 text-xs font-medium text-white hover:bg-[#1D4ED8] whitespace-nowrap shrink-0"
+              title="Open Local Media"
+              aria-label="Open Local Media"
+              className="hidden md:inline-flex h-9 items-center gap-1.5 rounded-full bg-[#2563EB] px-2.5 xl:px-4 text-xs font-medium text-white hover:bg-[#1D4ED8] whitespace-nowrap shrink-0"
             >
               <FolderOpen size={14} />
-              Open Local Media
+              <span className="hidden xl:inline">Open Local Media</span>
             </button>
           </div>
         </header>
