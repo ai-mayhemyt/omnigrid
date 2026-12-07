@@ -79,16 +79,50 @@ export function groupCinemaByFolder(items: MediaItem[]): CinemaGroup[] {
 
 export interface AlbumGroup {
   album: string;
+  albumSort?: string;
   artist: string;
   artworkUrl?: string;
+  year?: string | number;
   tracks: MediaItem[];
+}
+
+export function compareMusicTracksByMetadata(a: MediaItem, b: MediaItem): number {
+  const discA = typeof a.discNumber === 'number' && a.discNumber > 0 ? a.discNumber : 1;
+  const discB = typeof b.discNumber === 'number' && b.discNumber > 0 ? b.discNumber : 1;
+  if (discA !== discB) return discA - discB;
+
+  const hasTrackA = typeof a.trackNumber === 'number' && a.trackNumber > 0;
+  const hasTrackB = typeof b.trackNumber === 'number' && b.trackNumber > 0;
+  if (hasTrackA && hasTrackB && a.trackNumber !== b.trackNumber) {
+    return a.trackNumber! - b.trackNumber!;
+  }
+  if (hasTrackA !== hasTrackB) {
+    return hasTrackA ? -1 : 1;
+  }
+
+  return a.title.localeCompare(b.title, undefined, { numeric: true, sensitivity: 'base' });
+}
+
+export function compareLibraryTracksByMetadata(a: MediaItem, b: MediaItem): number {
+  const artistA = (a.albumArtist || a.artist || '').trim();
+  const artistB = (b.albumArtist || b.artist || '').trim();
+  const artistCmp = artistA.localeCompare(artistB, undefined, { sensitivity: 'base' });
+  if (artistCmp !== 0) return artistCmp;
+
+  const albumA = (a.albumSort || a.album || '').trim();
+  const albumB = (b.albumSort || b.album || '').trim();
+  const albumCmp = albumA.localeCompare(albumB, undefined, { numeric: true, sensitivity: 'base' });
+  if (albumCmp !== 0) return albumCmp;
+
+  return compareMusicTracksByMetadata(a, b);
 }
 
 export function groupMusicByAlbum(items: MediaItem[]): AlbumGroup[] {
   const map = new Map<string, AlbumGroup>();
   for (const item of items) {
-    const albumName = item.album?.trim() || getParentFolder(item.relativePath || item.filename) || 'Singles';
-    const artistName = item.artist?.trim() || 'Unknown Artist';
+    const albumName =
+      item.album?.trim() || getParentFolder(item.relativePath || item.filename) || 'Singles';
+    const artistName = (item.albumArtist || item.artist)?.trim() || 'Unknown Artist';
     const key = `${albumName.toLowerCase()}::${artistName.toLowerCase()}`;
     const existing = map.get(key);
     if (existing) {
@@ -96,16 +130,33 @@ export function groupMusicByAlbum(items: MediaItem[]): AlbumGroup[] {
       if (!existing.artworkUrl && item.artworkUrl) {
         existing.artworkUrl = item.artworkUrl;
       }
+      if (!existing.year && item.year !== undefined) {
+        existing.year = item.year;
+      }
+      if (!existing.albumSort && item.albumSort) {
+        existing.albumSort = item.albumSort;
+      }
     } else {
       map.set(key, {
         album: albumName,
+        albumSort: item.albumSort,
         artist: artistName,
         artworkUrl: item.artworkUrl,
+        year: item.year,
         tracks: [item],
       });
     }
   }
-  return Array.from(map.values()).sort((a, b) => a.album.localeCompare(b.album));
+  const groups = Array.from(map.values());
+  for (const group of groups) {
+    group.tracks.sort(compareMusicTracksByMetadata);
+  }
+  return groups.sort((a, b) =>
+    (a.albumSort || a.album).localeCompare(b.albumSort || b.album, undefined, {
+      numeric: true,
+      sensitivity: 'base',
+    })
+  );
 }
 
 const TV_EPISODE_PATTERN = /\b(s\d{1,2}e\d{1,3}|\d{1,2}x\d{2}|season\s*\d+|episode\s*\d+|ep\s*\d+)\b/i;

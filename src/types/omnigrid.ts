@@ -58,7 +58,12 @@ export interface MediaItem {
   modifiedAt: string;
   title: string;
   artist?: string;
+  albumArtist?: string;
   album?: string;
+  albumSort?: string;
+  trackNumber?: number;
+  discNumber?: number;
+  durationSec?: number;
   year?: string | number;
   description?: string;
   genres?: string[];
@@ -1078,6 +1083,31 @@ export interface RadioPresetSlot {
   slot: number; // 1..12
   stationId: string;
 }
+
+export type UpdateChannel = 'release' | 'nightly';
+
+export interface UpdateChannelInfo {
+  version: string;
+  title: string;
+  publishedAt?: string;
+  notes?: string;
+  url: string;
+  isPrerelease?: boolean;
+  commitSha?: string;
+  updateAvailable: boolean;
+}
+
+export interface UpdateCheckReport {
+  checkedAt: number;
+  repo: string;
+  preferredChannel: UpdateChannel;
+  currentVersion: string;
+  currentCommit?: string;
+  release: UpdateChannelInfo | null;
+  nightly: UpdateChannelInfo | null;
+  error?: string;
+}
+
 
 
 

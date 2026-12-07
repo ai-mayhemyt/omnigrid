@@ -119,6 +119,7 @@ import { useTvDpadNavigation } from './hooks/useTvDpadNavigation';
 import { useTvGamepadNav } from './hooks/useTvGamepadNav';
 import { useWatchParty } from './hooks/useWatchParty';
 import { fetchParentalPolicy, sendRemoteHeartbeat } from './services/bridge-mega';
+import originalOmniGridLogo from './assets/images/omnigrid_isometric_stack_1796330620886.jpg';
 import { HomeHub } from './components/HomeHub';
 import { CinemaView } from './components/CinemaView';
 import { LiveTvView } from './components/LiveTvView';
@@ -2035,7 +2036,7 @@ export default function App() {
             className="flex items-center gap-3 text-left"
           >
             <img
-              src="/omnigrid-logo.svg"
+              src={originalOmniGridLogo}
               alt="OmniGrid Logo"
               className="h-9 w-9 rounded-lg border border-[#1E293B] object-cover"
             />

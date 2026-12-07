@@ -1,4 +1,5 @@
 import JSZip from 'jszip';
+import { parseBlob } from 'music-metadata';
 import {
   CbzPageEntry,
   EpubBlock,
@@ -53,6 +54,60 @@ export async function ingestLocalFiles(fileList: FileList | File[]): Promise<Med
     const parts = relativePath.split('/').filter(Boolean);
     const folderTitle = parts.length > 1 ? parts[parts.length - 2] : undefined;
 
+    let title = base;
+    let artist = kind === 'music' || kind === 'audiobook' ? folderTitle || 'Local Library' : undefined;
+    let albumArtist: string | undefined;
+    let album = kind === 'music' ? folderTitle || 'Local Files' : undefined;
+    let albumSort: string | undefined;
+    let trackNumber: number | undefined;
+    let discNumber: number | undefined;
+    let durationSec: number | undefined;
+    let runtimeMin: number | undefined;
+    let year: string | number | undefined;
+    let genres: string[] | undefined;
+    let artworkUrl: string | undefined;
+
+    if (kind === 'music' || kind === 'audiobook') {
+      try {
+        const meta = await parseBlob(file, { skipCovers: false });
+        if (meta.common.title) title = meta.common.title.trim();
+        if (meta.common.artist) artist = meta.common.artist.trim();
+        else if (meta.common.albumArtist) artist = meta.common.albumArtist.trim();
+        if (meta.common.albumArtist) albumArtist = meta.common.albumArtist.trim();
+        if (meta.common.album) album = meta.common.album.trim();
+        if (meta.common.albumSort) albumSort = meta.common.albumSort.trim();
+        if (typeof meta.common.trackNumber === 'number' && meta.common.trackNumber > 0) {
+          trackNumber = meta.common.trackNumber;
+        }
+        if (typeof meta.common.discNumber === 'number' && meta.common.discNumber > 0) {
+          discNumber = meta.common.discNumber;
+        }
+        if (meta.common.year) {
+          year = meta.common.year;
+        } else if (meta.common.originalYear) {
+          year = meta.common.originalYear;
+        } else if (meta.common.date || meta.common.releaseDate) {
+          const yrMatch = String(meta.common.date || meta.common.releaseDate).match(/\b(19\d{2}|20\d{2})\b/);
+          if (yrMatch) year = Number(yrMatch[1]);
+        }
+        if (meta.common.genres?.length) genres = meta.common.genres;
+        if (typeof meta.format.duration === 'number' && meta.format.duration > 0) {
+          durationSec = Math.round(meta.format.duration);
+          runtimeMin = Math.max(1, Math.round(meta.format.duration / 60));
+        }
+        const pic = meta.common.picture?.[0];
+        if (pic?.data) {
+          const blobBytes = new Uint8Array(pic.data);
+          artworkUrl = URL.createObjectURL(
+            new Blob([blobBytes], { type: pic.format || 'image/jpeg' })
+          );
+        }
+      } catch {
+        // Keep filename/folder fallback if browser tag parsing fails
+      }
+      if (!albumArtist && artist) albumArtist = artist;
+    }
+
     const streamUrl = URL.createObjectURL(file);
     items.push({
       id: `local_${kind}_${file.name}_${file.size}_${file.lastModified}`,
@@ -62,9 +117,18 @@ export async function ingestLocalFiles(fileList: FileList | File[]): Promise<Med
       relativePath,
       sizeBytes: file.size,
       modifiedAt: new Date(file.lastModified).toISOString(),
-      title: base,
-      artist: kind === 'music' || kind === 'audiobook' ? folderTitle || 'Local Library' : undefined,
-      album: kind === 'music' ? folderTitle || 'Local Files' : undefined,
+      title,
+      artist,
+      albumArtist,
+      album,
+      albumSort,
+      trackNumber,
+      discNumber,
+      durationSec,
+      runtimeMin,
+      year,
+      genres,
+      artworkUrl,
       streamUrl,
       subtitleUrl: subtitleMap.get(base.toLowerCase()),
       localSubtitleText: subtitleTextMap.get(base.toLowerCase()),
@@ -188,8 +252,30 @@ export async function loadSavedLocalItemsFromDb(): Promise<MediaItem[]> {
         const subBlob = new Blob([rec.metadata.localSubtitleText], { type: 'text/plain;charset=utf-8' });
         subtitleUrl = URL.createObjectURL(subBlob);
       }
+      let artworkUrl =
+        rec.metadata.artworkUrl && !rec.metadata.artworkUrl.startsWith('blob:')
+          ? rec.metadata.artworkUrl
+          : undefined;
+      if (
+        !artworkUrl &&
+        (rec.metadata.kind === 'music' || rec.metadata.kind === 'audiobook')
+      ) {
+        try {
+          const meta = await parseBlob(rec.localFile, { skipCovers: false });
+          const pic = meta.common.picture?.[0];
+          if (pic?.data) {
+            const blobBytes = new Uint8Array(pic.data);
+            artworkUrl = URL.createObjectURL(
+              new Blob([blobBytes], { type: pic.format || 'image/jpeg' })
+            );
+          }
+        } catch {
+          // Ignore tag read error on restore
+        }
+      }
       hydrated.push({
         ...rec.metadata,
+        artworkUrl,
         streamUrl,
         subtitleUrl,
         isLocal: true,

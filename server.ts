@@ -1236,7 +1236,12 @@ async function startServer() {
     kind: 'cinema' | 'music' | 'book' | 'audiobook';
     title: string;
     artist?: string;
+    albumArtist?: string;
     album?: string;
+    albumSort?: string;
+    trackNumber?: number;
+    discNumber?: number;
+    durationSec?: number;
     year?: string | number;
     overview?: string;
     tagline?: string;
@@ -2988,7 +2993,12 @@ async function startServer() {
       modifiedAt: string;
       title: string;
       artist?: string;
+      albumArtist?: string;
       album?: string;
+      albumSort?: string;
+      trackNumber?: number;
+      discNumber?: number;
+      durationSec?: number;
       year?: string | number;
       description?: string;
       tagline?: string;
@@ -3100,7 +3110,12 @@ async function startServer() {
 
         let title = baseName;
         let artist: string | undefined;
+        let albumArtist: string | undefined;
         let album: string | undefined;
+        let albumSort: string | undefined;
+        let trackNumber: number | undefined;
+        let discNumber: number | undefined;
+        let durationSec: number | undefined;
         let year: string | number | undefined;
         let overview: string | undefined;
         let tagline: string | undefined;
@@ -3117,19 +3132,37 @@ async function startServer() {
           artist =
             grandparentFolder ||
             (folderSplit && folderSplit[0]) ||
-            (relParts.length === 2 ? undefined : undefined) ||
             undefined;
           album = (folderSplit && folderSplit.slice(1).join(' - ')) || parentFolder || 'Single';
 
-          if (useEmbeddedTags && items.length < 400) {
+          if (useEmbeddedTags) {
             try {
-              const meta = await parseFile(fullPath, { skipCovers: false });
-              if (meta.common.title) title = meta.common.title;
-              if (meta.common.artist) artist = meta.common.artist;
-              else if (meta.common.albumArtist) artist = meta.common.albumArtist;
-              if (meta.common.album) album = meta.common.album;
-              if (meta.common.year) year = meta.common.year;
+              const meta = await parseFile(fullPath, { skipCovers: items.length >= 1000 });
+              if (meta.common.title) title = meta.common.title.trim();
+              if (meta.common.artist) artist = meta.common.artist.trim();
+              else if (meta.common.albumArtist) artist = meta.common.albumArtist.trim();
+              if (meta.common.albumArtist) albumArtist = meta.common.albumArtist.trim();
+              if (meta.common.album) album = meta.common.album.trim();
+              if (meta.common.albumSort) albumSort = meta.common.albumSort.trim();
+              if (typeof meta.common.trackNumber === 'number' && meta.common.trackNumber > 0) {
+                trackNumber = meta.common.trackNumber;
+              }
+              if (typeof meta.common.discNumber === 'number' && meta.common.discNumber > 0) {
+                discNumber = meta.common.discNumber;
+              }
+              if (meta.common.year) {
+                year = meta.common.year;
+              } else if (meta.common.originalYear) {
+                year = meta.common.originalYear;
+              } else if (meta.common.date || meta.common.releaseDate) {
+                const yrMatch = String(meta.common.date || meta.common.releaseDate).match(/\b(19\d{2}|20\d{2})\b/);
+                if (yrMatch) year = Number(yrMatch[1]);
+              }
               if (meta.common.genres?.length) genres = meta.common.genres;
+              if (typeof meta.format.duration === 'number' && meta.format.duration > 0) {
+                durationSec = Math.round(meta.format.duration);
+                runtimeMin = Math.max(1, Math.round(meta.format.duration / 60));
+              }
               if (meta.common.picture && meta.common.picture.length > 0) {
                 hasEmbeddedCover = true;
               }
@@ -3145,6 +3178,7 @@ async function startServer() {
               if (title === baseName) title = parsedTrack.trackTitle;
             }
           }
+          if (!albumArtist && artist) albumArtist = artist;
         } else if (libraryKey === 'youtube' || libraryKey === 'gallery') {
           artist = parentFolder;
         } else if (kind === 'cinema') {
@@ -3231,7 +3265,12 @@ async function startServer() {
           kind,
           title,
           artist,
+          albumArtist,
           album,
+          albumSort,
+          trackNumber,
+          discNumber,
+          durationSec,
           year,
           overview,
           tagline,
@@ -3281,7 +3320,12 @@ async function startServer() {
           modifiedAt: fileStat.mtime.toISOString(),
           title,
           artist: artist || (kind === 'music' ? 'Unknown Artist' : undefined),
+          albumArtist: albumArtist || (kind === 'music' ? artist || 'Unknown Artist' : undefined),
           album: kind === 'music' ? album || 'Single' : undefined,
+          albumSort,
+          trackNumber,
+          discNumber,
+          durationSec,
           year,
           description: overview,
           tagline,
@@ -3315,7 +3359,55 @@ async function startServer() {
       }
     }
 
-    items.sort((a, b) => b.modifiedAt.localeCompare(a.modifiedAt));
+    const sortMusicByMetadata = (
+      a: {
+        albumArtist?: string;
+        artist?: string;
+        albumSort?: string;
+        album?: string;
+        discNumber?: number;
+        trackNumber?: number;
+        title: string;
+      },
+      b: {
+        albumArtist?: string;
+        artist?: string;
+        albumSort?: string;
+        album?: string;
+        discNumber?: number;
+        trackNumber?: number;
+        title: string;
+      }
+    ) => {
+      const artCmp = (a.albumArtist || a.artist || '').localeCompare(
+        b.albumArtist || b.artist || '',
+        undefined,
+        { sensitivity: 'base' }
+      );
+      if (artCmp !== 0) return artCmp;
+      const albCmp = (a.albumSort || a.album || '').localeCompare(
+        b.albumSort || b.album || '',
+        undefined,
+        { numeric: true, sensitivity: 'base' }
+      );
+      if (albCmp !== 0) return albCmp;
+      const discA = a.discNumber && a.discNumber > 0 ? a.discNumber : 1;
+      const discB = b.discNumber && b.discNumber > 0 ? b.discNumber : 1;
+      if (discA !== discB) return discA - discB;
+      const hasTrackA = typeof a.trackNumber === 'number' && a.trackNumber > 0;
+      const hasTrackB = typeof b.trackNumber === 'number' && b.trackNumber > 0;
+      if (hasTrackA && hasTrackB && a.trackNumber !== b.trackNumber) {
+        return a.trackNumber! - b.trackNumber!;
+      }
+      if (hasTrackA !== hasTrackB) return hasTrackA ? -1 : 1;
+      return a.title.localeCompare(b.title, undefined, { numeric: true, sensitivity: 'base' });
+    };
+
+    if (kind === 'music' || kind === 'audiobook') {
+      items.sort(sortMusicByMetadata);
+    } else {
+      items.sort((a, b) => b.modifiedAt.localeCompare(a.modifiedAt));
+    }
     return { items, error: undefined as string | undefined };
   }
 
@@ -3340,9 +3432,33 @@ async function startServer() {
         if (!deduped.has(item.id)) deduped.set(item.id, item);
       }
     }
-    const items = Array.from(deduped.values()).sort((a, b) =>
-      b.modifiedAt.localeCompare(a.modifiedAt)
-    );
+    const items = Array.from(deduped.values()).sort((a, b) => {
+      if (kind === 'music' || kind === 'audiobook') {
+        const artCmp = (a.albumArtist || a.artist || '').localeCompare(
+          b.albumArtist || b.artist || '',
+          undefined,
+          { sensitivity: 'base' }
+        );
+        if (artCmp !== 0) return artCmp;
+        const albCmp = (a.albumSort || a.album || '').localeCompare(
+          b.albumSort || b.album || '',
+          undefined,
+          { numeric: true, sensitivity: 'base' }
+        );
+        if (albCmp !== 0) return albCmp;
+        const discA = a.discNumber && a.discNumber > 0 ? a.discNumber : 1;
+        const discB = b.discNumber && b.discNumber > 0 ? b.discNumber : 1;
+        if (discA !== discB) return discA - discB;
+        const hasTrackA = typeof a.trackNumber === 'number' && a.trackNumber > 0;
+        const hasTrackB = typeof b.trackNumber === 'number' && b.trackNumber > 0;
+        if (hasTrackA && hasTrackB && a.trackNumber !== b.trackNumber) {
+          return a.trackNumber! - b.trackNumber!;
+        }
+        if (hasTrackA !== hasTrackB) return hasTrackA ? -1 : 1;
+        return a.title.localeCompare(b.title, undefined, { numeric: true, sensitivity: 'base' });
+      }
+      return b.modifiedAt.localeCompare(a.modifiedAt);
+    });
     return {
       items,
       error: errs.length > 0 ? errs.join(' · ') : undefined,
@@ -6248,10 +6364,92 @@ async function startServer() {
 
   if (!IS_PROD) {
     const { createServer: createViteServer } = await import('vite');
+    const disableHmr = process.env.DISABLE_HMR === 'true' || Boolean(process.env.K_SERVICE);
+    if (disableHmr) {
+      app.get('/@vite/client', (_req, res) => {
+        res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+        res.setHeader('Cache-Control', 'no-store');
+        res.send(`const sheetsMap = new Map();
+const linkSheetsMap = new Map();
+if ("document" in globalThis) {
+  document.querySelectorAll("style[data-vite-dev-id]").forEach((el) => {
+    sheetsMap.set(el.getAttribute("data-vite-dev-id"), el);
+  });
+  document.querySelectorAll('link[rel="stylesheet"][data-vite-dev-id]').forEach((el) => {
+    linkSheetsMap.set(el.getAttribute("data-vite-dev-id"), el);
+  });
+}
+let lastInsertedStyle;
+export function updateStyle(id, content) {
+  if (linkSheetsMap.has(id)) return;
+  let style = sheetsMap.get(id);
+  if (!style) {
+    style = document.createElement("style");
+    style.setAttribute("type", "text/css");
+    style.setAttribute("data-vite-dev-id", id);
+    style.textContent = content;
+    if (!lastInsertedStyle) {
+      document.head.appendChild(style);
+      setTimeout(() => { lastInsertedStyle = undefined; }, 0);
+    } else {
+      lastInsertedStyle.insertAdjacentElement("afterend", style);
+    }
+    lastInsertedStyle = style;
+  } else if (style.textContent !== content) {
+    style.textContent = content;
+  }
+  sheetsMap.set(id, style);
+}
+export function removeStyle(id) {
+  if (linkSheetsMap.has(id)) {
+    document.querySelectorAll(\`link[rel="stylesheet"][data-vite-dev-id="\${CSS.escape(id)}"]\`).forEach((el) => el.remove());
+    linkSheetsMap.delete(id);
+  }
+  const style = sheetsMap.get(id);
+  if (style) {
+    document.head.removeChild(style);
+    sheetsMap.delete(id);
+  }
+}
+export function createHotContext() {
+  const noop = () => {};
+  return {
+    data: {},
+    accept: noop,
+    acceptExports: noop,
+    dispose: noop,
+    prune: noop,
+    decline: noop,
+    invalidate: noop,
+    on: noop,
+    off: noop,
+    send: noop,
+  };
+}
+export function injectQuery(url, queryToInject) {
+  if (url[0] !== "." && url[0] !== "/") return url;
+  const pathname = url.replace(/[?#].*$/, "");
+  const { search, hash } = new URL(url, "http://vite.dev");
+  return \`\${pathname}?\${queryToInject}\${search ? "&" + search.slice(1) : ""}\${hash || ""}\`;
+}
+const BaseEl = typeof HTMLElement !== "undefined" ? HTMLElement : class {};
+export class ErrorOverlay extends BaseEl {
+  constructor(err) {
+    super();
+    if (err && console && console.error) console.error("[vite]", err);
+  }
+  close() {
+    this.parentNode?.removeChild(this);
+  }
+}
+`);
+      });
+    }
     const vite = await createViteServer({
       server: {
         middlewareMode: true,
-        hmr: process.env.DISABLE_HMR === 'true' ? false : { server: httpServer },
+        hmr: disableHmr ? false : { server: httpServer },
+        ws: disableHmr ? false : undefined,
       },
       appType: 'spa',
     });

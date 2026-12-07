@@ -13,6 +13,7 @@ import {
 } from 'lucide-react';
 import { LrcLine, MediaItem } from '../types/omnigrid';
 import {
+  compareLibraryTracksByMetadata,
   formatBytes,
   formatDuration,
   getParentFolder,
@@ -45,7 +46,7 @@ interface MusicViewProps {
 export function computeTrackAlbumKey(track: MediaItem): string {
   const albumName =
     track.album?.trim() || getParentFolder(track.relativePath || track.filename) || 'Singles';
-  const artistName = track.artist?.trim() || 'Unknown Artist';
+  const artistName = (track.albumArtist || track.artist)?.trim() || 'Unknown Artist';
   return `${albumName}::${artistName}`;
 }
 
@@ -71,22 +72,62 @@ export const MusicView: React.FC<MusicViewProps> = ({
 }) => {
   const [search, setSearch] = useState('');
   const [tab, setTab] = useState<'albums' | 'artists' | 'tracks' | 'suggestions' | 'lyrics'>('albums');
+  const [albumSort, setAlbumSort] = useState<'title' | 'year-desc' | 'year-asc' | 'artist' | 'recent'>('title');
   const [selectedAlbumKey, setSelectedAlbumKey] = useState<string | null>(null);
   const lrcInputRef = useRef<HTMLInputElement | null>(null);
 
   const filteredTracks = useMemo(() => {
     const q = search.trim().toLowerCase();
-    if (!q) return tracks;
-    return tracks.filter(
-      (t) =>
-        t.title.toLowerCase().includes(q) ||
-        (t.artist || '').toLowerCase().includes(q) ||
-        (t.album || '').toLowerCase().includes(q) ||
-        (t.genres || []).some((g) => g.toLowerCase().includes(q))
-    );
+    const matched = !q
+      ? tracks
+      : tracks.filter(
+          (t) =>
+            t.title.toLowerCase().includes(q) ||
+            (t.artist || '').toLowerCase().includes(q) ||
+            (t.albumArtist || '').toLowerCase().includes(q) ||
+            (t.album || '').toLowerCase().includes(q) ||
+            (t.genres || []).some((g) => g.toLowerCase().includes(q))
+        );
+    return [...matched].sort(compareLibraryTracksByMetadata);
   }, [tracks, search]);
 
-  const albums = useMemo(() => groupMusicByAlbum(filteredTracks), [filteredTracks]);
+  const albums = useMemo(() => {
+    const grouped = groupMusicByAlbum(filteredTracks);
+    if (albumSort === 'year-desc') {
+      return [...grouped].sort((a, b) => {
+        const ya = Number(a.year) || 0;
+        const yb = Number(b.year) || 0;
+        if (ya !== yb) return yb - ya;
+        return (a.albumSort || a.album).localeCompare(b.albumSort || b.album, undefined, { numeric: true, sensitivity: 'base' });
+      });
+    }
+    if (albumSort === 'year-asc') {
+      return [...grouped].sort((a, b) => {
+        const ya = Number(a.year) || 9999;
+        const yb = Number(b.year) || 9999;
+        if (ya !== yb) return ya - yb;
+        return (a.albumSort || a.album).localeCompare(b.albumSort || b.album, undefined, { numeric: true, sensitivity: 'base' });
+      });
+    }
+    if (albumSort === 'artist') {
+      return [...grouped].sort((a, b) => {
+        const artCmp = a.artist.localeCompare(b.artist, undefined, { sensitivity: 'base' });
+        if (artCmp !== 0) return artCmp;
+        const ya = Number(a.year) || 0;
+        const yb = Number(b.year) || 0;
+        if (ya !== yb) return yb - ya;
+        return (a.albumSort || a.album).localeCompare(b.albumSort || b.album, undefined, { numeric: true, sensitivity: 'base' });
+      });
+    }
+    if (albumSort === 'recent') {
+      return [...grouped].sort((a, b) => {
+        const aMax = Math.max(...a.tracks.map((t) => Date.parse(t.modifiedAt) || 0));
+        const bMax = Math.max(...b.tracks.map((t) => Date.parse(t.modifiedAt) || 0));
+        return bMax - aMax;
+      });
+    }
+    return grouped;
+  }, [filteredTracks, albumSort]);
   const allAlbums = useMemo(() => groupMusicByAlbum(tracks), [tracks]);
 
   // Navigate cleanly to an album page when requested externally (e.g., from Full Player, Dock, or Home)
@@ -270,6 +311,23 @@ export const MusicView: React.FC<MusicViewProps> = ({
             />
           </div>
 
+          {tab === 'albums' && !selectedAlbum && (
+            <select
+              aria-label="Sort albums by metadata"
+              value={albumSort}
+              onChange={(e) =>
+                setAlbumSort(e.target.value as 'title' | 'year-desc' | 'year-asc' | 'artist' | 'recent')
+              }
+              className="h-9 rounded-lg border border-[#1E293B] bg-[#111622] px-2.5 text-xs font-medium text-[#F1F5F9]"
+            >
+              <option value="title">Sort: Album Title (Metadata)</option>
+              <option value="artist">Sort: Artist → Year</option>
+              <option value="year-desc">Sort: Release Year (Newest)</option>
+              <option value="year-asc">Sort: Release Year (Oldest)</option>
+              <option value="recent">Sort: Recently Added</option>
+            </select>
+          )}
+
           <div className="flex items-center gap-1 rounded-lg border border-[#1E293B] bg-[#111622] p-1">
             {(['albums', 'artists', 'tracks', 'suggestions', 'lyrics'] as const).map((t) => (
               <button
@@ -338,7 +396,8 @@ export const MusicView: React.FC<MusicViewProps> = ({
                     {album.album}
                   </p>
                   <p className="truncate text-xs text-[#94A3B8]">
-                    {album.artist} · {album.tracks.length}{' '}
+                    {album.artist}
+                    {album.year ? ` · ${album.year}` : ''} · {album.tracks.length}{' '}
                     {album.tracks.length === 1 ? 'track' : 'tracks'}
                   </p>
                 </button>
@@ -832,30 +891,38 @@ const TrackTable: React.FC<TrackTableProps> = ({
           </tr>
         </thead>
         <tbody className="divide-y divide-[#1E293B]/40">
-          {tracks.map((track, idx) => {
-            const isCurrent = activeTrack?.id === track.id;
-            return (
-              <tr
-                key={track.id}
-                onClick={() => (isCurrent ? onTogglePlay() : onPlayTrack(track))}
-                className={`group cursor-pointer transition-colors ${
-                  isCurrent ? 'bg-[#06B6D4]/12' : 'hover:bg-white/[0.04]'
-                }`}
-              >
-                <td className="font-mono-data px-4 py-3 text-xs text-[#94A3B8]">
-                  {isCurrent ? (
-                    isPlaying ? (
-                      <Pause size={14} className="text-[#06B6D4]" />
+          {(() => {
+            const hasMultipleDiscs = new Set(tracks.map((t) => t.discNumber || 1)).size > 1;
+            return tracks.map((track, idx) => {
+              const isCurrent = activeTrack?.id === track.id;
+              const displayTrackNo =
+                typeof track.trackNumber === 'number' && track.trackNumber > 0
+                  ? hasMultipleDiscs
+                    ? `${track.discNumber || 1}.${String(track.trackNumber).padStart(2, '0')}`
+                    : String(track.trackNumber)
+                  : String(idx + 1);
+              return (
+                <tr
+                  key={track.id}
+                  onClick={() => (isCurrent ? onTogglePlay() : onPlayTrack(track))}
+                  className={`group cursor-pointer transition-colors ${
+                    isCurrent ? 'bg-[#06B6D4]/12' : 'hover:bg-white/[0.04]'
+                  }`}
+                >
+                  <td className="font-mono-data px-4 py-3 text-xs text-[#94A3B8]">
+                    {isCurrent ? (
+                      isPlaying ? (
+                        <Pause size={14} className="text-[#06B6D4]" />
+                      ) : (
+                        <Play size={14} className="text-[#06B6D4]" />
+                      )
                     ) : (
-                      <Play size={14} className="text-[#06B6D4]" />
-                    )
-                  ) : (
-                    <>
-                      <span className="group-hover:hidden">{idx + 1}</span>
-                      <Play size={14} className="hidden text-white group-hover:inline" />
-                    </>
-                  )}
-                </td>
+                      <>
+                        <span className="group-hover:hidden">{displayTrackNo}</span>
+                        <Play size={14} className="hidden text-white group-hover:inline" />
+                      </>
+                    )}
+                  </td>
                 <td className="px-4 py-3">
                   <div className="flex items-center gap-3">
                     <button
@@ -917,11 +984,13 @@ const TrackTable: React.FC<TrackTableProps> = ({
                   )}
                 </td>
                 <td className="font-mono-data px-4 py-3 text-right text-xs text-[#94A3B8]">
+                  {track.durationSec ? `${formatDuration(track.durationSec)} · ` : ''}
                   {track.extension.replace('.', '').toUpperCase()} · {formatBytes(track.sizeBytes)}
                 </td>
               </tr>
-            );
-          })}
+              );
+            });
+          })()}
         </tbody>
       </table>
     </div>

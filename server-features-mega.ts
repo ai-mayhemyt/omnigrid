@@ -92,6 +92,8 @@ interface MegaStateFile {
     slot: number;
     stationId: string;
   }>;
+  updateChannel: 'release' | 'nightly';
+  updateRepo: string;
 }
 
 const DEFAULT_MEGA_STATE: MegaStateFile = {
@@ -109,6 +111,8 @@ const DEFAULT_MEGA_STATE: MegaStateFile = {
   radioHistory: [],
   radioSchedules: [],
   radioPresets: [],
+  updateChannel: 'release',
+  updateRepo: 'ai-mayhemyt/mediagrabber',
 };
 
 const ALLOWED_EXTERNAL_HOSTS = new Set([
@@ -117,6 +121,7 @@ const ALLOWED_EXTERNAL_HOSTS = new Set([
   'de1.api.radio-browser.info',
   'at1.api.radio-browser.info',
   'nl1.api.radio-browser.info',
+  'api.github.com',
 ]);
 
 function isPrivateOrBlockedHost(hostname: string): boolean {
@@ -518,6 +523,11 @@ export function registerOmniGridMegaRoutes(ctx: FeatureRoutesContext) {
           radioHistory: Array.isArray(parsed.radioHistory) ? parsed.radioHistory : [],
           radioSchedules: Array.isArray(parsed.radioSchedules) ? parsed.radioSchedules : [],
           radioPresets: Array.isArray(parsed.radioPresets) ? parsed.radioPresets : [],
+          updateChannel: parsed.updateChannel === 'nightly' ? 'nightly' : 'release',
+          updateRepo:
+            typeof parsed.updateRepo === 'string' && /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(parsed.updateRepo)
+              ? parsed.updateRepo
+              : DEFAULT_MEGA_STATE.updateRepo,
         };
       }
     } catch {
@@ -1835,7 +1845,7 @@ export function registerOmniGridMegaRoutes(ctx: FeatureRoutesContext) {
     const relatedVideos: ServerIndexedEntry[] = [];
     const albumsMap = new Map<
       string,
-      { album: string; year?: string; artworkUrl?: string; trackIds: string[] }
+      { album: string; albumSort?: string; year?: string; artworkUrl?: string; trackIds: string[]; tracks: ServerIndexedEntry[] }
     >();
     const artistGenres = new Set<string>();
     const otherArtistCounts = new Map<string, { name: string; genres: string[]; artworkUrl?: string; count: number }>();
@@ -1844,25 +1854,36 @@ export function registerOmniGridMegaRoutes(ctx: FeatureRoutesContext) {
 
     for (const entry of serverFileIndex.values()) {
       const entryArtist = (entry.artist || '').trim();
+      const entryAlbumArtist = (entry.albumArtist || '').trim();
       const entryArtistLower = entryArtist.toLowerCase();
+      const entryAlbumArtistLower = entryAlbumArtist.toLowerCase();
       const isMusic = entry.kind === 'music' || entry.kind === 'audiobook';
       const isVideo = entry.kind === 'cinema';
       const hasArtwork = Boolean(entry.artworkPath || entry.posterUrl);
       const artUrl = hasArtwork ? `/api/server/artwork?id=${encodeURIComponent(entry.id)}` : undefined;
 
       if (isMusic) {
-        if (entryArtistLower === lower || entryArtistLower.split(/[,;&]/).some((p: string) => p.trim() === lower)) {
+        const matchesMain =
+          entryArtistLower === lower ||
+          entryAlbumArtistLower === lower ||
+          entryArtistLower.split(/[,;&]/).some((p: string) => p.trim() === lower) ||
+          entryAlbumArtistLower.split(/[,;&]/).some((p: string) => p.trim() === lower);
+        if (matchesMain) {
           mainTracks.push(entry);
-          totalDurationSec += Number((entry.runtimeMin || 0) * 60);
+          totalDurationSec += Number(entry.durationSec || (entry.runtimeMin || 0) * 60);
           (entry.genres || []).forEach((g: string) => artistGenres.add(g));
           const alb = (entry.album || 'Singles & Loose Tracks').trim();
           const curAlb = albumsMap.get(alb.toLowerCase()) || {
             album: alb,
+            albumSort: entry.albumSort,
             year: entry.year !== undefined ? String(entry.year) : undefined,
             artworkUrl: artUrl,
             trackIds: [],
+            tracks: [],
           };
-          curAlb.trackIds.push(entry.id);
+          if (!curAlb.year && entry.year !== undefined) curAlb.year = String(entry.year);
+          if (!curAlb.artworkUrl && artUrl) curAlb.artworkUrl = artUrl;
+          curAlb.tracks.push(entry);
           albumsMap.set(alb.toLowerCase(), curAlb);
         } else if (
           entry.title.toLowerCase().includes(`feat. ${lower}`) ||
@@ -1949,6 +1970,34 @@ export function registerOmniGridMegaRoutes(ctx: FeatureRoutesContext) {
       .slice(0, 6)
       .map((a) => ({ name: a.name, artworkUrl: a.artworkUrl, trackCount: a.count }));
 
+    const sortAlbumTrackEntries = (a: ServerIndexedEntry, b: ServerIndexedEntry) => {
+      const discA = Number(a.discNumber) > 0 ? Number(a.discNumber) : 1;
+      const discB = Number(b.discNumber) > 0 ? Number(b.discNumber) : 1;
+      if (discA !== discB) return discA - discB;
+      const trkA = Number(a.trackNumber) || 0;
+      const trkB = Number(b.trackNumber) || 0;
+      if (trkA > 0 && trkB > 0 && trkA !== trkB) return trkA - trkB;
+      if ((trkA > 0) !== (trkB > 0)) return trkA > 0 ? -1 : 1;
+      return String(a.title || '').localeCompare(String(b.title || ''), undefined, {
+        numeric: true,
+        sensitivity: 'base',
+      });
+    };
+
+    const sortedAlbums = Array.from(albumsMap.values())
+      .map((alb) => ({
+        album: alb.album,
+        year: alb.year,
+        artworkUrl: alb.artworkUrl,
+        trackIds: [...alb.tracks].sort(sortAlbumTrackEntries).map((t) => t.id),
+      }))
+      .sort((a, b) => {
+        const ya = Number(a.year) || 0;
+        const yb = Number(b.year) || 0;
+        if (ya !== yb) return yb - ya;
+        return a.album.localeCompare(b.album, undefined, { numeric: true, sensitivity: 'base' });
+      });
+
     res.json({
       profile: {
         artistName,
@@ -1961,10 +2010,8 @@ export function registerOmniGridMegaRoutes(ctx: FeatureRoutesContext) {
         totalAlbums: albumsMap.size,
         totalDurationSec,
         playCount,
-        albums: Array.from(albumsMap.values()).sort((a, b) =>
-          String(b.year || '').localeCompare(String(a.year || ''))
-        ),
-        topTrackIds: mainTracks.slice(0, 8).map((t) => t.id),
+        albums: sortedAlbums,
+        topTrackIds: [...mainTracks].sort(sortAlbumTrackEntries).slice(0, 8).map((t) => t.id),
         appearsOnIds: appearsOn.slice(0, 12).map((t) => t.id),
         relatedVideoIds: relatedVideos.slice(0, 10).map((v) => v.id),
         similarArtists,
@@ -2240,6 +2287,205 @@ export function registerOmniGridMegaRoutes(ctx: FeatureRoutesContext) {
       changed = true;
       void runRadioShowCapture(s);
     }
-    if (changed) persistMegaState();
-  }, 30000);
+      if (changed) persistMegaState();
+    }, 30000);
+
+  // ==========================================================================
+  // 19. UPDATE CHECKER (FULL RELEASE & NIGHTLY CHANNELS)
+  // ==========================================================================
+  const readInstalledMeta = (): { version: string; commit?: string } => {
+    let version = '3.0.0';
+    try {
+      const pkgPath = path.resolve(process.cwd(), 'package.json');
+      if (fs.existsSync(pkgPath)) {
+        const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8')) as { version?: string };
+        if (pkg.version && pkg.version !== '0.0.0') version = pkg.version;
+      }
+    } catch {
+      // keep fallback
+    }
+    let commit: string | undefined;
+    try {
+      const headFile = path.resolve(process.cwd(), '.git', 'HEAD');
+      if (fs.existsSync(headFile)) {
+        const head = fs.readFileSync(headFile, 'utf8').trim();
+        if (head.startsWith('ref:')) {
+          const refPath = path.resolve(process.cwd(), '.git', head.replace(/^ref:\s*/, ''));
+          if (fs.existsSync(refPath)) {
+            commit = fs.readFileSync(refPath, 'utf8').trim().slice(0, 7);
+          }
+        } else if (/^[0-9a-f]{7,40}$/i.test(head)) {
+          commit = head.slice(0, 7);
+        }
+      }
+    } catch {
+      // no local git checkout
+    }
+    return { version, commit };
+  };
+
+  const compareSemverDesc = (aRaw: string, bRaw: string): number => {
+    const parse = (v: string) =>
+      v
+        .replace(/^v/i, '')
+        .split('-')[0]
+        .split('.')
+        .map((n) => parseInt(n, 10) || 0);
+    const a = parse(aRaw);
+    const b = parse(bRaw);
+    for (let i = 0; i < Math.max(a.length, b.length, 3); i++) {
+      const av = a[i] || 0;
+      const bv = b[i] || 0;
+      if (av !== bv) return av > bv ? 1 : -1;
+    }
+    return 0;
+  };
+
+  app.get('/api/server/updates', async (req: Request, res: Response) => {
+    const rawRepo = String(req.query.repo || megaState.updateRepo || DEFAULT_MEGA_STATE.updateRepo).trim();
+    const repo = /^[A-Za-z0-9_.-]{1,60}\/[A-Za-z0-9_.-]{1,80}$/.test(rawRepo)
+      ? rawRepo
+      : DEFAULT_MEGA_STATE.updateRepo;
+
+    const installed = readInstalledMeta();
+    const ghHeaders = {
+      Accept: 'application/vnd.github+json',
+      'User-Agent': 'OmniGrid-Updater/3.0',
+    };
+
+    let releaseInfo: {
+      version: string;
+      title: string;
+      publishedAt?: string;
+      notes?: string;
+      url: string;
+      isPrerelease?: boolean;
+      updateAvailable: boolean;
+    } | null = null;
+
+    let nightlyInfo: {
+      version: string;
+      title: string;
+      publishedAt?: string;
+      notes?: string;
+      url: string;
+      isPrerelease?: boolean;
+      commitSha?: string;
+      updateAvailable: boolean;
+    } | null = null;
+
+    let errorMsg: string | undefined;
+
+    try {
+      const releasesUrl = assertSafeHttpUrl(
+        `https://api.github.com/repos/${repo}/releases?per_page=10`,
+        true
+      );
+      const commitsUrl = assertSafeHttpUrl(
+        `https://api.github.com/repos/${repo}/commits?per_page=1`,
+        true
+      );
+
+      const [relResp, comResp] = await Promise.all([
+        fetch(releasesUrl.toString(), { headers: ghHeaders }),
+        fetch(commitsUrl.toString(), { headers: ghHeaders }),
+      ]);
+
+      if (relResp.ok) {
+        const rels = (await relResp.json()) as Array<{
+          tag_name?: string;
+          name?: string;
+          body?: string;
+          published_at?: string;
+          html_url?: string;
+          prerelease?: boolean;
+          draft?: boolean;
+        }>;
+        const stable = rels.find((r) => !r.prerelease && !r.draft);
+        if (stable && stable.tag_name) {
+          releaseInfo = {
+            version: stable.tag_name,
+            title: stable.name || stable.tag_name,
+            publishedAt: stable.published_at,
+            notes: (stable.body || '').slice(0, 600),
+            url: stable.html_url || `https://github.com/${repo}/releases`,
+            isPrerelease: false,
+            updateAvailable: compareSemverDesc(stable.tag_name, installed.version) > 0,
+          };
+        }
+        const pre = rels.find(
+          (r) => !r.draft && (r.prerelease || /nightly|dev|beta|alpha/i.test(r.tag_name || ''))
+        );
+        if (pre && pre.tag_name) {
+          nightlyInfo = {
+            version: pre.tag_name,
+            title: pre.name || pre.tag_name,
+            publishedAt: pre.published_at,
+            notes: (pre.body || '').slice(0, 600),
+            url: pre.html_url || `https://github.com/${repo}/releases`,
+            isPrerelease: true,
+            updateAvailable: pre.tag_name !== `v${installed.version}`,
+          };
+        }
+      } else if (relResp.status === 404) {
+        errorMsg = `No GitHub releases published yet for ${repo}.`;
+      } else if (relResp.status === 403 || relResp.status === 429) {
+        errorMsg = 'GitHub API rate limit reached; try again shortly.';
+      }
+
+      if (comResp.ok) {
+        const commits = (await comResp.json()) as Array<{
+          sha?: string;
+          html_url?: string;
+          commit?: { message?: string; author?: { date?: string } };
+        }>;
+        const latestCommit = commits[0];
+        if (latestCommit?.sha && !nightlyInfo) {
+          const shortSha = latestCommit.sha.slice(0, 7);
+          const msg = (latestCommit.commit?.message || 'Latest main branch build').split('\n')[0];
+          nightlyInfo = {
+            version: `nightly-${shortSha}`,
+            title: msg,
+            publishedAt: latestCommit.commit?.author?.date,
+            notes: latestCommit.commit?.message?.slice(0, 500),
+            url: latestCommit.html_url || `https://github.com/${repo}/commits`,
+            isPrerelease: true,
+            commitSha: shortSha,
+            updateAvailable: Boolean(!installed.commit || installed.commit !== shortSha),
+          };
+        }
+      }
+    } catch {
+      errorMsg = 'Unable to reach GitHub update feed (offline or blocked).';
+    }
+
+    res.json({
+      checkedAt: Date.now(),
+      repo,
+      preferredChannel: megaState.updateChannel,
+      currentVersion: installed.version,
+      currentCommit: installed.commit,
+      release: releaseInfo,
+      nightly: nightlyInfo,
+      error: errorMsg,
+    });
+  });
+
+  app.put('/api/server/updates/config', (req: Request, res: Response) => {
+    const body = (req.body || {}) as { preferredChannel?: string; repo?: string };
+    megaState.updateChannel = body.preferredChannel === 'nightly' ? 'nightly' : 'release';
+    if (body.repo) {
+      const clean = String(body.repo).trim();
+      if (!/^[A-Za-z0-9_.-]{1,60}\/[A-Za-z0-9_.-]{1,80}$/.test(clean)) {
+        res.status(400).json({ error: 'Repository must be in owner/repo format.' });
+        return;
+      }
+      megaState.updateRepo = clean;
+    }
+    persistMegaState();
+    res.json({
+      preferredChannel: megaState.updateChannel,
+      repo: megaState.updateRepo,
+    });
+  });
 }

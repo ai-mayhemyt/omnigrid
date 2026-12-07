@@ -17,6 +17,8 @@ import {
   RetentionRule,
   ScrobbleConfig,
   StorageAnalyticsReport,
+  UpdateChannel,
+  UpdateCheckReport,
 } from '../types/omnigrid';
 
 // 1. Phone-to-TV Remote Control
@@ -507,4 +509,29 @@ export async function deleteRadioSchedule(id: string): Promise<RadioShowSchedule
   const res = await fetch(`/api/server/radio/schedules/${encodeURIComponent(id)}`, { method: 'DELETE' });
   const data = (await res.json()) as { schedules?: RadioShowSchedule[] };
   return data.schedules || [];
+}
+
+// 13. Full Release & Nightly Update Checker
+export async function checkForUpdates(repo?: string): Promise<UpdateCheckReport> {
+  const qs = repo ? `?repo=${encodeURIComponent(repo)}` : '';
+  const res = await fetch(`/api/server/updates${qs}`);
+  if (!res.ok) throw new Error('Update check failed.');
+  return (await res.json()) as UpdateCheckReport;
+}
+
+export async function saveUpdateChannelConfig(
+  preferredChannel: UpdateChannel,
+  repo?: string
+): Promise<{ preferredChannel: UpdateChannel; repo: string }> {
+  const res = await fetch('/api/server/updates/config', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ preferredChannel, ...(repo ? { repo } : {}) }),
+  });
+  const data = (await res.json()) as { preferredChannel?: UpdateChannel; repo?: string; error?: string };
+  if (!res.ok) throw new Error(data.error || 'Failed to save update channel');
+  return {
+    preferredChannel: data.preferredChannel || 'release',
+    repo: data.repo || 'ai-mayhemyt/mediagrabber',
+  };
 }

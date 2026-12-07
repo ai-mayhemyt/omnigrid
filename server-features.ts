@@ -15,7 +15,12 @@ export interface ServerIndexedEntry {
   sourceLibrary?: string;
   kind?: 'cinema' | 'music' | 'book' | 'audiobook';
   artist?: string;
+  albumArtist?: string;
   album?: string;
+  albumSort?: string;
+  trackNumber?: number;
+  discNumber?: number;
+  durationSec?: number;
   year?: string | number;
   overview?: string;
   tagline?: string;

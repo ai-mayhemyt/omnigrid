@@ -48,6 +48,7 @@ import { browseServerDirectory } from '../services/bridge';
 import { fetchWebhookConfig, saveWebhookConfig, testWebhookConfig } from '../services/bridge-pro';
 import { fetchScrobbleConfig, importWatchHistory, saveScrobbleConfig } from '../services/bridge-mega';
 import { PWAInstallButton } from './PWAInstallButton';
+import { UpdateAndInstallCard } from './UpdateAndInstallCard';
 
 interface SettingsViewProps {
   settings: BridgeSettings;
@@ -1103,6 +1104,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         activeProfileId={activeProfileId}
         onImported={onWatchHistoryImported}
       />
+
+      {/* 10. Updates (Full Release & Nightly) & Install Instructions */}
+      <UpdateAndInstallCard />
 
       {/* Interactive Server Folder Browser Modal */}
       {browsingTarget && (
