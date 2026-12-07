@@ -1,18 +1,29 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import Hls from 'hls.js';
 import {
+  Activity,
   AlertCircle,
   Bell,
   BellRing,
+  CalendarDays,
   CalendarClock,
   Check,
-  DownloadCloud,
+  CircleDot,
+  Clock,
+  Download,
+  Edit3,
+  Eye,
+  EyeOff,
+  FastForward,
   FileText,
+  LayoutGrid,
   Play,
   Plus,
   Radio,
   RefreshCw,
+  Rewind,
   Search,
+  Star,
   Trash2,
   Tv,
   Upload,
@@ -21,11 +32,31 @@ import {
 import {
   BridgeSettings,
   BridgeVerifyResponse,
+  DvrRecording,
   LiveTvChannel,
+  LiveTvChannelOverride,
+  LiveTvPreferences,
   LiveTvProgram,
   ProgramReminder,
+  StreamHealthResult,
+  VirtualChannel,
 } from '../types/omnigrid';
-import { grabMedia } from '../services/bridge';
+import {
+  cancelOrDeleteDvrRecording,
+  fetchDvrRecordings,
+  grabMedia,
+  scheduleDvrRecording,
+} from '../services/bridge';
+import {
+  checkStreamsHealth,
+  createVirtualChannel,
+  deleteVirtualChannel,
+  fetchLiveTvPrefs,
+  fetchVirtualChannels,
+  saveLiveTvPrefs,
+  tuneVirtualChannelNow,
+} from '../services/bridge-pro';
+import { fetchChannelOverrides, saveChannelOverride } from '../services/bridge-mega';
 
 interface LiveTvViewProps {
   channels: LiveTvChannel[];
@@ -42,6 +73,8 @@ interface LiveTvViewProps {
   onToggleReminder?: (channel: LiveTvChannel, program: LiveTvProgram) => void;
   onUpdateBridgeSettings: (next: BridgeSettings) => void;
   onGoToSettings: () => void;
+  onOpenMultiView?: () => void;
+  onOpenCalendar?: () => void;
 }
 
 const PUBLIC_M3U_PRESETS = [
@@ -83,7 +116,7 @@ function formatClock(ms: number): string {
 }
 
 export const LiveTvView: React.FC<LiveTvViewProps> = ({
-  channels,
+  channels: rawChannels,
   programs,
   reminders = [],
   bridgeSettings,
@@ -97,10 +130,49 @@ export const LiveTvView: React.FC<LiveTvViewProps> = ({
   onToggleReminder,
   onUpdateBridgeSettings,
   onGoToSettings,
+  onOpenMultiView,
+  onOpenCalendar,
 }) => {
-  const [tab, setTab] = useState<'channels' | 'guide' | 'onnow' | 'tuners'>('channels');
+  const [tab, setTab] = useState<'channels' | 'guide' | 'onnow' | 'dvr' | 'virtual' | 'tuners'>('channels');
   const [groupFilter, setGroupFilter] = useState<string>('All');
   const [searchQuery, setSearchQuery] = useState('');
+
+  // Favorites, Hidden channels, Channel Overrides, Backup Failover, Stream Health, Timeshift
+  const [channelOverrides, setChannelOverrides] = useState<LiveTvChannelOverride[]>([]);
+  const [editingChannel, setEditingChannel] = useState<LiveTvChannel | null>(null);
+  const [editChNumber, setEditChNumber] = useState('');
+  const [editChName, setEditChName] = useState('');
+  const [editChGroup, setEditChGroup] = useState('');
+  const [editChLogo, setEditChLogo] = useState('');
+  const [editChBackupUrl, setEditChBackupUrl] = useState('');
+  const [usingBackupStream, setUsingBackupStream] = useState(false);
+
+  const [prefs, setPrefs] = useState<LiveTvPreferences>({ favoriteChannelIds: [], hiddenChannelIds: [] });
+  const [favoritesOnly, setFavoritesOnly] = useState(false);
+  const [showHiddenChannels, setShowHiddenChannels] = useState(false);
+  const [healthMap, setHealthMap] = useState<Record<string, StreamHealthResult>>({});
+  const [checkingHealth, setCheckingHealth] = useState(false);
+  const [behindLiveSec, setBehindLiveSec] = useState(0);
+  const [virtualChannels, setVirtualChannels] = useState<VirtualChannel[]>([]);
+  const [vcName, setVcName] = useState('');
+  const [vcSource, setVcSource] = useState<'movies' | 'tv' | 'youtube' | 'music'>('tv');
+  const virtualSeekRef = useRef<number | null>(null);
+
+  const channels = useMemo(() => {
+    const ovMap = new Map(channelOverrides.map((o) => [o.channelId, o]));
+    return rawChannels.map((c) => {
+      const ov = ovMap.get(c.id);
+      if (!ov) return c;
+      return {
+        ...c,
+        number: ov.customNumber || c.number,
+        name: ov.customName || c.name,
+        logo: ov.customLogo || c.logo,
+        group: ov.customGroup || c.group,
+        backupUrl: ov.backupUrl || c.backupUrl,
+      };
+    });
+  }, [rawChannels, channelOverrides]);
 
   const [m3uUrlInput, setM3uUrlInput] = useState(bridgeSettings.liveTvM3uUrl || '');
   const [epgUrlInput, setEpgUrlInput] = useState(bridgeSettings.liveTvEpgUrl || '');
@@ -121,6 +193,10 @@ export const LiveTvView: React.FC<LiveTvViewProps> = ({
   const [streamError, setStreamError] = useState<string | null>(null);
   const [isMutedAutoplay, setIsMutedAutoplay] = useState(false);
   const [dvrQueuedId, setDvrQueuedId] = useState<string | null>(null);
+  const [dvrRecordings, setDvrRecordings] = useState<DvrRecording[]>([]);
+  const [dvrLoading, setDvrLoading] = useState(false);
+  const [dvrDurationMin, setDvrDurationMin] = useState<number>(30);
+  const [dvrBusyChannelId, setDvrBusyChannelId] = useState<string | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
@@ -132,13 +208,40 @@ export const LiveTvView: React.FC<LiveTvViewProps> = ({
     setPlaybackMode('auto');
     setStreamError(null);
     setIsMutedAutoplay(false);
+    setBehindLiveSec(0);
+    setUsingBackupStream(false);
     setActiveChannel(ch);
   };
 
+  const loadDvr = async () => {
+    setDvrLoading(true);
+    try {
+      const list = await fetchDvrRecordings();
+      setDvrRecordings(list);
+    } catch {
+      // ignore transient
+    } finally {
+      setDvrLoading(false);
+    }
+  };
+
   useEffect(() => {
-    const timer = window.setInterval(() => setNowMs(Date.now()), 30_000);
+    loadDvr();
+    fetchLiveTvPrefs().then(setPrefs);
+    fetchVirtualChannels().then(setVirtualChannels);
+    fetchChannelOverrides().then(setChannelOverrides);
+    const timer = window.setInterval(() => {
+      setNowMs(Date.now());
+    }, 30_000);
     return () => window.clearInterval(timer);
   }, []);
+
+  useEffect(() => {
+    if (tab !== 'dvr') return;
+    loadDvr();
+    const timer = window.setInterval(loadDvr, 5000);
+    return () => window.clearInterval(timer);
+  }, [tab]);
 
   useEffect(() => {
     setM3uUrlInput(bridgeSettings.liveTvM3uUrl || '');
@@ -168,7 +271,7 @@ export const LiveTvView: React.FC<LiveTvViewProps> = ({
 
     if (!activeChannel || !video) return;
 
-    const rawUrl = activeChannel.url.trim();
+    const rawUrl = (usingBackupStream && activeChannel.backupUrl ? activeChannel.backupUrl : activeChannel.url).trim();
     const looksDirectMp4 = /\.(mp4|webm|mkv)(\?|$)/i.test(rawUrl);
     const looksRawTsFeed = /\.ts(\?|$)/i.test(rawUrl) && !/\.m3u8?/i.test(rawUrl);
     const effectiveMode =
@@ -182,7 +285,9 @@ export const LiveTvView: React.FC<LiveTvViewProps> = ({
         : `/api/livetv/proxy?url=${encodeURIComponent(rawUrl)}`;
 
     setStreamStatus(
-      effectiveMode === 'ffmpeg-hls'
+      usingBackupStream
+        ? 'Primary stream failed — tuning backup failover stream...'
+        : effectiveMode === 'ffmpeg-hls'
         ? 'Transcoding live stream via FFmpeg HLS...'
         : effectiveMode === 'direct'
         ? 'Connecting direct stream...'
@@ -197,6 +302,11 @@ export const LiveTvView: React.FC<LiveTvViewProps> = ({
     const advanceFallback = (reason: string) => {
       if (cancelled) return;
       clearTimer();
+      if (!usingBackupStream && activeChannel.backupUrl && activeChannel.backupUrl.trim() !== activeChannel.url.trim()) {
+        setUsingBackupStream(true);
+        setPlaybackMode('auto');
+        return;
+      }
       if (playbackMode === 'auto' && effectiveMode !== 'ffmpeg-hls') {
         setPlaybackMode('ffmpeg-hls');
       } else if (playbackMode === 'auto' || playbackMode === 'ffmpeg-hls') {
@@ -217,6 +327,17 @@ export const LiveTvView: React.FC<LiveTvViewProps> = ({
       clearTimer();
       setStreamStatus(null);
       setStreamError(null);
+      if (virtualSeekRef.current !== null && Number.isFinite(virtualSeekRef.current)) {
+        const target = virtualSeekRef.current;
+        virtualSeekRef.current = null;
+        if (target > 1) {
+          try {
+            video.currentTime = target;
+          } catch {
+            // ignore seek error on live streams
+          }
+        }
+      }
     };
 
     const handleVideoError = () => {
@@ -284,7 +405,7 @@ export const LiveTvView: React.FC<LiveTvViewProps> = ({
         hlsRef.current = null;
       }
     };
-  }, [activeChannel, playbackMode]);
+  }, [activeChannel, playbackMode, usingBackupStream]);
 
   const groups = useMemo(() => {
     const set = new Set<string>(['All']);
@@ -294,18 +415,75 @@ export const LiveTvView: React.FC<LiveTvViewProps> = ({
     return Array.from(set);
   }, [channels]);
 
+  const favoriteSet = useMemo(() => new Set(prefs.favoriteChannelIds), [prefs.favoriteChannelIds]);
+  const hiddenSet = useMemo(() => new Set(prefs.hiddenChannelIds), [prefs.hiddenChannelIds]);
+
+  const toggleFavoriteChannel = async (channelId: string) => {
+    const nextFavs = favoriteSet.has(channelId)
+      ? prefs.favoriteChannelIds.filter((id) => id !== channelId)
+      : [...prefs.favoriteChannelIds, channelId];
+    const next = await saveLiveTvPrefs({ ...prefs, favoriteChannelIds: nextFavs });
+    setPrefs(next);
+  };
+
+  const toggleHideChannel = async (channelId: string) => {
+    const nextHidden = hiddenSet.has(channelId)
+      ? prefs.hiddenChannelIds.filter((id) => id !== channelId)
+      : [...prefs.hiddenChannelIds, channelId];
+    const next = await saveLiveTvPrefs({ ...prefs, hiddenChannelIds: nextHidden });
+    setPrefs(next);
+  };
+
   const filteredChannels = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
-    return channels.filter((c) => {
-      if (groupFilter !== 'All' && (c.group || 'General') !== groupFilter) return false;
-      if (!q) return true;
-      return (
-        c.name.toLowerCase().includes(q) ||
-        (c.group || '').toLowerCase().includes(q) ||
-        (c.number || '').toLowerCase().includes(q)
+    return channels
+      .filter((c) => {
+        if (!showHiddenChannels && hiddenSet.has(c.id)) return false;
+        if (favoritesOnly && !favoriteSet.has(c.id)) return false;
+        if (groupFilter !== 'All' && (c.group || 'General') !== groupFilter) return false;
+        if (!q) return true;
+        return (
+          c.name.toLowerCase().includes(q) ||
+          (c.group || '').toLowerCase().includes(q) ||
+          (c.number || '').toLowerCase().includes(q)
+        );
+      })
+      .sort((a, b) => Number(favoriteSet.has(b.id)) - Number(favoriteSet.has(a.id)));
+  }, [channels, groupFilter, searchQuery, favoritesOnly, showHiddenChannels, favoriteSet, hiddenSet]);
+
+  const handleCheckChannelHealth = async () => {
+    if (filteredChannels.length === 0) return;
+    setCheckingHealth(true);
+    try {
+      const results = await checkStreamsHealth(
+        filteredChannels.slice(0, 40).map((c) => ({ id: c.id, url: c.url }))
       );
-    });
-  }, [channels, groupFilter, searchQuery]);
+      const nextMap: Record<string, StreamHealthResult> = { ...healthMap };
+      for (const r of results) nextMap[r.id] = r;
+      setHealthMap(nextMap);
+      const okCount = results.filter((r) => r.online).length;
+      setTunerMessage(`Stream health check complete: ${okCount}/${results.length} online.`);
+    } catch (err) {
+      setTunerError(err instanceof Error ? err.message : 'Health check failed');
+    } finally {
+      setCheckingHealth(false);
+    }
+  };
+
+  const handleTimeshiftDelta = (deltaSec: number | 'live') => {
+    const v = videoRef.current;
+    if (!v || !v.seekable || v.seekable.length === 0) return;
+    const end = v.seekable.end(v.seekable.length - 1);
+    const start = v.seekable.start(0);
+    if (deltaSec === 'live') {
+      v.currentTime = Math.max(start, end - 1);
+      setBehindLiveSec(0);
+      return;
+    }
+    const target = Math.min(end, Math.max(start, v.currentTime + deltaSec));
+    v.currentTime = target;
+    setBehindLiveSec(Math.max(0, Math.round(end - target)));
+  };
 
   const channelEpgSummary = useMemo(() => {
     const map = new Map<
@@ -433,20 +611,49 @@ export const LiveTvView: React.FC<LiveTvViewProps> = ({
     setTunerMessage(`Added channel "${customName.trim()}".`);
   };
 
-  const handleRecordChannel = async (channel: LiveTvChannel) => {
-    if (!connectedServer) {
-      onGoToSettings();
-      return;
-    }
+  const handleRecordChannel = async (
+    channel: LiveTvChannel,
+    opts?: { durationMin?: number; startAtMs?: number; programTitle?: string }
+  ) => {
+    setDvrBusyChannelId(channel.id);
+    setTunerError(null);
     try {
-      await grabMedia(bridgeSettings, {
-        url: channel.url,
-        mode: 'video',
-        options: { playlist_mode: 'single' },
+      const rec = await scheduleDvrRecording({
+        channelId: channel.id,
+        channelName: channel.name,
+        streamUrl: channel.url,
+        title: opts?.programTitle || channel.name,
+        startMs: opts?.startAtMs,
+        durationMin: opts?.durationMin ?? dvrDurationMin,
       });
       setDvrQueuedId(channel.id);
-    } catch {
-      setTunerError(`Unable to send ${channel.name} to MediaGrabber DVR queue.`);
+      setTunerMessage(
+        opts?.startAtMs && opts.startAtMs > Date.now() + 5000
+          ? `Scheduled DVR recording for "${rec.title}" at ${formatClock(rec.startMs)}.`
+          : `Recording "${rec.title}" directly via server FFmpeg DVR.`
+      );
+      await loadDvr();
+    } catch (err) {
+      if (connectedServer) {
+        try {
+          await grabMedia(bridgeSettings, {
+            url: channel.url,
+            mode: 'video',
+            options: { playlist_mode: 'single' },
+          });
+          setDvrQueuedId(channel.id);
+          return;
+        } catch {
+          // fall through
+        }
+      }
+      setTunerError(
+        err instanceof Error
+          ? err.message
+          : `Unable to start server DVR recording for ${channel.name}.`
+      );
+    } finally {
+      setDvrBusyChannelId(null);
     }
   };
 
@@ -486,28 +693,53 @@ export const LiveTvView: React.FC<LiveTvViewProps> = ({
           </p>
         </div>
 
-        <div className="flex items-center gap-1 rounded-lg border border-[#1E293B] bg-[#111622] p-1 self-start">
-          {(
-            [
-              { id: 'channels', label: `Channels (${channels.length})` },
-              { id: 'guide', label: 'Guide' },
-              { id: 'onnow', label: 'On Now' },
-              { id: 'tuners', label: 'Tuners & Sources' },
-            ] as const
-          ).map((t) => (
+        <div className="flex flex-wrap items-center gap-2 self-start">
+          {onOpenMultiView && (
             <button
-              key={t.id}
               type="button"
-              onClick={() => setTab(t.id)}
-              className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
-                tab === t.id
-                  ? 'bg-[#2563EB] text-white'
-                  : 'text-[#94A3B8] hover:text-[#F1F5F9]'
-              }`}
+              onClick={onOpenMultiView}
+              className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-[#1E293B] bg-[#111622] px-3 text-xs font-medium text-[#38BDF8] hover:border-[#38BDF8] whitespace-nowrap"
             >
-              {t.label}
+              <LayoutGrid size={13} />
+              Multi-View Split
             </button>
-          ))}
+          )}
+          {onOpenCalendar && (
+            <button
+              type="button"
+              onClick={onOpenCalendar}
+              className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-[#1E293B] bg-[#111622] px-3 text-xs font-medium text-[#CBD5E1] hover:border-[#2563EB] hover:text-white whitespace-nowrap"
+            >
+              <CalendarDays size={13} />
+              Schedule Calendar
+            </button>
+          )}
+
+          <div className="flex flex-wrap items-center gap-1 rounded-lg border border-[#1E293B] bg-[#111622] p-1">
+            {(
+              [
+                { id: 'channels', label: `Channels (${channels.length})` },
+                { id: 'guide', label: 'Guide' },
+                { id: 'onnow', label: 'On Now' },
+                { id: 'dvr', label: `DVR (${dvrRecordings.length})` },
+                { id: 'virtual', label: `24/7 Channels (${virtualChannels.length})` },
+                { id: 'tuners', label: 'Tuners & Sources' },
+              ] as const
+            ).map((t) => (
+              <button
+                key={t.id}
+                type="button"
+                onClick={() => setTab(t.id)}
+                className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                  tab === t.id
+                    ? 'bg-[#2563EB] text-white'
+                    : 'text-[#94A3B8] hover:text-[#F1F5F9]'
+                }`}
+              >
+                {t.label}
+              </button>
+            ))}
+          </div>
         </div>
       </div>
 
@@ -531,21 +763,56 @@ export const LiveTvView: React.FC<LiveTvViewProps> = ({
         </div>
       )}
 
-      {/* Search + Group Strip */}
-      {channels.length > 0 && tab !== 'tuners' && (
+      {/* Search + Group Strip + Favorites/Hidden/Health Controls */}
+      {channels.length > 0 && tab !== 'tuners' && tab !== 'dvr' && tab !== 'virtual' && (
         <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-          <div className="relative w-full max-w-sm">
-            <Search
-              size={14}
-              className="pointer-events-none absolute top-1/2 left-3 -translate-y-1/2 text-[#94A3B8]"
-            />
-            <input
-              type="search"
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="Filter channels or numbers..."
-              className="h-9 w-full rounded-lg border border-[#1E293B] bg-[#111622] pr-3 pl-9 text-xs text-[#F1F5F9] placeholder:text-[#94A3B8]/60"
-            />
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="relative w-full max-w-xs sm:w-56">
+              <Search
+                size={14}
+                className="pointer-events-none absolute top-1/2 left-3 -translate-y-1/2 text-[#94A3B8]"
+              />
+              <input
+                type="search"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder="Filter channels or numbers..."
+                className="h-9 w-full rounded-lg border border-[#1E293B] bg-[#111622] pr-3 pl-9 text-xs text-[#F1F5F9] placeholder:text-[#94A3B8]/60"
+              />
+            </div>
+            <button
+              type="button"
+              onClick={() => setFavoritesOnly((f) => !f)}
+              className={`inline-flex h-9 items-center gap-1.5 rounded-lg border px-3 text-xs font-medium ${
+                favoritesOnly
+                  ? 'border-amber-500/50 bg-amber-500/15 text-amber-300'
+                  : 'border-[#1E293B] bg-[#111622] text-[#94A3B8] hover:text-white'
+              }`}
+            >
+              <Star size={13} fill={favoritesOnly ? 'currentColor' : 'none'} />
+              Favorites ({prefs.favoriteChannelIds.length})
+            </button>
+            <button
+              type="button"
+              onClick={() => setShowHiddenChannels((s) => !s)}
+              className={`inline-flex h-9 items-center gap-1.5 rounded-lg border px-3 text-xs font-medium ${
+                showHiddenChannels
+                  ? 'border-[#38BDF8]/50 bg-[#38BDF8]/15 text-[#38BDF8]'
+                  : 'border-[#1E293B] bg-[#111622] text-[#94A3B8] hover:text-white'
+              }`}
+            >
+              {showHiddenChannels ? <Eye size={13} /> : <EyeOff size={13} />}
+              Hidden ({prefs.hiddenChannelIds.length})
+            </button>
+            <button
+              type="button"
+              disabled={checkingHealth}
+              onClick={handleCheckChannelHealth}
+              className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-[#1E293B] bg-[#111622] px-3 text-xs font-medium text-[#CBD5E1] hover:border-cyan-500/40 disabled:opacity-50"
+            >
+              <Activity size={13} className={checkingHealth ? 'animate-pulse text-cyan-400' : 'text-cyan-400'} />
+              {checkingHealth ? 'Probing...' : 'Check Stream Health'}
+            </button>
           </div>
 
           <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar">
@@ -568,7 +835,7 @@ export const LiveTvView: React.FC<LiveTvViewProps> = ({
       )}
 
       {/* Empty Tuner Prompt */}
-      {channels.length === 0 && tab !== 'tuners' && (
+      {channels.length === 0 && tab !== 'tuners' && tab !== 'dvr' && (
         <div className="rounded-2xl border border-[#1E293B] bg-[#111622] p-8 text-center">
           <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-xl bg-[#2563EB]/15 text-[#2563EB]">
             <Tv size={24} />
@@ -673,13 +940,80 @@ export const LiveTvView: React.FC<LiveTvViewProps> = ({
                     </p>
                   )}
                 </button>
+                <div className="flex items-center justify-between border-t border-[#1E293B]/60 bg-[#0A0D14]/60 px-3 py-2">
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => toggleFavoriteChannel(ch.id)}
+                      title={favoriteSet.has(ch.id) ? 'Remove Favorite' : 'Favorite Channel'}
+                      className={`rounded p-1 transition-colors ${
+                        favoriteSet.has(ch.id) ? 'text-amber-400' : 'text-[#64748B] hover:text-amber-300'
+                      }`}
+                    >
+                      <Star size={13} fill={favoriteSet.has(ch.id) ? 'currentColor' : 'none'} />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => toggleHideChannel(ch.id)}
+                      title={hiddenSet.has(ch.id) ? 'Unhide Channel' : 'Hide Channel'}
+                      className={`rounded p-1 transition-colors ${
+                        hiddenSet.has(ch.id) ? 'text-cyan-400' : 'text-[#64748B] hover:text-white'
+                      }`}
+                    >
+                      {hiddenSet.has(ch.id) ? <Eye size={13} /> : <EyeOff size={13} />}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setEditingChannel(ch);
+                        setEditChNumber(ch.number || '');
+                        setEditChName(ch.name);
+                        setEditChGroup(ch.group || '');
+                        setEditChLogo(ch.logo || '');
+                        setEditChBackupUrl(ch.backupUrl || '');
+                      }}
+                      title="Edit Channel Number, Logo & Backup Stream"
+                      className="rounded p-1 text-[#64748B] hover:text-[#38BDF8]"
+                    >
+                      <Edit3 size={13} />
+                    </button>
+                    {ch.backupUrl && (
+                      <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 text-[9px] font-semibold text-emerald-300">
+                        Failover
+                      </span>
+                    )}
+                    {healthMap[ch.id] && (
+                      <span
+                        className={`font-mono-data text-[10px] ${
+                          healthMap[ch.id].online ? 'text-emerald-400' : 'text-rose-400'
+                        }`}
+                      >
+                        {healthMap[ch.id].online ? `${healthMap[ch.id].latencyMs}ms` : 'Offline'}
+                      </span>
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    disabled={dvrBusyChannelId === ch.id}
+                    onClick={() =>
+                      handleRecordChannel(ch, {
+                        durationMin: dvrDurationMin,
+                        programTitle: prog?.title,
+                      })
+                    }
+                    className="inline-flex items-center gap-1 rounded px-2 py-0.5 text-[11px] font-medium text-[#CBD5E1] hover:bg-red-500/15 hover:text-red-300"
+                  >
+                    <CircleDot size={11} className="text-red-400" />
+                    {dvrBusyChannelId === ch.id ? 'Starting...' : 'Record'}
+                  </button>
+                </div>
               </div>
             );
           })}
         </div>
       )}
 
-      {/* TAB 2: JELLYFIN-STYLE TV GUIDE (EPG) */}
+      {/* TAB 2: JELLYFIN-STYLE TV GUIDE (EPG TIMELINE) */}
       {tab === 'guide' && channels.length > 0 && (
         <div className="overflow-hidden rounded-2xl border border-[#1E293B] bg-[#111622]">
           <div className="flex items-center justify-between border-b border-[#1E293B] px-5 py-3">
@@ -700,6 +1034,18 @@ export const LiveTvView: React.FC<LiveTvViewProps> = ({
                 Add XMLTV Guide
               </button>
             )}
+          </div>
+
+          {/* Horizontal Hourly Timeline Header */}
+          <div className="hidden lg:flex items-center border-b border-[#1E293B] bg-[#0A0D14] px-4 py-2 font-mono-data text-[11px] text-[#64748B]">
+            <div className="w-60 shrink-0">CHANNEL</div>
+            <div className="grid flex-1 grid-cols-5 gap-2">
+              {[0, 30, 60, 90, 120].map((offsetMin) => (
+                <div key={offsetMin} className="border-l border-[#1E293B] pl-2">
+                  {offsetMin === 0 ? `NOW (${formatClock(nowMs)})` : formatClock(nowMs + offsetMin * 60000)}
+                </div>
+              ))}
+            </div>
           </div>
 
           <div className="divide-y divide-[#1E293B]">
@@ -775,25 +1121,48 @@ export const LiveTvView: React.FC<LiveTvViewProps> = ({
                                 </p>
                               )}
                             </button>
-                            {!isAiring && slot.startMs > nowMs && onToggleReminder && (
-                              <button
-                                type="button"
-                                onClick={() => onToggleReminder(ch, slot)}
-                                aria-label={
-                                  isReminded
-                                    ? `Remove reminder for ${slot.title}`
-                                    : `Remind me when ${slot.title} starts`
-                                }
-                                title={isReminded ? 'Reminder set' : 'Remind Me'}
-                                className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-md border transition-colors ${
-                                  isReminded
-                                    ? 'border-[#38BDF8] bg-[#38BDF8]/15 text-[#38BDF8]'
-                                    : 'border-[#1E293B] text-[#94A3B8] hover:text-white'
-                                }`}
-                              >
-                                {isReminded ? <BellRing size={13} /> : <Bell size={13} />}
-                              </button>
-                            )}
+                            <div className="flex shrink-0 items-center gap-1">
+                              {!isAiring && slot.startMs > nowMs && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    const dur = Math.max(
+                                      5,
+                                      Math.min(240, Math.round((slot.stopMs - slot.startMs) / 60000))
+                                    );
+                                    handleRecordChannel(ch, {
+                                      durationMin: dur,
+                                      startAtMs: slot.startMs,
+                                      programTitle: slot.title,
+                                    });
+                                  }}
+                                  title="Schedule DVR Recording"
+                                  aria-label={`Schedule DVR recording for ${slot.title}`}
+                                  className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md border border-[#1E293B] text-[#94A3B8] hover:border-red-500/40 hover:text-red-400"
+                                >
+                                  <CircleDot size={13} />
+                                </button>
+                              )}
+                              {!isAiring && slot.startMs > nowMs && onToggleReminder && (
+                                <button
+                                  type="button"
+                                  onClick={() => onToggleReminder(ch, slot)}
+                                  aria-label={
+                                    isReminded
+                                      ? `Remove reminder for ${slot.title}`
+                                      : `Remind me when ${slot.title} starts`
+                                  }
+                                  title={isReminded ? 'Reminder set' : 'Remind Me'}
+                                  className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-md border transition-colors ${
+                                    isReminded
+                                      ? 'border-[#38BDF8] bg-[#38BDF8]/15 text-[#38BDF8]'
+                                      : 'border-[#1E293B] text-[#94A3B8] hover:text-white'
+                                  }`}
+                                >
+                                  {isReminded ? <BellRing size={13} /> : <Bell size={13} />}
+                                </button>
+                              )}
+                            </div>
                           </div>
                         );
                       })
@@ -891,6 +1260,238 @@ export const LiveTvView: React.FC<LiveTvViewProps> = ({
               </div>
             );
           })}
+        </div>
+      )}
+
+      {/* TAB: SERVER FFmpeg DVR RECORDINGS */}
+      {tab === 'dvr' && (
+        <div className="space-y-5">
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#1E293B] bg-[#111622] p-4">
+            <div>
+              <h2 className="font-display text-base font-semibold text-[#F1F5F9]">
+                Live TV DVR &amp; Scheduled Recordings
+              </h2>
+              <p className="text-xs text-[#94A3B8]">
+                FFmpeg server capture directly into your TV / Live TV DVR library folder.
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <label className="text-xs text-[#94A3B8]">Default Duration:</label>
+              <select
+                value={dvrDurationMin}
+                onChange={(e) => setDvrDurationMin(Number(e.target.value))}
+                className="h-8 rounded-lg border border-[#1E293B] bg-[#0A0D14] px-2 font-mono-data text-xs text-[#F1F5F9]"
+              >
+                <option value={15}>15 min</option>
+                <option value={30}>30 min</option>
+                <option value={60}>60 min</option>
+                <option value={120}>120 min</option>
+              </select>
+              <button
+                type="button"
+                onClick={loadDvr}
+                disabled={dvrLoading}
+                className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[#1E293B] bg-[#0A0D14] px-3 text-xs font-medium text-[#F1F5F9] hover:bg-[#161D2D]"
+              >
+                <RefreshCw size={12} className={dvrLoading ? 'animate-spin' : ''} />
+                Refresh
+              </button>
+            </div>
+          </div>
+
+          {dvrRecordings.length === 0 ? (
+            <div className="rounded-xl border border-[#1E293B] bg-[#111622] px-6 py-14 text-center">
+              <CircleDot size={28} className="mx-auto text-red-400" />
+              <p className="mt-3 text-sm font-medium text-[#F1F5F9]">No DVR recordings yet</p>
+              <p className="mt-1 text-xs text-[#94A3B8]">
+                Click Record Now on any channel or click the record icon on an upcoming Guide slot.
+              </p>
+            </div>
+          ) : (
+            <div className="divide-y divide-[#1E293B] overflow-hidden rounded-xl border border-[#1E293B] bg-[#111622]">
+              {dvrRecordings.map((rec) => {
+                const statusColor =
+                  rec.status === 'recording'
+                    ? 'text-red-400'
+                    : rec.status === 'completed'
+                    ? 'text-emerald-400'
+                    : rec.status === 'scheduled'
+                    ? 'text-[#38BDF8]'
+                    : 'text-amber-400';
+                return (
+                  <div
+                    key={rec.id}
+                    className="flex flex-wrap items-center justify-between gap-4 px-5 py-3.5"
+                  >
+                    <div className="min-w-0 flex-1 space-y-0.5">
+                      <div className="flex items-center gap-2">
+                        <span className={`font-mono-data text-[11px] font-bold uppercase ${statusColor}`}>
+                          {rec.status}
+                        </span>
+                        <span className="font-semibold text-sm text-[#F1F5F9] truncate">
+                          {rec.title}
+                        </span>
+                      </div>
+                      <p className="font-mono-data text-xs text-[#94A3B8] truncate">
+                        {[
+                          rec.channelName,
+                          `${Math.max(1, Math.round((rec.endMs - rec.startMs) / 60000))}m`,
+                          new Date(rec.startMs).toLocaleString(),
+                          rec.outputPath ? rec.outputPath.split(/[\\/]/).pop() : null,
+                        ]
+                          .filter(Boolean)
+                          .join(' · ')}
+                      </p>
+                      {rec.error && <p className="text-xs text-red-300">{rec.error}</p>}
+                    </div>
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        await cancelOrDeleteDvrRecording(rec.id);
+                        await loadDvr();
+                      }}
+                      className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[#1E293B] bg-[#0A0D14] px-3 text-xs text-[#CBD5E1] hover:border-red-500/40 hover:text-red-300 whitespace-nowrap shrink-0"
+                    >
+                      {rec.status === 'recording' ? <Clock size={12} /> : <Trash2 size={12} />}
+                      {rec.status === 'recording' ? 'Stop' : rec.status === 'scheduled' ? 'Cancel' : 'Remove'}
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* TAB: VIRTUAL 24/7 CHANNELS & M3U EXPORT */}
+      {tab === 'virtual' && (
+        <div className="space-y-5">
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#1E293B] bg-[#111622] p-5">
+            <div>
+              <h2 className="font-display text-base font-semibold text-[#F1F5F9]">
+                Virtual 24/7 Channels &amp; Custom M3U Export
+              </h2>
+              <p className="text-xs text-[#94A3B8]">
+                Spin up continuous pseudo-live channels looping your Movies, TV Shows, YouTube, or Music libraries.
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <a
+                href="/api/server/export/playlist.m3u?source=cinema"
+                download="omnigrid-cinema.m3u"
+                className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[#1E293B] bg-[#0A0D14] px-3 text-xs font-medium text-[#CBD5E1] hover:border-[#38BDF8] hover:text-white"
+              >
+                <Download size={12} /> Export Cinema M3U
+              </a>
+              <a
+                href="/api/server/export/playlist.m3u?source=music"
+                download="omnigrid-music.m3u"
+                className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[#1E293B] bg-[#0A0D14] px-3 text-xs font-medium text-[#CBD5E1] hover:border-[#38BDF8] hover:text-white"
+              >
+                <Download size={12} /> Export Music M3U
+              </a>
+            </div>
+          </div>
+
+          <form
+            onSubmit={async (e) => {
+              e.preventDefault();
+              if (!vcName.trim()) return;
+              const next = await createVirtualChannel({
+                name: vcName.trim(),
+                sourceLibrary: vcSource,
+              });
+              setVirtualChannels(next);
+              setVcName('');
+            }}
+            className="grid grid-cols-1 gap-3 rounded-xl border border-[#1E293B] bg-[#111622] p-4 sm:grid-cols-12"
+          >
+            <input
+              type="text"
+              required
+              value={vcName}
+              onChange={(e) => setVcName(e.target.value)}
+              placeholder="Channel Name (e.g. OmniGrid Sitcom Loop)"
+              className="h-9 rounded-lg border border-[#1E293B] bg-[#0A0D14] px-3 text-xs text-[#F1F5F9] sm:col-span-6"
+            />
+            <select
+              aria-label="Library Source"
+              value={vcSource}
+              onChange={(e) => setVcSource(e.target.value as 'movies' | 'tv' | 'youtube' | 'music')}
+              className="h-9 rounded-lg border border-[#1E293B] bg-[#0A0D14] px-3 text-xs text-[#F1F5F9] sm:col-span-4"
+            >
+              <option value="tv">TV Shows Marathon</option>
+              <option value="movies">Movies 24/7</option>
+              <option value="youtube">YouTube Downloads</option>
+              <option value="music">Music Shuffle Radio</option>
+            </select>
+            <button
+              type="submit"
+              className="inline-flex h-9 items-center justify-center gap-1.5 rounded-lg bg-[#2563EB] px-4 text-xs font-semibold text-white hover:bg-[#1D4ED8] sm:col-span-2"
+            >
+              <Plus size={13} /> Create
+            </button>
+          </form>
+
+          {virtualChannels.length === 0 ? (
+            <div className="rounded-xl border border-[#1E293B] bg-[#111622] p-10 text-center text-xs text-[#94A3B8]">
+              No virtual 24/7 channels created yet. Add one above to jump into a live continuous rotation.
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 gap-4 md:grid-cols-2 lg:grid-cols-3">
+              {virtualChannels.map((vc) => (
+                <div
+                  key={vc.id}
+                  className="flex items-center justify-between gap-3 rounded-xl border border-[#1E293B] bg-[#111622] p-4"
+                >
+                  <div className="min-w-0 flex-1">
+                    <p className="truncate font-display text-sm font-semibold text-[#F1F5F9]">
+                      {vc.name}
+                    </p>
+                    <p className="font-mono-data text-[11px] uppercase text-[#94A3B8]">
+                      24/7 · {vc.sourceLibrary}
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        try {
+                          const tuned = await tuneVirtualChannelNow(vc.id);
+                          if (tuned.currentItem) {
+                            virtualSeekRef.current = tuned.offsetSec;
+                            selectChannel({
+                              id: vc.id,
+                              name: `${vc.name} — ${tuned.currentItem.title}`,
+                              url: tuned.currentItem.streamUrl,
+                              group: 'Virtual 24/7',
+                              isCustom: true,
+                            });
+                          }
+                        } catch (err) {
+                          setTunerError(err instanceof Error ? err.message : 'Unable to tune virtual channel');
+                        }
+                      }}
+                      className="inline-flex h-8 items-center gap-1 rounded-lg bg-[#2563EB] px-3 text-xs font-semibold text-white hover:bg-[#1D4ED8]"
+                    >
+                      <Play size={12} fill="currentColor" /> Watch Now
+                    </button>
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        const next = await deleteVirtualChannel(vc.id);
+                        setVirtualChannels(next);
+                      }}
+                      className="rounded-lg border border-[#1E293B] p-1.5 text-[#94A3B8] hover:text-rose-400"
+                      aria-label={`Delete ${vc.name}`}
+                    >
+                      <Trash2 size={13} />
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
         </div>
       )}
 
@@ -1160,18 +1761,24 @@ export const LiveTvView: React.FC<LiveTvViewProps> = ({
 
               <button
                 type="button"
-                onClick={() => handleRecordChannel(activeChannel)}
+                disabled={dvrBusyChannelId === activeChannel.id}
+                onClick={() =>
+                  handleRecordChannel(activeChannel, {
+                    durationMin: dvrDurationMin,
+                    programTitle: activeEpg?.current?.title,
+                  })
+                }
                 className="inline-flex items-center gap-1.5 rounded-lg border border-[#1E293B] bg-[#111622] px-3 py-1.5 text-xs font-medium text-[#F1F5F9] hover:bg-[#161D2D] whitespace-nowrap shrink-0"
               >
                 {dvrQueuedId === activeChannel.id ? (
                   <>
                     <Check size={14} className="text-emerald-400" />
-                    Queued DVR
+                    DVR Active
                   </>
                 ) : (
                   <>
-                    <DownloadCloud size={14} />
-                    Record / Grab
+                    <CircleDot size={14} className="text-red-400" />
+                    Record DVR ({dvrDurationMin}m)
                   </>
                 )}
               </button>
@@ -1188,7 +1795,7 @@ export const LiveTvView: React.FC<LiveTvViewProps> = ({
           </div>
 
           <div className="flex min-h-0 flex-1 flex-col lg:flex-row">
-            <div className="relative flex flex-1 items-center justify-center bg-black p-4">
+            <div className="relative flex flex-1 flex-col items-center justify-center gap-3 bg-black p-4">
               <video
                 ref={videoRef}
                 controls
@@ -1196,6 +1803,40 @@ export const LiveTvView: React.FC<LiveTvViewProps> = ({
                 playsInline
                 className="max-h-full w-full max-w-6xl rounded-xl border border-[#1E293B] bg-black"
               />
+              {/* Live Timeshift Scrub / Go-Live Bar */}
+              <div className="flex flex-wrap items-center justify-center gap-2 rounded-full border border-[#1E293B] bg-[#0B0F18]/90 px-4 py-1.5 text-xs">
+                <span className="font-mono-data text-[11px] text-[#94A3B8]">
+                  {behindLiveSec > 3 ? `${behindLiveSec}s behind live` : 'At Live Edge'}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => handleTimeshiftDelta(-30)}
+                  className="inline-flex items-center gap-1 rounded bg-[#111622] px-2 py-0.5 text-[11px] text-[#CBD5E1] hover:text-white"
+                >
+                  <Rewind size={11} /> -30s
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleTimeshiftDelta(-10)}
+                  className="rounded bg-[#111622] px-2 py-0.5 text-[11px] text-[#CBD5E1] hover:text-white"
+                >
+                  -10s
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleTimeshiftDelta(10)}
+                  className="inline-flex items-center gap-1 rounded bg-[#111622] px-2 py-0.5 text-[11px] text-[#CBD5E1] hover:text-white"
+                >
+                  +10s <FastForward size={11} />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleTimeshiftDelta('live')}
+                  className="rounded bg-[#2563EB] px-2.5 py-0.5 text-[11px] font-semibold text-white hover:bg-[#3B82F6]"
+                >
+                  Jump to Live
+                </button>
+              </div>
               {isMutedAutoplay && !streamError && (
                 <button
                   type="button"
@@ -1272,6 +1913,122 @@ export const LiveTvView: React.FC<LiveTvViewProps> = ({
               </div>
             </aside>
           </div>
+        </div>
+      )}
+
+      {/* Channel Number, Logo & Backup Stream Editor Modal */}
+      {editingChannel && (
+        <div
+          className="fixed inset-0 z-[60] flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm"
+          role="dialog"
+          aria-modal="true"
+          aria-label={`Edit Channel: ${editingChannel.name}`}
+        >
+          <form
+            onSubmit={async (e) => {
+              e.preventDefault();
+              try {
+                const updated = await saveChannelOverride({
+                  channelId: editingChannel.id,
+                  customNumber: editChNumber.trim() || undefined,
+                  customName: editChName.trim() || undefined,
+                  customGroup: editChGroup.trim() || undefined,
+                  customLogo: editChLogo.trim() || undefined,
+                  backupUrl: editChBackupUrl.trim() || undefined,
+                });
+                setChannelOverrides(updated);
+                setEditingChannel(null);
+                setTunerMessage(`Saved custom channel settings for "${editChName.trim() || editingChannel.name}".`);
+              } catch (err) {
+                setTunerError(err instanceof Error ? err.message : 'Failed to save channel settings.');
+              }
+            }}
+            className="w-full max-w-md rounded-2xl border border-[#1E293B] bg-[#0B0F18] p-5 space-y-4 shadow-2xl"
+          >
+            <div className="flex items-center justify-between border-b border-[#1E293B] pb-3">
+              <div>
+                <h3 className="font-display text-sm font-bold text-white">
+                  Edit Channel &amp; Backup Failover
+                </h3>
+                <p className="truncate text-[11px] text-[#94A3B8]">{editingChannel.name}</p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setEditingChannel(null)}
+                className="flex h-7 w-7 items-center justify-center rounded-lg border border-[#1E293B] text-[#94A3B8] hover:text-white"
+              >
+                <X size={14} />
+              </button>
+            </div>
+            <div className="grid grid-cols-3 gap-2.5">
+              <div>
+                <label className="mb-1 block text-[11px] text-[#94A3B8]">Ch #</label>
+                <input
+                  type="text"
+                  value={editChNumber}
+                  onChange={(e) => setEditChNumber(e.target.value)}
+                  placeholder="101"
+                  className="h-9 w-full rounded-lg border border-[#1E293B] bg-[#111622] px-2.5 font-mono-data text-xs text-white"
+                />
+              </div>
+              <div className="col-span-2">
+                <label className="mb-1 block text-[11px] text-[#94A3B8]">Display Name</label>
+                <input
+                  type="text"
+                  value={editChName}
+                  onChange={(e) => setEditChName(e.target.value)}
+                  className="h-9 w-full rounded-lg border border-[#1E293B] bg-[#111622] px-2.5 text-xs text-white"
+                />
+              </div>
+            </div>
+            <div>
+              <label className="mb-1 block text-[11px] text-[#94A3B8]">Category / Group</label>
+              <input
+                type="text"
+                value={editChGroup}
+                onChange={(e) => setEditChGroup(e.target.value)}
+                placeholder="Sports, News, Movies..."
+                className="h-9 w-full rounded-lg border border-[#1E293B] bg-[#111622] px-2.5 text-xs text-white"
+              />
+            </div>
+            <div>
+              <label className="mb-1 block text-[11px] text-[#94A3B8]">Custom Logo Image URL</label>
+              <input
+                type="url"
+                value={editChLogo}
+                onChange={(e) => setEditChLogo(e.target.value)}
+                placeholder="https://..."
+                className="h-9 w-full rounded-lg border border-[#1E293B] bg-[#111622] px-2.5 font-mono-data text-xs text-white"
+              />
+            </div>
+            <div>
+              <label className="mb-1 block text-[11px] text-[#94A3B8]">
+                Backup Failover Stream URL (auto-switches if primary drops)
+              </label>
+              <input
+                type="url"
+                value={editChBackupUrl}
+                onChange={(e) => setEditChBackupUrl(e.target.value)}
+                placeholder="https://backup-mirror.example.com/live.m3u8"
+                className="h-9 w-full rounded-lg border border-[#1E293B] bg-[#111622] px-2.5 font-mono-data text-xs text-white"
+              />
+            </div>
+            <div className="flex justify-end gap-2 border-t border-[#1E293B] pt-3">
+              <button
+                type="button"
+                onClick={() => setEditingChannel(null)}
+                className="rounded-lg border border-[#1E293B] px-3.5 py-1.5 text-xs text-[#94A3B8] hover:text-white"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                className="rounded-lg bg-[#2563EB] px-4 py-1.5 text-xs font-semibold text-white hover:bg-[#1D4ED8]"
+              >
+                Save Override
+              </button>
+            </div>
+          </form>
         </div>
       )}
     </div>

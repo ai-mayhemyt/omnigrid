@@ -12,6 +12,9 @@ import os from 'os';
 import path from 'path';
 import { Readable } from 'stream';
 import { fileURLToPath } from 'url';
+import { registerOmniGridFeatureRoutes } from './server-features.ts';
+import { registerOmniGridProRoutes } from './server-features-pro.ts';
+import { registerOmniGridMegaRoutes } from './server-features-mega.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -1384,6 +1387,18 @@ async function startServer() {
       supports: ['music'],
       endpointUrl: 'https://lrclib.net/api',
     },
+    {
+      id: 'opensubtitles',
+      name: 'OpenSubtitles Search & Download',
+      version: '3.0.0',
+      author: 'OmniGrid Core',
+      category: 'subtitles',
+      description: 'Search and download .srt/.vtt subtitles alongside movies and episodes (optional OpenSubtitles API Key for higher quota).',
+      enabled: true,
+      builtIn: true,
+      supports: ['movies', 'tv'],
+      apiKey: (process.env.OPENSUBTITLES_API_KEY || '').trim(),
+    },
   ];
 
   function resolvePersistentDataDir(): string {
@@ -1436,6 +1451,8 @@ async function startServer() {
   const CONFIG_BACKUP_PATH = path.join(DATA_DIR, 'omnigrid-config.json.bak');
   const METADATA_CACHE_PATH = path.join(DATA_DIR, 'metadata-cache.json');
   const LYRICS_CACHE_PATH = path.join(DATA_DIR, 'lyrics-cache.json');
+  const SERVER_CATALOG_CACHE_PATH = path.join(DATA_DIR, 'server-catalog-cache.json');
+  const SERVER_INDEX_CACHE_PATH = path.join(DATA_DIR, 'server-index-cache.json');
 
   function migrateLegacyDataFiles(): void {
     const legacyConfigCandidates = [
@@ -1501,6 +1518,47 @@ async function startServer() {
     }
   }
   loadMetadataCacheFromDisk();
+
+  let cachedServerCatalog: any | null = null;
+  function loadPersistedServerMediaSnapshot() {
+    try {
+      if (fs.existsSync(SERVER_INDEX_CACHE_PATH)) {
+        const rawIdx = fs.readFileSync(SERVER_INDEX_CACHE_PATH, 'utf8');
+        const entries = JSON.parse(rawIdx) as IndexedServerFile[];
+        if (Array.isArray(entries)) {
+          for (const entry of entries) {
+            if (entry && entry.id && entry.filePath) {
+              serverFileIndex.set(entry.id, entry);
+            }
+          }
+        }
+      }
+    } catch {
+      // Ignore corrupt index snapshot
+    }
+    try {
+      if (fs.existsSync(SERVER_CATALOG_CACHE_PATH)) {
+        const rawCat = fs.readFileSync(SERVER_CATALOG_CACHE_PATH, 'utf8');
+        const parsedCat = JSON.parse(rawCat) as { counts?: Record<string, number> };
+        if (parsedCat && parsedCat.counts && typeof parsedCat.counts === 'object') {
+          cachedServerCatalog = parsedCat;
+        }
+      }
+    } catch {
+      // Ignore corrupt catalog snapshot
+    }
+  }
+  loadPersistedServerMediaSnapshot();
+
+  function persistServerMediaSnapshot(catalogPayload: any) {
+    cachedServerCatalog = catalogPayload;
+    try {
+      writeJsonAtomic(SERVER_CATALOG_CACHE_PATH, catalogPayload);
+      writeJsonAtomic(SERVER_INDEX_CACHE_PATH, Array.from(serverFileIndex.values()));
+    } catch {
+      // Ignore transient snapshot write errors
+    }
+  }
 
   let saveCacheTimer: NodeJS.Timeout | null = null;
   function scheduleSaveMetadataCache() {
@@ -3352,7 +3410,7 @@ async function startServer() {
     const stripInternal = <T extends { _cacheKey?: string; _fullPath?: string; _rootDir?: string }>(arr: T[]) =>
       arr.map(({ _cacheKey: _unused, _fullPath: _fp, _rootDir: _rd, ...rest }) => rest);
 
-    return {
+    const catalogResult = {
       generatedAt: new Date().toISOString(),
       movies: stripInternal(moviesRes.items),
       tvShows: stripInternal(tvRes.items),
@@ -3374,6 +3432,8 @@ async function startServer() {
       },
       errors,
     };
+    persistServerMediaSnapshot(catalogResult);
+    return catalogResult;
   }
 
   async function ensureServerIndexPopulated() {
@@ -3708,10 +3768,37 @@ async function startServer() {
     }
   });
 
-  app.get('/api/server/catalog', async (_req: Request, res: Response) => {
+  app.get('/api/server/catalog', async (req: Request, res: Response) => {
+    const forceRefresh = req.query.refresh === '1' || req.query.force === '1';
+    if (!forceRefresh && cachedServerCatalog) {
+      res.json({ ...cachedServerCatalog, fromCache: true });
+      return;
+    }
     const config = loadServerConfig();
     const catalog = await scanAllServerLibraries(config);
-    res.json(catalog);
+    res.json({ ...catalog, fromCache: false });
+  });
+
+  app.post('/api/server/catalog/save', async (_req: Request, res: Response) => {
+    const config = loadServerConfig();
+    const catalog = cachedServerCatalog || (await scanAllServerLibraries(config));
+    persistServerMediaSnapshot(catalog);
+    const c = catalog.counts || {};
+    const totalItems =
+      Number(c.movies || 0) +
+      Number(c.tvShows || 0) +
+      Number(c.youtube || 0) +
+      Number(c.gallery || 0) +
+      Number(c.music || 0) +
+      Number(c.comics || 0) +
+      Number(c.books || 0) +
+      Number(c.audiobooks || 0);
+    res.json({
+      ok: true,
+      savedAt: new Date().toISOString(),
+      totalItems,
+      counts: c,
+    });
   });
 
   function moveFileCrossDeviceSafe(srcPath: string, destPath: string): void {
@@ -3744,8 +3831,7 @@ async function startServer() {
     return `${cleanBase}_${Date.now()}`;
   }
 
-  app.post('/api/server/organize-shorts', async (_req: Request, res: Response) => {
-    const config = loadServerConfig();
+  async function runOrganizeShorts(config: ServerDirectoryConfig) {
     const getDirs = (single: string, multi?: string[]) =>
       multi && multi.length > 0 ? multi : normalizeDirList(single);
 
@@ -3753,29 +3839,18 @@ async function startServer() {
     const galleryDirs = getDirs(config.galleryDir || '', config.galleryDirs);
 
     if (galleryDirs.length === 0) {
-      res.status(400).json({
-        error: 'No Gallery / Shorts folder is configured. Set one in Settings first.',
-      });
-      return;
+      throw new Error('No Gallery / Shorts folder is configured. Set one in Settings first.');
     }
 
     const resolvedGalleryRoot = path.resolve(galleryDirs[0]);
-    try {
-      fs.mkdirSync(resolvedGalleryRoot, { recursive: true });
-      if (!fs.statSync(resolvedGalleryRoot).isDirectory()) {
-        res.status(400).json({ error: `Gallery path is not a directory: ${resolvedGalleryRoot}` });
-        return;
-      }
-    } catch (err) {
-      res.status(400).json({
-        error: err instanceof Error ? err.message : `Cannot access Gallery folder: ${resolvedGalleryRoot}`,
-      });
-      return;
+    fs.mkdirSync(resolvedGalleryRoot, { recursive: true });
+    if (!fs.statSync(resolvedGalleryRoot).isDirectory()) {
+      throw new Error(`Gallery path is not a directory: ${resolvedGalleryRoot}`);
     }
 
     if (youtubeDirs.length === 0) {
       const catalog = await scanAllServerLibraries(config);
-      res.json({
+      return {
         ok: true,
         movedCount: 0,
         skippedCount: 0,
@@ -3783,8 +3858,7 @@ async function startServer() {
         errors: [],
         targetDir: path.join(resolvedGalleryRoot, 'Shorts'),
         catalog,
-      });
-      return;
+      };
     }
 
     const targetShortsRoot = path.join(resolvedGalleryRoot, 'Shorts');
@@ -3853,7 +3927,6 @@ async function startServer() {
           ? path.resolve(targetShortsRoot, cleanSubdir)
           : targetShortsRoot;
 
-        // Enforce strict confinement inside resolvedGalleryRoot
         if (
           destDir !== resolvedGalleryRoot &&
           !destDir.startsWith(resolvedGalleryRoot + path.sep)
@@ -3876,7 +3949,6 @@ async function startServer() {
 
         moveFileCrossDeviceSafe(srcPath, destPath);
 
-        // Move matching exact-basename sidecar files (.info.json, thumbnails, subtitles, .nfo)
         const sidecarSuffixes = [
           '.info.json',
           '.description',
@@ -3898,13 +3970,12 @@ async function startServer() {
               try {
                 moveFileCrossDeviceSafe(sidecarSrc, sidecarDest);
               } catch {
-                // Keep non-fatal sidecar errors from aborting the move
+                // Non-fatal
               }
             }
           }
         }
 
-        // Preserve any manual id:: override & cached dimensions under the new gallery ID
         const newId = makeServerFileId(destPath, 'gallery');
         const oldOverride = metadataCache.get(`id::${item.id}`);
         if (oldOverride) {
@@ -3927,7 +3998,7 @@ async function startServer() {
     }
 
     const catalog = await scanAllServerLibraries(config);
-    res.json({
+    return {
       ok: true,
       movedCount: movedFiles.length,
       skippedCount,
@@ -3935,7 +4006,18 @@ async function startServer() {
       errors,
       targetDir: targetShortsRoot,
       catalog,
-    });
+    };
+  }
+
+  app.post('/api/server/organize-shorts', async (_req: Request, res: Response) => {
+    try {
+      const result = await runOrganizeShorts(loadServerConfig());
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Failed to organize Shorts into Gallery.',
+      });
+    }
   });
 
   app.get('/api/server/stream', async (req: Request, res: Response) => {
@@ -4058,6 +4140,7 @@ async function startServer() {
       const parsed = JSON.parse(stdout) as {
         format?: { duration?: string; bit_rate?: string; format_name?: string };
         streams?: Array<{
+          index?: number;
           codec_type?: string;
           codec_name?: string;
           pix_fmt?: string;
@@ -4065,6 +4148,8 @@ async function startServer() {
           channels?: number;
           width?: number;
           height?: number;
+          disposition?: { default?: number };
+          tags?: { language?: string; title?: string };
         }>;
         chapters?: Array<{
           start_time?: string;
@@ -4079,6 +4164,35 @@ async function startServer() {
       const pixFmt = (vStream?.pix_fmt || '').toLowerCase();
       const vProfile = (vStream?.profile || '').toLowerCase();
       const audioChannels = aStream?.channels ?? null;
+
+      const audioTracks = (parsed.streams || [])
+        .filter((s) => s.codec_type === 'audio')
+        .map((s, idx) => ({
+          index: idx,
+          streamIndex: s.index ?? idx,
+          codec: (s.codec_name || 'unknown').toLowerCase(),
+          language: s.tags?.language || 'und',
+          title: s.tags?.title || undefined,
+          channels: s.channels || 2,
+          isDefault: Boolean(s.disposition?.default),
+        }));
+
+      const subtitleTracks = (parsed.streams || [])
+        .filter((s) => s.codec_type === 'subtitle')
+        .map((s, idx) => {
+          const codec = (s.codec_name || '').toLowerCase();
+          const textBased = ['subrip', 'srt', 'ass', 'ssa', 'webvtt', 'mov_text', 'text'].includes(
+            codec
+          );
+          return {
+            index: idx,
+            streamIndex: s.index ?? idx,
+            codec: codec || 'unknown',
+            language: s.tags?.language || 'und',
+            title: s.tags?.title || undefined,
+            textBased,
+          };
+        });
 
       const is10Bit = /10|12|16/.test(pixFmt) || vProfile.includes('10');
       const videoCompatible = Boolean(
@@ -4140,6 +4254,8 @@ async function startServer() {
         chapters,
         introChapter,
         creditsChapter,
+        audioTracks,
+        subtitleTracks,
       });
     } catch {
       res.json({ available: true, durationSec: 0, needsTranscode: false });
@@ -4154,6 +4270,9 @@ async function startServer() {
     const kind = String(req.query.kind || 'video') === 'audio' ? 'audio' : 'video';
     const quality = String(req.query.quality || '720p');
     const seekSec = Math.max(0, Number(req.query.t || 0) || 0);
+    const rawAudioStream = req.query.audioStream !== undefined ? Number(req.query.audioStream) : NaN;
+    const audioMapArg =
+      Number.isInteger(rawAudioStream) && rawAudioStream >= 0 ? `0:${rawAudioStream}` : '0:a:0?';
 
     const config = loadServerConfig();
     const tc = config.transcoding || DEFAULT_TRANSCODING_CONFIG;
@@ -4209,7 +4328,7 @@ async function startServer() {
       args.push('-vn', '-c:a', 'libmp3lame', '-b:a', tc.audioBitrate || '192k', '-f', 'mp3', 'pipe:1');
       res.setHeader('Content-Type', 'audio/mpeg');
     } else {
-      args.push('-map', '0:v:0', '-map', '0:a:0?', '-sn', '-max_muxing_queue_size', '2048');
+      args.push('-map', '0:v:0', '-map', audioMapArg, '-sn', '-max_muxing_queue_size', '2048');
       const maxHeight = quality === '1080p' ? 1080 : quality === '480p' ? 480 : quality === '720p' ? 720 : 0;
       const videoBitrate = quality === '1080p' ? '8000k' : quality === '480p' ? '2000k' : '4000k';
 
@@ -4394,6 +4513,9 @@ async function startServer() {
     const bridgePath = String(req.query.bridgePath || '').trim();
     const quality = String(req.query.quality || '720p');
     const seekSec = Math.max(0, Number(req.query.t || 0) || 0);
+    const rawAudioStream = req.query.audioStream !== undefined ? Number(req.query.audioStream) : NaN;
+    const audioMapArg =
+      Number.isInteger(rawAudioStream) && rawAudioStream >= 0 ? `0:${rawAudioStream}` : '0:a:0?';
 
     const config = loadServerConfig();
     const tc = config.transcoding || DEFAULT_TRANSCODING_CONFIG;
@@ -4430,7 +4552,7 @@ async function startServer() {
 
     const sessionKey = crypto
       .createHash('sha1')
-      .update(`${id || bridgePath}::${quality}::${seekSec}::${tc.hwAccel}`)
+      .update(`${id || bridgePath}::${quality}::${seekSec}::${tc.hwAccel}::${audioMapArg}`)
       .digest('hex')
       .slice(0, 16);
 
@@ -4460,7 +4582,7 @@ async function startServer() {
         ];
         if (seekSec > 0) args.push('-ss', String(seekSec));
         args.push('-i', inputTarget);
-        args.push('-map', '0:v:0', '-map', '0:a:0?', '-sn', '-max_muxing_queue_size', '2048');
+        args.push('-map', '0:v:0', '-map', audioMapArg, '-sn', '-max_muxing_queue_size', '2048');
         args.push(
           ...buildHlsEncoderArgs(hwMode, tc.preset || 'veryfast', maxHeight, videoBitrate, effectiveQuality)
         );
@@ -6081,6 +6203,45 @@ async function startServer() {
     } catch {
       res.status(500).end();
     }
+  });
+
+  registerOmniGridFeatureRoutes({
+    app,
+    DATA_DIR,
+    writeJsonAtomic,
+    loadServerConfig,
+    resolveBinaryPath,
+    scanAllServerLibraries,
+    organizeShortsIntoGallery: runOrganizeShorts,
+    ensureServerIndexPopulated,
+    serverFileIndex,
+    isValidHttpUrl,
+  });
+
+  registerOmniGridProRoutes({
+    app,
+    DATA_DIR,
+    writeJsonAtomic,
+    loadServerConfig,
+    resolveBinaryPath,
+    scanAllServerLibraries,
+    organizeShortsIntoGallery: runOrganizeShorts,
+    ensureServerIndexPopulated,
+    serverFileIndex,
+    isValidHttpUrl,
+  });
+
+  registerOmniGridMegaRoutes({
+    app,
+    DATA_DIR,
+    writeJsonAtomic,
+    loadServerConfig,
+    resolveBinaryPath,
+    scanAllServerLibraries,
+    organizeShortsIntoGallery: runOrganizeShorts,
+    ensureServerIndexPopulated,
+    serverFileIndex,
+    isValidHttpUrl,
   });
 
   const httpServer = http.createServer(app);

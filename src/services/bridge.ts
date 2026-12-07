@@ -1,18 +1,26 @@
 import {
   AdminOverviewResponse,
+  AniListMediaMatch,
+  AutoWatchConfig,
   BridgeSettings,
   BridgeVerifyResponse,
   CatalogResponse,
   CbzPagesResponse,
+  DvrRecording,
   EpubChaptersResponse,
   GrabRequest,
+  HealthAuditReport,
   HwAccelMode,
+  MediaCollection,
   MediaItem,
   MediaProbeResponse,
   MetadataRecord,
   PluginConfig,
+  PodcastFeed,
+  ProfileState,
   RadioNowPlaying,
   RadioStation,
+  RemoteSubtitleResult,
   ServerBrowseResponse,
   ServerCatalogResponse,
   ServerConfigResponse,
@@ -20,6 +28,8 @@ import {
   TranscodeQuality,
   TranscodeTestResponse,
   TranscodingConfig,
+  UserProfile,
+  WatchPartyRoom,
 } from '../types/omnigrid';
 
 export const DEFAULT_BRIDGE_SETTINGS: BridgeSettings = {
@@ -222,10 +232,27 @@ export async function saveServerConfig(
   };
 }
 
-export async function fetchServerCatalog(): Promise<ServerCatalogResponse> {
-  const res = await fetch('/api/server/catalog');
+export async function fetchServerCatalog(forceRefresh = false): Promise<ServerCatalogResponse> {
+  const url = forceRefresh ? '/api/server/catalog?refresh=1' : '/api/server/catalog';
+  const res = await fetch(url);
   if (!res.ok) throw new Error(`Failed to scan server directories (${res.status})`);
   return (await res.json()) as ServerCatalogResponse;
+}
+
+export async function saveServerCatalogSnapshot(): Promise<{
+  ok: boolean;
+  savedAt: string;
+  totalItems: number;
+  counts: ServerCatalogResponse['counts'];
+}> {
+  const res = await fetch('/api/server/catalog/save', { method: 'POST' });
+  if (!res.ok) throw new Error(`Failed to save library snapshot (${res.status})`);
+  return (await res.json()) as {
+    ok: boolean;
+    savedAt: string;
+    totalItems: number;
+    counts: ServerCatalogResponse['counts'];
+  };
 }
 
 export async function browseServerDirectory(dir?: string): Promise<ServerBrowseResponse> {
@@ -554,6 +581,7 @@ export function buildTranscodeUrl(
     quality?: Exclude<TranscodeQuality, 'direct'>;
     kind?: 'video' | 'audio';
     startTimeSec?: number;
+    audioStreamIndex?: number;
   }
 ): string {
   const params = new URLSearchParams();
@@ -569,6 +597,9 @@ export function buildTranscodeUrl(
   if (options?.startTimeSec && options.startTimeSec > 0) {
     params.set('t', String(Math.floor(options.startTimeSec)));
   }
+  if (options?.audioStreamIndex !== undefined && options.audioStreamIndex >= 0) {
+    params.set('audioStream', String(options.audioStreamIndex));
+  }
   return `/api/server/transcode?${params.toString()}`;
 }
 
@@ -577,6 +608,7 @@ export function buildHlsTranscodeUrl(
   options?: {
     quality?: Exclude<TranscodeQuality, 'direct'>;
     startTimeSec?: number;
+    audioStreamIndex?: number;
   }
 ): string {
   const params = new URLSearchParams();
@@ -591,7 +623,21 @@ export function buildHlsTranscodeUrl(
   if (options?.startTimeSec && options.startTimeSec > 0) {
     params.set('t', String(Math.floor(options.startTimeSec)));
   }
+  if (options?.audioStreamIndex !== undefined && options.audioStreamIndex >= 0) {
+    params.set('audioStream', String(options.audioStreamIndex));
+  }
   return `/api/server/hls/playlist.m3u8?${params.toString()}`;
+}
+
+export function buildEmbeddedSubtitleUrl(item: MediaItem, streamIndex: number): string {
+  const params = new URLSearchParams();
+  if (item.streamUrl.startsWith('/api/server/')) {
+    params.set('id', item.id);
+  } else if (item.originalStreamPath) {
+    params.set('bridgePath', item.originalStreamPath);
+  }
+  params.set('stream', String(streamIndex));
+  return `/api/server/subtitle-track?${params.toString()}`;
 }
 
 export async function testTranscodingDiagnostics(params?: {
@@ -826,3 +872,345 @@ export async function fetchLyricsText(
 
   return await lookupViaLrclib();
 }
+
+// --- Multi-User Profiles ---
+export async function fetchServerProfiles(): Promise<UserProfile[]> {
+  const res = await fetch('/api/server/profiles');
+  if (!res.ok) throw new Error(`Failed to load profiles (${res.status})`);
+  const data = (await res.json()) as { profiles: UserProfile[] };
+  return data.profiles || [];
+}
+
+export async function createServerProfile(payload: {
+  name: string;
+  avatarColor?: string;
+  avatarEmoji?: string;
+  pin?: string;
+  kidSafe?: boolean;
+  allowedLibraries?: string[];
+}): Promise<UserProfile> {
+  const res = await fetch('/api/server/profiles', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  const data = (await res.json().catch(() => ({}))) as { profile?: UserProfile; error?: string };
+  if (!res.ok || !data.profile) {
+    throw new Error(data.error || `Failed to create profile (${res.status})`);
+  }
+  return data.profile;
+}
+
+export async function verifyServerProfilePin(profileId: string, pin: string): Promise<boolean> {
+  const res = await fetch(`/api/server/profiles/${encodeURIComponent(profileId)}/verify-pin`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ pin }),
+  });
+  if (!res.ok) return false;
+  const data = (await res.json()) as { valid?: boolean };
+  return Boolean(data.valid);
+}
+
+export async function deleteServerProfile(profileId: string): Promise<void> {
+  const res = await fetch(`/api/server/profiles/${encodeURIComponent(profileId)}`, {
+    method: 'DELETE',
+  });
+  if (!res.ok) {
+    const data = (await res.json().catch(() => ({}))) as { error?: string };
+    throw new Error(data.error || `Failed to delete profile (${res.status})`);
+  }
+}
+
+export async function fetchProfileState(profileId: string): Promise<ProfileState> {
+  const res = await fetch(`/api/server/profiles/${encodeURIComponent(profileId)}/state`);
+  if (!res.ok) throw new Error(`Failed to load profile state (${res.status})`);
+  const data = (await res.json()) as { state: ProfileState };
+  return data.state;
+}
+
+export async function saveProfileState(
+  profileId: string,
+  state: Partial<ProfileState>
+): Promise<ProfileState> {
+  const res = await fetch(`/api/server/profiles/${encodeURIComponent(profileId)}/state`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(state),
+  });
+  if (!res.ok) throw new Error(`Failed to save profile state (${res.status})`);
+  const data = (await res.json()) as { state: ProfileState };
+  return data.state;
+}
+
+// --- Auto-Watch & Auto-Organize Scheduler ---
+export async function fetchAutoWatchConfig(): Promise<AutoWatchConfig> {
+  const res = await fetch('/api/server/auto-watch');
+  if (!res.ok) throw new Error(`Failed to load auto-watch settings (${res.status})`);
+  const data = (await res.json()) as { config: AutoWatchConfig };
+  return data.config;
+}
+
+export async function saveAutoWatchConfig(
+  patch: Partial<AutoWatchConfig>
+): Promise<AutoWatchConfig> {
+  const res = await fetch('/api/server/auto-watch', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(patch),
+  });
+  if (!res.ok) throw new Error(`Failed to save auto-watch settings (${res.status})`);
+  const data = (await res.json()) as { config: AutoWatchConfig };
+  return data.config;
+}
+
+export async function triggerAutoWatchRun(): Promise<{
+  ok: boolean;
+  config: AutoWatchConfig;
+  movedShorts: number;
+  newFilesCount: number;
+}> {
+  const res = await fetch('/api/server/auto-watch/run', { method: 'POST' });
+  if (!res.ok) throw new Error(`Auto-watch scan failed (${res.status})`);
+  return (await res.json()) as {
+    ok: boolean;
+    config: AutoWatchConfig;
+    movedShorts: number;
+    newFilesCount: number;
+  };
+}
+
+// --- Subtitle Search & Sidecar Downloader ---
+export async function searchRemoteSubtitles(
+  query: string,
+  language = 'en'
+): Promise<RemoteSubtitleResult[]> {
+  const params = new URLSearchParams({ q: query, lang: language });
+  const res = await fetch(`/api/server/subtitles/search?${params.toString()}`);
+  if (!res.ok) throw new Error(`Subtitle search failed (${res.status})`);
+  const data = (await res.json()) as { results?: RemoteSubtitleResult[] };
+  return data.results || [];
+}
+
+export async function downloadSubtitleToMedia(payload: {
+  mediaId: string;
+  downloadUrl: string;
+  format?: 'srt' | 'vtt';
+  language?: string;
+}): Promise<{ ok: boolean; subtitleUrl: string }> {
+  const res = await fetch('/api/server/subtitles/download', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  const data = (await res.json().catch(() => ({}))) as {
+    ok?: boolean;
+    subtitleUrl?: string;
+    error?: string;
+  };
+  if (!res.ok || !data.subtitleUrl) {
+    throw new Error(data.error || `Failed to save subtitle (${res.status})`);
+  }
+  return { ok: true, subtitleUrl: data.subtitleUrl };
+}
+
+// --- Live TV DVR ---
+export async function fetchDvrRecordings(): Promise<DvrRecording[]> {
+  const res = await fetch('/api/server/dvr');
+  if (!res.ok) throw new Error(`Failed to load DVR schedule (${res.status})`);
+  const data = (await res.json()) as { recordings?: DvrRecording[] };
+  return data.recordings || [];
+}
+
+export async function scheduleDvrRecording(payload: {
+  channelId: string;
+  channelName: string;
+  streamUrl: string;
+  title: string;
+  startMs?: number;
+  durationMin: number;
+}): Promise<DvrRecording> {
+  const res = await fetch('/api/server/dvr', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  const data = (await res.json().catch(() => ({}))) as {
+    recording?: DvrRecording;
+    error?: string;
+  };
+  if (!res.ok || !data.recording) {
+    throw new Error(data.error || `Failed to schedule DVR recording (${res.status})`);
+  }
+  return data.recording;
+}
+
+export async function cancelOrDeleteDvrRecording(id: string): Promise<void> {
+  const res = await fetch(`/api/server/dvr/${encodeURIComponent(id)}`, { method: 'DELETE' });
+  if (!res.ok) throw new Error(`Failed to remove DVR job (${res.status})`);
+}
+
+// --- Watch-Together Rooms ---
+export async function createWatchPartyRoom(payload: {
+  hostName: string;
+  mediaId: string;
+  mediaTitle: string;
+  positionSec?: number;
+  paused?: boolean;
+}): Promise<WatchPartyRoom> {
+  const res = await fetch('/api/watch-party', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) throw new Error(`Failed to create Watch Party (${res.status})`);
+  const data = (await res.json()) as { room: WatchPartyRoom };
+  return data.room;
+}
+
+export async function fetchWatchPartyRoom(roomId: string): Promise<WatchPartyRoom> {
+  const res = await fetch(`/api/watch-party/${encodeURIComponent(roomId)}`);
+  if (!res.ok) throw new Error(`Watch Party room not found (${res.status})`);
+  const data = (await res.json()) as { room: WatchPartyRoom };
+  return data.room;
+}
+
+export async function syncWatchPartyState(
+  roomId: string,
+  payload: {
+    clientId: string;
+    name: string;
+    positionSec?: number;
+    paused?: boolean;
+    playbackRate?: number;
+    mediaId?: string;
+    mediaTitle?: string;
+  }
+): Promise<WatchPartyRoom> {
+  const res = await fetch(`/api/watch-party/${encodeURIComponent(roomId)}/sync`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) throw new Error(`Watch Party sync failed (${res.status})`);
+  const data = (await res.json()) as { room: WatchPartyRoom };
+  return data.room;
+}
+
+// --- Smart Collections & Custom Playlists ---
+export async function fetchCollections(): Promise<MediaCollection[]> {
+  const res = await fetch('/api/server/collections');
+  if (!res.ok) throw new Error(`Failed to load collections (${res.status})`);
+  const data = (await res.json()) as { collections?: MediaCollection[] };
+  return data.collections || [];
+}
+
+export async function saveCollection(
+  collection: Partial<MediaCollection> & { name: string }
+): Promise<MediaCollection[]> {
+  const res = await fetch('/api/server/collections', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(collection),
+  });
+  if (!res.ok) throw new Error(`Failed to save collection (${res.status})`);
+  const data = (await res.json()) as { collections: MediaCollection[] };
+  return data.collections || [];
+}
+
+export async function deleteCollection(id: string): Promise<MediaCollection[]> {
+  const res = await fetch(`/api/server/collections/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+  });
+  if (!res.ok) throw new Error(`Failed to delete collection (${res.status})`);
+  const data = (await res.json()) as { collections: MediaCollection[] };
+  return data.collections || [];
+}
+
+// --- Podcasts & RSS Feeds ---
+export async function fetchPodcastFeeds(): Promise<PodcastFeed[]> {
+  const res = await fetch('/api/server/podcasts');
+  if (!res.ok) throw new Error(`Failed to load podcasts (${res.status})`);
+  const data = (await res.json()) as { feeds?: PodcastFeed[] };
+  return data.feeds || [];
+}
+
+export async function subscribePodcastFeed(feedUrl: string): Promise<PodcastFeed[]> {
+  const res = await fetch('/api/server/podcasts', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ feedUrl }),
+  });
+  const data = (await res.json().catch(() => ({}))) as {
+    feeds?: PodcastFeed[];
+    error?: string;
+  };
+  if (!res.ok || !data.feeds) {
+    throw new Error(data.error || `Failed to subscribe podcast (${res.status})`);
+  }
+  return data.feeds;
+}
+
+export async function refreshPodcastFeed(id: string): Promise<PodcastFeed[]> {
+  const res = await fetch(`/api/server/podcasts/${encodeURIComponent(id)}/refresh`, {
+    method: 'POST',
+  });
+  if (!res.ok) throw new Error(`Failed to refresh podcast (${res.status})`);
+  const data = (await res.json()) as { feeds: PodcastFeed[] };
+  return data.feeds || [];
+}
+
+export async function deletePodcastFeed(id: string): Promise<PodcastFeed[]> {
+  const res = await fetch(`/api/server/podcasts/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+  });
+  if (!res.ok) throw new Error(`Failed to unsubscribe podcast (${res.status})`);
+  const data = (await res.json()) as { feeds: PodcastFeed[] };
+  return data.feeds || [];
+}
+
+// --- Library Health & Cleaner ---
+export async function fetchHealthAudit(): Promise<HealthAuditReport> {
+  const res = await fetch('/api/server/health-audit');
+  if (!res.ok) throw new Error(`Health audit failed (${res.status})`);
+  return (await res.json()) as HealthAuditReport;
+}
+
+export async function cleanHealthFiles(
+  filePaths: string[]
+): Promise<{ ok: boolean; deletedCount: number; errors: string[]; report: HealthAuditReport }> {
+  const res = await fetch('/api/server/health-audit/clean', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ filePaths }),
+  });
+  const data = (await res.json().catch(() => ({}))) as {
+    ok?: boolean;
+    deletedCount?: number;
+    errors?: string[];
+    report?: HealthAuditReport;
+    error?: string;
+  };
+  if (!res.ok || !data.report) {
+    throw new Error(data.error || `Clean operation failed (${res.status})`);
+  }
+  return {
+    ok: true,
+    deletedCount: data.deletedCount || 0,
+    errors: data.errors || [],
+    report: data.report,
+  };
+}
+
+// --- Anime / Manga AniList Sync ---
+export async function searchAniList(
+  query: string,
+  type: 'ANIME' | 'MANGA' = 'MANGA'
+): Promise<AniListMediaMatch[]> {
+  const params = new URLSearchParams({ q: query, type });
+  const res = await fetch(`/api/server/anilist/search?${params.toString()}`);
+  if (!res.ok) throw new Error(`AniList search failed (${res.status})`);
+  const data = (await res.json()) as { results?: AniListMediaMatch[] };
+  return data.results || [];
+}
+

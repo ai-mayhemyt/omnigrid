@@ -25,6 +25,7 @@ interface CinemaViewProps {
   items: MediaItem[];
   progressMap: Record<string, PlaybackProgress>;
   isRefreshingMetadata?: boolean;
+  hoverPreviews?: boolean;
   onSelectVideo: (item: MediaItem) => void;
   onQuickPlay?: (item: MediaItem) => void;
   onEditMetadata?: (item: MediaItem) => void;
@@ -38,6 +39,7 @@ export const CinemaView: React.FC<CinemaViewProps> = ({
   items,
   progressMap,
   isRefreshingMetadata = false,
+  hoverPreviews = true,
   onSelectVideo,
   onQuickPlay,
   onEditMetadata,
@@ -45,6 +47,7 @@ export const CinemaView: React.FC<CinemaViewProps> = ({
   onGoToSettings,
   onRefreshMetadata,
 }) => {
+  const [hoveredId, setHoveredId] = useState<string | null>(null);
   const [search, setSearch] = useState('');
   const [activeTab, setActiveTab] = useState<'library' | 'suggestions'>('library');
   const [viewMode, setViewMode] = useState<'rails' | 'grid'>(mode === 'movies' ? 'grid' : 'rails');
@@ -146,8 +149,15 @@ export const CinemaView: React.FC<CinemaViewProps> = ({
     const aspectClass = useLandscape ? 'aspect-video' : 'aspect-[2/3]';
     const cardImage = useLandscape ? item.backdropUrl || item.artworkUrl : item.artworkUrl;
 
+    const showHoverTeaser = hoverPreviews && hoveredId === item.id && !item.isLocal && item.streamUrl.startsWith('/api/server/');
+
     return (
-      <div key={item.id} className={`group relative ${widthClass} shrink-0 text-left`}>
+      <div
+        key={item.id}
+        onMouseEnter={() => hoverPreviews && setHoveredId(item.id)}
+        onMouseLeave={() => setHoveredId((prev) => (prev === item.id ? null : prev))}
+        className={`group relative ${widthClass} shrink-0 text-left`}
+      >
         <button
           type="button"
           onClick={() => onSelectVideo(item)}
@@ -161,6 +171,16 @@ export const CinemaView: React.FC<CinemaViewProps> = ({
               aspectClass={aspectClass}
               className="transition-transform duration-300 group-hover:scale-105"
             />
+            {showHoverTeaser && (
+              <video
+                src={`/api/server/media/preview-clip?id=${encodeURIComponent(item.id)}`}
+                autoPlay
+                muted
+                loop
+                playsInline
+                className="pointer-events-none absolute inset-0 h-full w-full object-cover"
+              />
+            )}
             {useLandscape && item.logoUrl && (
               <>
                 <div className="pointer-events-none absolute inset-x-0 bottom-0 h-1/2 bg-gradient-to-t from-black/85 via-black/35 to-transparent" />

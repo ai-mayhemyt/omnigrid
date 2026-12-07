@@ -2,24 +2,45 @@ import React, { useEffect, useMemo, useState } from 'react';
 import {
   ArrowLeft,
   BookOpen,
+  BookmarkPlus,
+  Check,
+  Copy,
   Cpu,
   Download,
   Edit3,
+  FolderPlus,
+  HardDriveDownload,
   Headphones,
   Play,
   RefreshCw,
   Search,
+  Share2,
+  Sparkles,
+  Trash2,
   Tv,
   X,
 } from 'lucide-react';
 import {
+  GuestShareLink,
+  MediaCollection,
   MediaItem,
   MediaProbeResponse,
   PlaybackProgress,
   TranscodeQuality,
   TranscodingConfig,
 } from '../types/omnigrid';
-import { identifyMetadata, probeMediaItem } from '../services/bridge';
+import {
+  editItemMetadata,
+  identifyMetadata,
+  probeMediaItem,
+  searchAniList,
+} from '../services/bridge';
+import {
+  addToWatchlist,
+  createShareLink,
+  fetchShareLinks,
+  revokeShareLink,
+} from '../services/bridge-pro';
 import {
   formatBytes,
   formatDuration,
@@ -40,6 +61,11 @@ interface MediaDetailModalProps {
   onSelectSuggestion: (item: MediaItem) => void;
   onMetadataUpdated?: (itemId: string, patch: Partial<MediaItem>) => void;
   onOpenMetadataEditor?: (item: MediaItem) => void;
+  collections?: MediaCollection[];
+  onAddToCollection?: (collectionId: string, itemId: string) => void;
+  isOfflinePinned?: boolean;
+  isOfflineDownloading?: boolean;
+  onToggleOffline?: (item: MediaItem) => void;
 }
 
 export const MediaDetailModal: React.FC<MediaDetailModalProps> = ({
@@ -53,6 +79,11 @@ export const MediaDetailModal: React.FC<MediaDetailModalProps> = ({
   onSelectSuggestion,
   onMetadataUpdated,
   onOpenMetadataEditor,
+  collections = [],
+  onAddToCollection,
+  isOfflinePinned = false,
+  isOfflineDownloading = false,
+  onToggleOffline,
 }) => {
   const [selectedQuality, setSelectedQuality] = useState<TranscodeQuality>('direct');
   const [probeInfo, setProbeInfo] = useState<MediaProbeResponse | null>(null);
@@ -64,18 +95,31 @@ export const MediaDetailModal: React.FC<MediaDetailModalProps> = ({
   const [identifyYear, setIdentifyYear] = useState('');
   const [identifying, setIdentifying] = useState(false);
   const [identifyMsg, setIdentifyMsg] = useState<string | null>(null);
+  const [showCollectionMenu, setShowCollectionMenu] = useState(false);
+  const [showSharePanel, setShowSharePanel] = useState(false);
+  const [shareTtlHours, setShareTtlHours] = useState(24);
+  const [shareLinks, setShareLinks] = useState<GuestShareLink[]>([]);
+  const [copiedShareToken, setCopiedShareToken] = useState<string | null>(null);
+  const [watchlistAdded, setWatchlistAdded] = useState(false);
 
   useEffect(() => {
     setLogoFailed(false);
     setShowIdentify(false);
     setIdentifyMsg(null);
     setProbeInfo(null);
+    setShowSharePanel(false);
+    setWatchlistAdded(false);
 
     if (!item) return;
     setIdentifyQuery(item.title);
     setIdentifyYear(item.year ? String(item.year) : '');
     const defaultQual = transcodingConfig?.defaultQuality || 'direct';
     setSelectedQuality(defaultQual);
+    if (!item.isLocal) {
+      fetchShareLinks()
+        .then((all) => setShareLinks(all.filter((s) => s.targetId === item.id)))
+        .catch(() => {});
+    }
 
     if (item.kind === 'cinema' && !item.isLocal) {
       let cancelled = false;
@@ -397,6 +441,190 @@ export const MediaDetailModal: React.FC<MediaDetailModalProps> = ({
                   Download
                 </a>
               )}
+
+              {onToggleOffline && !item.isLocal && (
+                <button
+                  type="button"
+                  disabled={isOfflineDownloading}
+                  onClick={() => onToggleOffline(item)}
+                  className={`inline-flex h-11 items-center gap-1.5 rounded-lg border px-4 text-xs font-medium backdrop-blur-md whitespace-nowrap shrink-0 ${
+                    isOfflinePinned
+                      ? 'border-emerald-400/50 bg-emerald-500/20 text-emerald-200'
+                      : 'border-white/15 bg-black/45 text-[#F1F5F9] hover:bg-white/10'
+                  }`}
+                >
+                  {isOfflineDownloading ? (
+                    <RefreshCw size={14} className="animate-spin" />
+                  ) : isOfflinePinned ? (
+                    <Check size={14} />
+                  ) : (
+                    <HardDriveDownload size={14} />
+                  )}
+                  {isOfflineDownloading
+                    ? 'Caching...'
+                    : isOfflinePinned
+                    ? 'Saved Offline'
+                    : 'Save Offline'}
+                </button>
+              )}
+
+              {onAddToCollection && collections.length > 0 && (
+                <div className="relative">
+                  <button
+                    type="button"
+                    onClick={() => setShowCollectionMenu((v) => !v)}
+                    className="inline-flex h-11 items-center gap-1.5 rounded-lg border border-white/15 bg-black/45 px-4 text-xs font-medium text-[#F1F5F9] backdrop-blur-md hover:bg-white/10 whitespace-nowrap shrink-0"
+                  >
+                    <FolderPlus size={14} />
+                    Add to List
+                  </button>
+                  {showCollectionMenu && (
+                    <div className="absolute left-0 top-12 z-30 w-56 rounded-xl border border-[#1E293B] bg-[#0B0F18] p-1.5 shadow-2xl">
+                      {collections
+                        .filter((c) => c.kind !== 'smart')
+                        .map((col) => {
+                          const has = col.itemIds.includes(item.id);
+                          return (
+                            <button
+                              key={col.id}
+                              type="button"
+                              onClick={() => {
+                                onAddToCollection(col.id, item.id);
+                                setShowCollectionMenu(false);
+                              }}
+                              className="flex w-full items-center justify-between gap-2 rounded-lg px-3 py-2 text-left text-xs text-[#F1F5F9] hover:bg-[#161D2D]"
+                            >
+                              <span className="truncate">{col.name}</span>
+                              {has && <Check size={12} className="text-emerald-400 shrink-0" />}
+                            </button>
+                          );
+                        })}
+                      {collections.filter((c) => c.kind !== 'smart').length === 0 && (
+                        <p className="px-3 py-2 text-[11px] text-[#94A3B8]">
+                          Create a custom list in Collections first.
+                        </p>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {!item.isLocal && (
+                <button
+                  type="button"
+                  onClick={async () => {
+                    await addToWatchlist({
+                      id: item.id,
+                      title: item.title,
+                      mediaType: isTvEpisode(item) ? 'tv' : 'movie',
+                      year: item.year ? String(item.year) : undefined,
+                      posterUrl: item.artworkUrl,
+                      overview: item.description,
+                      status: 'grabbed',
+                    });
+                    setWatchlistAdded(true);
+                  }}
+                  className={`inline-flex h-11 items-center gap-1.5 rounded-lg border px-4 text-xs font-medium backdrop-blur-md whitespace-nowrap shrink-0 ${
+                    watchlistAdded
+                      ? 'border-emerald-400/50 bg-emerald-500/20 text-emerald-200'
+                      : 'border-white/15 bg-black/45 text-[#F1F5F9] hover:bg-white/10'
+                  }`}
+                >
+                  {watchlistAdded ? <Check size={14} /> : <BookmarkPlus size={14} />}
+                  {watchlistAdded ? 'In Watchlist' : 'Watchlist'}
+                </button>
+              )}
+
+              {!item.isLocal && item.streamUrl.startsWith('/api/server/') && (
+                <div className="relative">
+                  <button
+                    type="button"
+                    onClick={() => setShowSharePanel((v) => !v)}
+                    className={`inline-flex h-11 items-center gap-1.5 rounded-lg border px-4 text-xs font-medium backdrop-blur-md whitespace-nowrap shrink-0 ${
+                      showSharePanel
+                        ? 'border-[#38BDF8]/50 bg-[#38BDF8]/20 text-white'
+                        : 'border-white/15 bg-black/45 text-[#F1F5F9] hover:bg-white/10'
+                    }`}
+                  >
+                    <Share2 size={14} />
+                    Share Link
+                  </button>
+                  {showSharePanel && (
+                    <div className="absolute right-0 top-12 z-30 w-80 space-y-3 rounded-xl border border-[#1E293B] bg-[#0B0F18] p-3.5 shadow-2xl">
+                      <p className="text-xs font-semibold text-[#F1F5F9]">Create Expiring Guest Link</p>
+                      <div className="flex items-center gap-2">
+                        <select
+                          aria-label="Share Expiration"
+                          value={shareTtlHours}
+                          onChange={(e) => setShareTtlHours(Number(e.target.value))}
+                          className="h-8 flex-1 rounded-lg border border-[#1E293B] bg-[#111622] px-2 text-xs text-[#F1F5F9]"
+                        >
+                          <option value={1}>Expires in 1 hour</option>
+                          <option value={24}>Expires in 24 hours</option>
+                          <option value={168}>Expires in 7 days</option>
+                        </select>
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            const res = await createShareLink({
+                              targetType: 'item',
+                              targetId: item.id,
+                              title: item.title,
+                              ttlHours: shareTtlHours,
+                            });
+                            setShareLinks(res.shares.filter((s) => s.targetId === item.id));
+                          }}
+                          className="h-8 rounded-lg bg-[#2563EB] px-3 text-xs font-semibold text-white hover:bg-[#3B82F6]"
+                        >
+                          Generate
+                        </button>
+                      </div>
+                      {shareLinks.length > 0 && (
+                        <div className="max-h-40 space-y-1.5 overflow-y-auto pt-1">
+                          {shareLinks.map((sh) => {
+                            const shareUrl = `${window.location.origin}/?share=${encodeURIComponent(sh.token)}`;
+                            return (
+                              <div
+                                key={sh.token}
+                                className="flex items-center justify-between gap-2 rounded-lg border border-[#1E293B] bg-[#111622] px-2.5 py-1.5 text-[11px]"
+                              >
+                                <span className="font-mono-data truncate text-[#CBD5E1]">
+                                  ?share={sh.token.slice(0, 8)}… · exp {new Date(sh.expiresAt).toLocaleDateString()}
+                                </span>
+                                <div className="flex shrink-0 items-center gap-1">
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      navigator.clipboard?.writeText(shareUrl).catch(() => {});
+                                      setCopiedShareToken(sh.token);
+                                      window.setTimeout(() => setCopiedShareToken(null), 2000);
+                                    }}
+                                    className="rounded p-1 text-[#38BDF8] hover:bg-white/10"
+                                    title="Copy Share URL"
+                                  >
+                                    {copiedShareToken === sh.token ? <Check size={12} /> : <Copy size={12} />}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={async () => {
+                                      const updated = await revokeShareLink(sh.token);
+                                      setShareLinks(updated.filter((s) => s.targetId === item.id));
+                                    }}
+                                    className="rounded p-1 text-[#94A3B8] hover:text-rose-400"
+                                    title="Revoke Share Link"
+                                  >
+                                    <Trash2 size={12} />
+                                  </button>
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
 
             {probeInfo?.available && (
@@ -459,6 +687,54 @@ export const MediaDetailModal: React.FC<MediaDetailModalProps> = ({
             >
               <RefreshCw size={12} className={identifying ? 'animate-spin' : ''} />
               {identifying ? 'Searching...' : 'Search & Apply'}
+            </button>
+            <button
+              type="button"
+              disabled={identifying}
+              onClick={async () => {
+                if (!identifyQuery.trim()) return;
+                setIdentifying(true);
+                setIdentifyMsg(null);
+                try {
+                  const matches = await searchAniList(identifyQuery.trim(), 'ANIME');
+                  const top = matches[0];
+                  if (!top) {
+                    setIdentifyMsg('No AniList anime match found.');
+                  } else {
+                    await editItemMetadata({
+                      id: item.id,
+                      kind: item.kind,
+                      sourceLibrary: item.sourceLibrary,
+                      relativePath: item.relativePath,
+                      title: top.title,
+                      year: top.year ? String(top.year) : undefined,
+                      overview: top.description || undefined,
+                      genres: top.genres,
+                      rating: top.averageScore ? (top.averageScore / 10).toFixed(1) : undefined,
+                      posterUrl: top.coverImage,
+                      backdropUrl: top.bannerImage,
+                    });
+                    onMetadataUpdated?.(item.id, {
+                      title: top.title,
+                      year: top.year ? String(top.year) : item.year,
+                      description: top.description || item.description,
+                      genres: top.genres && top.genres.length > 0 ? top.genres : item.genres,
+                      rating: top.averageScore ? (top.averageScore / 10).toFixed(1) : item.rating,
+                      artworkUrl: top.coverImage || item.artworkUrl,
+                      backdropUrl: top.bannerImage || item.backdropUrl,
+                    });
+                    setIdentifyMsg(`Synced with AniList: ${top.title}`);
+                  }
+                } catch (err) {
+                  setIdentifyMsg(err instanceof Error ? err.message : 'AniList lookup failed.');
+                } finally {
+                  setIdentifying(false);
+                }
+              }}
+              className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-[#38BDF8]/40 bg-[#38BDF8]/10 px-3.5 text-xs font-medium text-[#38BDF8] hover:bg-[#38BDF8]/20 disabled:opacity-50"
+            >
+              <Sparkles size={12} />
+              AniList Anime
             </button>
             {identifyMsg && <span className="text-xs text-emerald-300">{identifyMsg}</span>}
           </form>

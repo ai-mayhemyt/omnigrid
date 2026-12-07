@@ -1,20 +1,57 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
+  Activity,
+  Bookmark,
+  CalendarClock,
   Car,
   Check,
+  CircleDot,
+  Clock,
+  Download,
   Edit3,
+  Globe,
+  History,
   Image as ImageIcon,
   Pause,
   Play,
   Plus,
   RefreshCw,
   RotateCcw,
+  Search,
   Server,
+  Square,
   Trash2,
   Upload,
+  UserCheck,
   X,
 } from 'lucide-react';
-import { RadioNowPlaying, RadioStation } from '../types/omnigrid';
+import {
+  RadioDirectoryStation,
+  RadioHistoryEntry,
+  RadioIcyNowPlaying,
+  RadioNowPlaying,
+  RadioPresetSlot,
+  RadioRecordingEntry,
+  RadioShowSchedule,
+  RadioStation,
+  StreamHealthResult,
+} from '../types/omnigrid';
+import {
+  checkStreamsHealth,
+  fetchRadioRecordings,
+  startRadioRecording,
+  stopRadioRecording,
+} from '../services/bridge-pro';
+import {
+  createRadioSchedule,
+  deleteRadioSchedule,
+  fetchRadioHistory,
+  fetchRadioIcyNowPlaying,
+  fetchRadioPresets,
+  fetchRadioSchedules,
+  saveRadioPreset,
+  searchRadioDirectory,
+} from '../services/bridge-mega';
 import { MediaArtwork } from './MediaArtwork';
 
 interface RadioViewProps {
@@ -26,6 +63,11 @@ interface RadioViewProps {
   isSyncingBridge?: boolean;
   pollIntervalSec: number;
   hiddenCount?: number;
+  sleepRemainingSec?: number | null;
+  onSetSleepMinutes?: (min: number) => void;
+  onCancelSleep?: () => void;
+  onOpenArtist?: (artistName: string) => void;
+  onSendToGrabber?: (query: string) => void;
   onPlayStation: (station: RadioStation) => void;
   onTogglePlay: () => void;
   onRefreshNowPlaying: () => void;
@@ -45,6 +87,11 @@ export const RadioView: React.FC<RadioViewProps> = ({
   isSyncingBridge = false,
   pollIntervalSec,
   hiddenCount = 0,
+  sleepRemainingSec = null,
+  onSetSleepMinutes,
+  onCancelSleep,
+  onOpenArtist,
+  onSendToGrabber,
   onPlayStation,
   onTogglePlay,
   onRefreshNowPlaying,
@@ -54,6 +101,7 @@ export const RadioView: React.FC<RadioViewProps> = ({
   onUpdateStation,
   onRestoreHiddenPresets,
 }) => {
+  const [radioTab, setRadioTab] = useState<'stations' | 'directory' | 'schedules' | 'history'>('stations');
   const [showAddForm, setShowAddForm] = useState(false);
   const [newName, setNewName] = useState('');
   const [newUrl, setNewUrl] = useState('');
@@ -64,8 +112,126 @@ export const RadioView: React.FC<RadioViewProps> = ({
   const [editingStation, setEditingStation] = useState<RadioStation | null>(null);
   const [editName, setEditName] = useState('');
   const [editUrl, setEditUrl] = useState('');
+  const [editBackupUrl, setEditBackupUrl] = useState('');
   const [editFavicon, setEditFavicon] = useState('');
   const [editTags, setEditTags] = useState('');
+
+  // Stream Recording & Health Checker
+  const [recordings, setRecordings] = useState<RadioRecordingEntry[]>([]);
+  const [recordingBusy, setRecordingBusy] = useState(false);
+  const [recNotice, setRecNotice] = useState<string | null>(null);
+  const [healthMap, setHealthMap] = useState<Record<string, StreamHealthResult>>({});
+  const [checkingHealth, setCheckingHealth] = useState(false);
+
+  // Mega Radio State (ICY live, Presets 1-12, Directory, Schedules, History)
+  const [liveIcy, setLiveIcy] = useState<RadioIcyNowPlaying | null>(null);
+  const [historyList, setHistoryList] = useState<RadioHistoryEntry[]>([]);
+  const [presets, setPresets] = useState<RadioPresetSlot[]>([]);
+  const [schedules, setSchedules] = useState<RadioShowSchedule[]>([]);
+  const [dirQuery, setDirQuery] = useState('');
+  const [dirCountry, setDirCountry] = useState('');
+  const [dirResults, setDirResults] = useState<RadioDirectoryStation[]>([]);
+  const [dirLoading, setDirLoading] = useState(false);
+
+  const [schedTitle, setSchedTitle] = useState('');
+  const [schedHour, setSchedHour] = useState(20);
+  const [schedDur, setSchedDur] = useState(60);
+  const [schedSplit, setSchedSplit] = useState(true);
+
+  useEffect(() => {
+    fetchRadioRecordings().then(setRecordings);
+    fetchRadioPresets().then(setPresets);
+    fetchRadioHistory().then(setHistoryList);
+    fetchRadioSchedules().then(setSchedules);
+  }, []);
+
+  useEffect(() => {
+    if (!activeStation) {
+      setLiveIcy(null);
+      return;
+    }
+    fetchRadioIcyNowPlaying(activeStation.url, activeStation.id, activeStation.name).then((np) => {
+      if (np) {
+        setLiveIcy(np);
+        fetchRadioHistory().then(setHistoryList);
+      }
+    });
+  }, [activeStation?.id, activeStation?.url]);
+
+  const activeRecording = activeStation
+    ? recordings.find((r) => r.stationId === activeStation.id && r.status === 'recording')
+    : undefined;
+
+  const handleToggleRecordStation = async () => {
+    if (!activeStation) return;
+    setRecordingBusy(true);
+    setRecNotice(null);
+    try {
+      if (activeRecording) {
+        const list = await stopRadioRecording(activeRecording.id);
+        setRecordings(list);
+        setRecNotice(`Saved radio capture to Music / Radio Recordings.`);
+      } else {
+        const res = await startRadioRecording({
+          stationId: activeStation.id,
+          stationName: activeStation.name,
+          url: activeStation.url,
+        });
+        setRecordings(res.recordings);
+        setRecNotice(`Recording "${activeStation.name}" to MP3...`);
+      }
+    } catch (err) {
+      setRecNotice(err instanceof Error ? err.message : 'Recording failed');
+    } finally {
+      setRecordingBusy(false);
+    }
+  };
+
+  const handleCheckStationHealth = async () => {
+    setCheckingHealth(true);
+    try {
+      const results = await checkStreamsHealth(
+        stations.slice(0, 35).map((s) => ({ id: s.id, url: s.url }))
+      );
+      const next: Record<string, StreamHealthResult> = {};
+      for (const r of results) next[r.id] = r;
+      setHealthMap(next);
+    } finally {
+      setCheckingHealth(false);
+    }
+  };
+
+  const handleSearchDirectory = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setDirLoading(true);
+    try {
+      const list = await searchRadioDirectory({
+        q: dirQuery.trim() || undefined,
+        country: dirCountry.trim() || undefined,
+      });
+      setDirResults(list);
+    } finally {
+      setDirLoading(false);
+    }
+  };
+
+  const handleCreateRadioSched = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!activeStation || !schedTitle.trim()) return;
+    const list = await createRadioSchedule({
+      stationId: activeStation.id,
+      stationName: activeStation.name,
+      streamUrl: activeStation.url,
+      showTitle: schedTitle.trim(),
+      dayOfWeek: -1,
+      hour: schedHour,
+      minute: 0,
+      durationMinutes: schedDur,
+      autoSplitBySong: schedSplit,
+    });
+    setSchedules(list);
+    setSchedTitle('');
+  };
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -87,6 +253,7 @@ export const RadioView: React.FC<RadioViewProps> = ({
     setEditingStation(station);
     setEditName(station.name);
     setEditUrl(station.url);
+    setEditBackupUrl(station.backupUrl || '');
     setEditFavicon(station.favicon || '');
     setEditTags(station.tags || '');
   };
@@ -97,6 +264,7 @@ export const RadioView: React.FC<RadioViewProps> = ({
     onUpdateStation(editingStation.id, {
       name: editName.trim(),
       url: editUrl.trim(),
+      backupUrl: editBackupUrl.trim() || undefined,
       favicon: editFavicon.trim() || undefined,
       tags: editTags.trim() || 'Live Radio',
     });
@@ -123,16 +291,60 @@ export const RadioView: React.FC<RadioViewProps> = ({
 
   const displayTrack =
     nowPlaying?.trackTitle ||
+    liveIcy?.track ||
     nowPlaying?.streamTitle ||
+    liveIcy?.streamTitle ||
     (activeStation ? 'Tuning live stream metadata...' : 'Select a broadcast to tune');
   const displayArtist =
     nowPlaying?.artist ||
+    liveIcy?.artist ||
     nowPlaying?.stationName ||
     activeStation?.name ||
     'Live ICY Radio Deck';
 
   return (
-    <div className="space-y-8 pb-10">
+    <div className="space-y-6 pb-10">
+      {/* Car-Style 1-12 Quick Preset Dial */}
+      <div className="flex items-center gap-1.5 overflow-x-auto rounded-xl border border-[#1E293B] bg-[#0B0E15] p-2 no-scrollbar">
+        <span className="px-2 text-[10px] font-bold uppercase tracking-wider text-[#F59E0B] shrink-0">
+          FM Presets
+        </span>
+        {Array.from({ length: 12 }).map((_, i) => {
+          const slot = i + 1;
+          const mapped = presets.find((p) => p.slot === slot);
+          const st = mapped ? stations.find((s) => s.id === mapped.stationId) : stations[i];
+          const isPinned = Boolean(mapped);
+          const isCur = st && activeStation?.id === st.id;
+          return (
+            <button
+              key={slot}
+              type="button"
+              onClick={() => {
+                if (st) onPlayStation(st);
+              }}
+              onContextMenu={(e) => {
+                e.preventDefault();
+                if (activeStation) saveRadioPreset(slot, activeStation.id).then(setPresets);
+              }}
+              title={
+                st
+                  ? `Preset ${slot}: ${st.name} (Right-click to pin current station)`
+                  : `Right-click to pin current station to #${slot}`
+              }
+              className={`flex min-w-[92px] shrink-0 items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-left text-[11px] transition ${
+                isCur
+                  ? 'border-[#F59E0B] bg-[#F59E0B]/20 text-white'
+                  : 'border-[#1E293B] bg-[#111622] text-[#CBD5E1] hover:border-[#F59E0B]/50'
+              }`}
+            >
+              <span className="font-mono-data text-[10px] font-bold text-[#F59E0B]">{slot}</span>
+              <span className="truncate">{st ? st.name : 'Empty'}</span>
+              {isPinned && <Bookmark size={9} className="shrink-0 text-[#F59E0B]" />}
+            </button>
+          );
+        })}
+      </div>
+
       {/* Immersive CarPlay / Tidal Blurred-Artwork Stage */}
       <section className="relative overflow-hidden rounded-2xl border border-[#1E293B] bg-[#0B0E15] p-6 md:p-8">
         {displayArt && (
@@ -193,14 +405,49 @@ export const RadioView: React.FC<RadioViewProps> = ({
                   {activeStation && (
                     <button
                       type="button"
-                      onClick={onRefreshNowPlaying}
+                      onClick={() => {
+                        onRefreshNowPlaying();
+                        fetchRadioIcyNowPlaying(
+                          activeStation.url,
+                          activeStation.id,
+                          activeStation.name
+                        ).then((np) => {
+                          if (np) {
+                            setLiveIcy(np);
+                            fetchRadioHistory().then(setHistoryList);
+                          }
+                        });
+                      }}
                       disabled={isRefreshingMeta}
                       className="inline-flex items-center gap-1.5 rounded-full border border-white/15 bg-black/40 px-3.5 py-1.5 text-xs font-medium text-[#F1F5F9] backdrop-blur-md hover:bg-white/10 disabled:opacity-50 whitespace-nowrap shrink-0"
                     >
                       <RefreshCw size={13} className={isRefreshingMeta ? 'animate-spin' : ''} />
-                      Refresh Art
+                      Refresh ICY
                     </button>
                   )}
+                  {activeStation && onSendToGrabber && liveIcy?.streamTitle && (
+                    <button
+                      type="button"
+                      onClick={() => onSendToGrabber(liveIcy.streamTitle)}
+                      className="inline-flex items-center gap-1.5 rounded-full border border-[#06B6D4]/40 bg-[#06B6D4]/15 px-3.5 py-1.5 text-xs font-medium text-[#67E8F9] hover:bg-[#06B6D4]/25 whitespace-nowrap shrink-0"
+                    >
+                      <Download size={13} />
+                      Grab Song
+                    </button>
+                  )}
+                  {onOpenArtist &&
+                    displayArtist &&
+                    displayArtist !== activeStation?.name &&
+                    displayArtist !== 'Live ICY Radio Deck' && (
+                      <button
+                        type="button"
+                        onClick={() => onOpenArtist(displayArtist)}
+                        className="inline-flex items-center gap-1.5 rounded-full border border-[#A78BFA]/40 bg-[#A78BFA]/15 px-3.5 py-1.5 text-xs font-medium text-[#DDD6FE] hover:bg-[#A78BFA]/25 whitespace-nowrap shrink-0"
+                      >
+                        <UserCheck size={13} />
+                        Artist Hub
+                      </button>
+                    )}
                   {onSyncBridge && (
                     <button
                       type="button"
@@ -209,7 +456,7 @@ export const RadioView: React.FC<RadioViewProps> = ({
                       className="inline-flex items-center gap-1.5 rounded-full border border-white/15 bg-black/40 px-3.5 py-1.5 text-xs font-medium text-[#F1F5F9] backdrop-blur-md hover:bg-white/10 disabled:opacity-50 whitespace-nowrap shrink-0"
                     >
                       <Server size={13} className={isSyncingBridge ? 'animate-pulse text-[#F59E0B]' : 'text-[#F59E0B]'} />
-                      Sync MediaGrabber / Navidrome
+                      Sync MediaGrabber
                     </button>
                   )}
                   <button
@@ -247,28 +494,57 @@ export const RadioView: React.FC<RadioViewProps> = ({
                 </p>
               </div>
 
-              {nowPlaying?.streamTitle && (
+              {(nowPlaying?.streamTitle || liveIcy?.streamTitle) && (
                 <p className="font-mono-data text-xs text-[#94A3B8]">
-                  ICY StreamTitle · {nowPlaying.streamTitle}
+                  ICY StreamTitle · {liveIcy?.streamTitle || nowPlaying?.streamTitle}
+                  {liveIcy?.bitrateKbps ? ` · ${liveIcy.bitrateKbps} kbps` : ''}
                 </p>
               )}
             </div>
 
             <div className="flex flex-col gap-4 border-t border-white/10 pt-5 sm:flex-row sm:items-center sm:justify-between">
-              <div className="flex items-center gap-3">
+              <div className="flex flex-wrap items-center gap-3">
                 {activeStation ? (
-                  <button
-                    type="button"
-                    onClick={onTogglePlay}
-                    className="inline-flex h-11 items-center gap-2 rounded-full bg-[#F59E0B] px-6 text-sm font-semibold text-[#07090F] transition-transform hover:scale-[1.03] hover:bg-[#FBBF24] whitespace-nowrap shrink-0"
-                  >
-                    {isPlaying ? (
-                      <Pause size={16} fill="currentColor" />
-                    ) : (
-                      <Play size={16} fill="currentColor" />
-                    )}
-                    {isPlaying ? 'Pause Stream' : 'Resume Stream'}
-                  </button>
+                  <>
+                    <button
+                      type="button"
+                      onClick={onTogglePlay}
+                      className="inline-flex h-11 items-center gap-2 rounded-full bg-[#F59E0B] px-6 text-sm font-semibold text-[#07090F] transition-transform hover:scale-[1.03] hover:bg-[#FBBF24] whitespace-nowrap shrink-0"
+                    >
+                      {isPlaying ? (
+                        <Pause size={16} fill="currentColor" />
+                      ) : (
+                        <Play size={16} fill="currentColor" />
+                      )}
+                      {isPlaying ? 'Pause Stream' : 'Resume Stream'}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={recordingBusy}
+                      onClick={handleToggleRecordStation}
+                      className={`inline-flex h-11 items-center gap-2 rounded-full border px-4 text-xs font-semibold transition-colors ${
+                        activeRecording
+                          ? 'border-rose-500 bg-rose-600 text-white'
+                          : 'border-white/15 bg-black/45 text-white hover:border-rose-400'
+                      }`}
+                    >
+                      {activeRecording ? <Square size={13} fill="currentColor" /> : <CircleDot size={14} className="text-rose-400" />}
+                      {activeRecording ? 'Stop REC' : 'Record MP3'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const emptySlot =
+                          Array.from({ length: 12 }, (_, idx) => idx + 1).find(
+                            (n) => !presets.some((p) => p.slot === n)
+                          ) || 1;
+                        saveRadioPreset(emptySlot, activeStation.id).then(setPresets);
+                      }}
+                      className="inline-flex h-11 items-center gap-1.5 rounded-full border border-white/15 bg-black/45 px-3.5 text-xs font-medium text-[#FCD34D] hover:border-[#F59E0B]"
+                    >
+                      <Bookmark size={13} /> Pin Preset
+                    </button>
+                  </>
                 ) : (
                   stations[0] && (
                     <button
@@ -281,16 +557,57 @@ export const RadioView: React.FC<RadioViewProps> = ({
                     </button>
                   )
                 )}
+                {onSetSleepMinutes && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      sleepRemainingSec !== null && onCancelSleep ? onCancelSleep() : onSetSleepMinutes(30)
+                    }
+                    className={`inline-flex h-11 items-center gap-1.5 rounded-full border px-3.5 text-xs font-medium ${
+                      sleepRemainingSec !== null
+                        ? 'border-[#8B5CF6] bg-[#8B5CF6]/25 text-white'
+                        : 'border-white/15 bg-black/45 text-[#CBD5E1]'
+                    }`}
+                  >
+                    <Clock size={13} />
+                    {sleepRemainingSec !== null ? `Sleep ${Math.ceil(sleepRemainingSec / 60)}m` : 'Sleep 30m'}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  disabled={checkingHealth || stations.length === 0}
+                  onClick={handleCheckStationHealth}
+                  className="inline-flex h-11 items-center gap-1.5 rounded-full border border-white/15 bg-black/45 px-4 text-xs font-medium text-[#CBD5E1] hover:text-white disabled:opacity-50"
+                >
+                  <Activity size={14} className={checkingHealth ? 'animate-pulse text-cyan-400' : 'text-cyan-400'} />
+                  {checkingHealth ? 'Checking...' : 'Check Health'}
+                </button>
               </div>
 
               <div className="flex items-center gap-2 text-xs text-[#CBD5E1]">
                 <Car size={16} className="shrink-0 text-[#F59E0B]" />
                 <span>
-                  CarPlay / Lockscreen artwork sync every{' '}
-                  <span className="font-mono-data text-white">{pollIntervalSec}s</span>
+                  {recNotice ? (
+                    <span className="text-rose-300">{recNotice}</span>
+                  ) : (
+                    <>
+                      CarPlay / Lockscreen artwork sync every{' '}
+                      <span className="font-mono-data text-white">{pollIntervalSec}s</span>
+                    </>
+                  )}
                 </span>
               </div>
             </div>
+            {Object.keys(healthMap).length > 0 && (
+              <div className="mt-3 flex flex-wrap items-center gap-2 text-[11px]">
+                <span className="text-emerald-400 font-semibold">
+                  Online: {Object.values(healthMap).filter((h) => h.online).length}
+                </span>
+                <span className="text-rose-400 font-semibold">
+                  Offline: {Object.values(healthMap).filter((h) => !h.online).length}
+                </span>
+              </div>
+            )}
           </div>
         </div>
       </section>
@@ -342,14 +659,216 @@ export const RadioView: React.FC<RadioViewProps> = ({
         </form>
       )}
 
-      {/* Streaming-Style Station Shelf */}
-      <section className="space-y-4">
+      {/* Sub-navigation Tabs */}
+      <div className="flex flex-wrap items-center gap-2">
+        {[
+          { id: 'stations', label: `Broadcast Stations (${stations.length})`, icon: Server },
+          { id: 'directory', label: 'Global Directory', icon: Globe },
+          { id: 'schedules', label: `Show Recorder (${schedules.length})`, icon: CalendarClock },
+          { id: 'history', label: `Heard on Air (${historyList.length})`, icon: History },
+        ].map((t) => {
+          const Icon = t.icon;
+          return (
+            <button
+              key={t.id}
+              type="button"
+              onClick={() => setRadioTab(t.id as typeof radioTab)}
+              className={`inline-flex items-center gap-1.5 rounded-lg border px-3.5 py-2 text-xs font-semibold transition ${
+                radioTab === t.id
+                  ? 'border-[#F59E0B] bg-[#F59E0B] text-[#07090F]'
+                  : 'border-[#1E293B] bg-[#111622] text-[#CBD5E1] hover:border-[#334155]'
+              }`}
+            >
+              <Icon size={13} />
+              {t.label}
+            </button>
+          );
+        })}
+      </div>
+
+      {radioTab === 'directory' ? (
+        <section className="space-y-4 rounded-2xl border border-[#1E293B] bg-[#111622] p-5">
+          <form onSubmit={handleSearchDirectory} className="grid grid-cols-1 gap-2 sm:grid-cols-4">
+            <div className="relative sm:col-span-2">
+              <Search size={14} className="absolute top-1/2 left-3 -translate-y-1/2 text-[#94A3B8]" />
+              <input
+                type="text"
+                value={dirQuery}
+                onChange={(e) => setDirQuery(e.target.value)}
+                placeholder="Search 30,000+ world radio stations (e.g. synthwave, BBC, jazz)..."
+                className="h-9 w-full rounded-lg border border-[#1E293B] bg-[#07090F] pl-9 pr-3 text-xs text-white"
+              />
+            </div>
+            <input
+              type="text"
+              value={dirCountry}
+              onChange={(e) => setDirCountry(e.target.value)}
+              placeholder="Country (optional, e.g. Japan)"
+              className="h-9 rounded-lg border border-[#1E293B] bg-[#07090F] px-3 text-xs text-white"
+            />
+            <button
+              type="submit"
+              disabled={dirLoading}
+              className="h-9 rounded-lg bg-[#F59E0B] px-4 text-xs font-bold text-[#07090F] hover:bg-[#FBBF24] disabled:opacity-50"
+            >
+              {dirLoading ? 'Searching...' : 'Search World Radio'}
+            </button>
+          </form>
+
+          <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
+            {dirResults.map((ds) => (
+              <div
+                key={ds.stationuuid}
+                className="flex items-center justify-between gap-3 rounded-xl border border-[#1E293B] bg-[#0A0D14] p-3"
+              >
+                <div className="min-w-0">
+                  <p className="truncate text-xs font-semibold text-white">{ds.name}</p>
+                  <p className="truncate text-[11px] text-[#94A3B8]">
+                    {[ds.country, ds.codec, ds.bitrate ? `${ds.bitrate}k` : ''].filter(Boolean).join(' · ')}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() =>
+                    onAddCustomStation({
+                      name: ds.name,
+                      url: ds.url,
+                      tags: ds.tags || ds.country || 'World Radio',
+                      favicon: ds.favicon || undefined,
+                    })
+                  }
+                  className="shrink-0 rounded-lg bg-[#F59E0B]/20 px-2.5 py-1.5 text-[11px] font-semibold text-[#FCD34D] hover:bg-[#F59E0B]/30"
+                >
+                  + Save
+                </button>
+              </div>
+            ))}
+          </div>
+        </section>
+      ) : radioTab === 'schedules' ? (
+        <section className="space-y-4 rounded-2xl border border-[#1E293B] bg-[#111622] p-5">
+          <form onSubmit={handleCreateRadioSched} className="grid grid-cols-1 gap-3 sm:grid-cols-5">
+            <input
+              type="text"
+              required
+              value={schedTitle}
+              onChange={(e) => setSchedTitle(e.target.value)}
+              placeholder={
+                activeStation ? `Show title on ${activeStation.name}...` : 'Tune a station first...'
+              }
+              className="sm:col-span-2 h-9 rounded-lg border border-[#1E293B] bg-[#07090F] px-3 text-xs text-white"
+            />
+            <input
+              type="number"
+              min={0}
+              max={23}
+              value={schedHour}
+              onChange={(e) => setSchedHour(Number(e.target.value))}
+              className="h-9 rounded-lg border border-[#1E293B] bg-[#07090F] px-3 text-xs text-white"
+              title="Start Hour (0-23)"
+            />
+            <input
+              type="number"
+              min={5}
+              max={240}
+              value={schedDur}
+              onChange={(e) => setSchedDur(Number(e.target.value))}
+              className="h-9 rounded-lg border border-[#1E293B] bg-[#07090F] px-3 text-xs text-white"
+              title="Duration (minutes)"
+            />
+            <button
+              type="submit"
+              disabled={!activeStation}
+              className="h-9 rounded-lg bg-[#F59E0B] px-3 text-xs font-bold text-[#07090F] disabled:opacity-40"
+            >
+              Schedule REC
+            </button>
+            <label className="sm:col-span-5 flex items-center gap-2 text-xs text-[#CBD5E1]">
+              <input
+                type="checkbox"
+                checked={schedSplit}
+                onChange={(e) => setSchedSplit(e.target.checked)}
+                className="accent-[#F59E0B]"
+              />
+              Auto-split recorded MP3 by live ICY song transitions
+            </label>
+          </form>
+          <div className="space-y-2">
+            {schedules.map((s) => (
+              <div
+                key={s.id}
+                className="flex items-center justify-between rounded-xl border border-[#1E293B] bg-[#0A0D14] px-4 py-2.5 text-xs"
+              >
+                <div>
+                  <p className="font-semibold text-white">
+                    {s.showTitle} · <span className="text-[#F59E0B]">{s.stationName}</span>
+                  </p>
+                  <p className="text-[11px] text-[#94A3B8]">
+                    Daily at {String(s.hour).padStart(2, '0')}:00 · {s.durationMinutes}m{' '}
+                    {s.autoSplitBySong ? '· Auto-Split by Song' : ''}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => deleteRadioSchedule(s.id).then(setSchedules)}
+                  className="text-[#64748B] hover:text-red-400"
+                >
+                  <Trash2 size={14} />
+                </button>
+              </div>
+            ))}
+          </div>
+        </section>
+      ) : radioTab === 'history' ? (
+        <section className="space-y-2 rounded-2xl border border-[#1E293B] bg-[#111622] p-5">
+          {historyList.length === 0 ? (
+            <p className="py-8 text-center text-xs text-[#64748B]">
+              No ICY tracks logged yet. Tune any station and tap Refresh ICY.
+            </p>
+          ) : (
+            historyList.map((h) => (
+              <div
+                key={h.id}
+                className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#1E293B] bg-[#0A0D14] px-4 py-2.5 text-xs"
+              >
+                <div className="min-w-0">
+                  <p className="truncate font-semibold text-white">{h.streamTitle}</p>
+                  <p className="text-[11px] text-[#94A3B8]">
+                    {h.stationName} · {new Date(h.heardAt).toLocaleTimeString()}
+                  </p>
+                </div>
+                <div className="flex items-center gap-2">
+                  {onOpenArtist && h.artist && (
+                    <button
+                      type="button"
+                      onClick={() => onOpenArtist(h.artist!)}
+                      className="rounded border border-[#A78BFA]/40 px-2.5 py-1 text-[11px] text-[#DDD6FE]"
+                    >
+                      Artist
+                    </button>
+                  )}
+                  {onSendToGrabber && (
+                    <button
+                      type="button"
+                      onClick={() => onSendToGrabber(h.streamTitle)}
+                      className="rounded border border-[#06B6D4]/40 px-2.5 py-1 text-[11px] text-[#67E8F9]"
+                    >
+                      Grab
+                    </button>
+                  )}
+                </div>
+              </div>
+            ))
+          )}
+        </section>
+      ) : (
+        <section className="space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
             <h2 className="font-display text-xl font-bold text-[#F1F5F9]">Broadcast Stations</h2>
             <p className="text-xs text-[#94A3B8]">
-              Synced with your OmniGrid server &amp; MediaGrabber Navidrome DB — edit name, stream
-              URL, or custom logo anytime while keeping live ICY song album covers.
+              Synced with your OmniGrid server &amp; MediaGrabber Navidrome DB — right-click a preset
+              above or click Pin Preset to map 1–12.
             </p>
           </div>
           {hiddenCount > 0 && onRestoreHiddenPresets && (
@@ -456,6 +975,7 @@ export const RadioView: React.FC<RadioViewProps> = ({
           </div>
         )}
       </section>
+      )}
 
       {/* Full Radio Station Editor Modal */}
       {editingStation && (
@@ -509,6 +1029,19 @@ export const RadioView: React.FC<RadioViewProps> = ({
                   required
                   value={editUrl}
                   onChange={(e) => setEditUrl(e.target.value)}
+                  className="h-9 w-full rounded-lg border border-[#1E293B] bg-[#0A0D14] px-3 font-mono-data text-xs text-[#F1F5F9]"
+                />
+              </div>
+
+              <div className="space-y-1.5">
+                <label className="block text-xs font-medium text-[#94A3B8]">
+                  Backup Failover Stream URL (Optional Auto-Fallback)
+                </label>
+                <input
+                  type="url"
+                  value={editBackupUrl}
+                  onChange={(e) => setEditBackupUrl(e.target.value)}
+                  placeholder="https://backup-mirror.example.com/stream.mp3"
                   className="h-9 w-full rounded-lg border border-[#1E293B] bg-[#0A0D14] px-3 font-mono-data text-xs text-[#F1F5F9]"
                 />
               </div>

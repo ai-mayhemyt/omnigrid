@@ -11,6 +11,7 @@ import {
   Shuffle,
   SkipBack,
   SkipForward,
+  Sliders,
   Volume2,
   VolumeX,
   X,
@@ -30,6 +31,8 @@ interface PersistentAudioDockProps {
   shuffle: boolean;
   repeatMode: 'off' | 'all' | 'one';
   playbackRate: number;
+  eqActive?: boolean;
+  sleepRemainingSec?: number | null;
   onTogglePlay: () => void;
   onNext: () => void;
   onPrev: () => void;
@@ -42,7 +45,9 @@ interface PersistentAudioDockProps {
   onPlaybackRateChange: (rate: number) => void;
   onOpenLyricsOrDeck: () => void;
   onOpenFullPlayer?: () => void;
+  onOpenAudioControls?: () => void;
   onGoToAlbum?: (item: MediaItem) => void;
+  onOpenArtist?: (artistName: string) => void;
   onClose: () => void;
 }
 
@@ -57,6 +62,8 @@ export const PersistentAudioDock: React.FC<PersistentAudioDockProps> = ({
   shuffle,
   repeatMode,
   playbackRate,
+  eqActive = false,
+  sleepRemainingSec = null,
   onTogglePlay,
   onNext,
   onPrev,
@@ -69,7 +76,9 @@ export const PersistentAudioDock: React.FC<PersistentAudioDockProps> = ({
   onPlaybackRateChange,
   onOpenLyricsOrDeck,
   onOpenFullPlayer,
+  onOpenAudioControls,
   onGoToAlbum,
+  onOpenArtist,
   onClose,
 }) => {
   if (!session) return null;
@@ -117,7 +126,23 @@ export const PersistentAudioDock: React.FC<PersistentAudioDockProps> = ({
             <p className="truncate text-sm font-medium text-[#F1F5F9] group-hover:text-white">
               {title}
             </p>
-            <p className="truncate text-xs text-[#94A3B8]">{subtitle}</p>
+            <div className="flex items-center gap-1.5 truncate text-xs text-[#94A3B8]">
+              {!isRadio && session.item?.artist && onOpenArtist ? (
+                <span
+                  role="button"
+                  tabIndex={0}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onOpenArtist(session.item!.artist!);
+                  }}
+                  className="truncate hover:text-[#06B6D4] hover:underline"
+                >
+                  {subtitle}
+                </span>
+              ) : (
+                <span className="truncate">{subtitle}</span>
+              )}
+            </div>
           </div>
         </button>
 
@@ -262,6 +287,26 @@ export const PersistentAudioDock: React.FC<PersistentAudioDockProps> = ({
             >
               <FileText size={13} />
               Lyrics
+            </button>
+          )}
+
+          {onOpenAudioControls && (
+            <button
+              type="button"
+              onClick={onOpenAudioControls}
+              aria-label="Open 10-Band EQ and Sleep Timer"
+              className={`inline-flex h-8 items-center gap-1 rounded-lg border px-2.5 text-xs whitespace-nowrap shrink-0 ${
+                eqActive || sleepRemainingSec !== null
+                  ? 'border-[#06B6D4] bg-[#06B6D4]/15 text-[#22D3EE]'
+                  : 'border-[#1E293B] bg-[#111622] text-[#94A3B8] hover:text-white'
+              }`}
+            >
+              <Sliders size={13} />
+              <span>
+                {sleepRemainingSec !== null
+                  ? `${Math.ceil(sleepRemainingSec / 60)}m`
+                  : 'EQ'}
+              </span>
             </button>
           )}
 

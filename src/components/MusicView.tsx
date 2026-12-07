@@ -39,6 +39,7 @@ interface MusicViewProps {
   onFetchLyrics?: (track: MediaItem) => Promise<void>;
   onOpenLocalFiles: () => void;
   onRefreshMetadata?: () => void;
+  onOpenArtist?: (artistName: string) => void;
 }
 
 export function computeTrackAlbumKey(track: MediaItem): string {
@@ -66,9 +67,10 @@ export const MusicView: React.FC<MusicViewProps> = ({
   onFetchLyrics,
   onOpenLocalFiles,
   onRefreshMetadata,
+  onOpenArtist,
 }) => {
   const [search, setSearch] = useState('');
-  const [tab, setTab] = useState<'albums' | 'tracks' | 'suggestions' | 'lyrics'>('albums');
+  const [tab, setTab] = useState<'albums' | 'artists' | 'tracks' | 'suggestions' | 'lyrics'>('albums');
   const [selectedAlbumKey, setSelectedAlbumKey] = useState<string | null>(null);
   const lrcInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -147,23 +149,44 @@ export const MusicView: React.FC<MusicViewProps> = ({
     return picked;
   }, [tracks]);
 
-  const artistMixes = useMemo(() => {
-    const map = new Map<string, { artist: string; artworkUrl?: string; tracks: MediaItem[] }>();
-    for (const t of tracks) {
+  const artistDirectory = useMemo(() => {
+    const map = new Map<string, { artist: string; artworkUrl?: string; tracks: MediaItem[]; albumCount: Set<string> }>();
+    for (const t of filteredTracks) {
       const artist = t.artist?.trim();
       if (!artist || artist === 'Unknown Artist') continue;
       const key = artist.toLowerCase();
       const existing = map.get(key);
       if (existing) {
         existing.tracks.push(t);
+        if (t.album) existing.albumCount.add(t.album.toLowerCase());
         if (!existing.artworkUrl && t.artworkUrl) existing.artworkUrl = t.artworkUrl;
       } else {
-        map.set(key, { artist, artworkUrl: t.artworkUrl, tracks: [t] });
+        const albumCount = new Set<string>();
+        if (t.album) albumCount.add(t.album.toLowerCase());
+        map.set(key, { artist, artworkUrl: t.artworkUrl, tracks: [t], albumCount });
       }
     }
-    return Array.from(map.values())
-      .sort((a, b) => b.tracks.length - a.tracks.length)
-      .slice(0, 8);
+    return Array.from(map.values()).sort((a, b) => b.tracks.length - a.tracks.length);
+  }, [filteredTracks]);
+
+  const artistMixes = useMemo(() => artistDirectory.slice(0, 8), [artistDirectory]);
+
+  const moodMixes = useMemo(() => {
+    const defs = [
+      { id: 'workout', title: 'Workout & High Energy', tags: ['rock', 'hip', 'rap', 'edm', 'dance', 'pop', 'metal', 'electronic'] },
+      { id: 'chill', title: 'Chill & Acoustic', tags: ['chill', 'acoustic', 'indie', 'folk', 'ambient', 'lo-fi', 'soul'] },
+      { id: 'focus', title: 'Deep Focus & Instrumental', tags: ['classical', 'jazz', 'score', 'soundtrack', 'instrumental', 'piano'] },
+      { id: 'latenight', title: 'Late Night Drive', tags: ['r&b', 'synth', 'trip', 'wave', 'blues', 'alternative'] },
+    ];
+    return defs
+      .map((d) => {
+        const matched = tracks.filter((t) => {
+          const text = [...(t.genres || []), t.title, t.album || ''].join(' ').toLowerCase();
+          return d.tags.some((tg) => text.includes(tg));
+        });
+        return { ...d, tracks: matched.length > 0 ? matched : tracks.slice(0, 12) };
+      })
+      .filter((m) => m.tracks.length > 0);
   }, [tracks]);
 
   const parsedLyrics = useMemo<LrcLine[]>(() => {
@@ -248,7 +271,7 @@ export const MusicView: React.FC<MusicViewProps> = ({
           </div>
 
           <div className="flex items-center gap-1 rounded-lg border border-[#1E293B] bg-[#111622] p-1">
-            {(['albums', 'tracks', 'suggestions', 'lyrics'] as const).map((t) => (
+            {(['albums', 'artists', 'tracks', 'suggestions', 'lyrics'] as const).map((t) => (
               <button
                 key={t}
                 type="button"
@@ -367,14 +390,25 @@ export const MusicView: React.FC<MusicViewProps> = ({
                   {selectedAlbum.album}
                 </h2>
                 <p className="text-sm text-[#CBD5E1]">
+                  {onOpenArtist && selectedAlbum.artist !== 'Unknown Artist' ? (
+                    <button
+                      type="button"
+                      onClick={() => onOpenArtist(selectedAlbum.artist)}
+                      className="font-semibold text-[#06B6D4] hover:underline"
+                    >
+                      {selectedAlbum.artist}
+                    </button>
+                  ) : (
+                    <span>{selectedAlbum.artist}</span>
+                  )}
                   {[
-                    selectedAlbum.artist,
                     selectedAlbumYear ? String(selectedAlbumYear) : null,
                     selectedAlbumGenre || null,
                     `${selectedAlbum.tracks.length} tracks`,
                   ]
                     .filter(Boolean)
-                    .join(' · ')}
+                    .map((p) => ` · ${p}`)
+                    .join('')}
                 </p>
                 <div className="flex flex-wrap items-center gap-3 pt-2">
                   <button
@@ -407,7 +441,63 @@ export const MusicView: React.FC<MusicViewProps> = ({
             onPlayTrack={(t) => onPlayTrack(t, selectedAlbum.tracks)}
             onTogglePlay={onTogglePlay}
             onOpenAlbum={openAlbumForTrack}
+            onOpenArtist={onOpenArtist}
           />
+        </div>
+      ) : tab === 'artists' ? (
+        <div className="space-y-8">
+          <section className="space-y-4">
+            <h2 className="font-display text-lg font-bold text-[#F1F5F9]">
+              Artists Directory ({artistDirectory.length})
+            </h2>
+            <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6">
+              {artistDirectory.map((a) => (
+                <button
+                  key={a.artist}
+                  type="button"
+                  onClick={() =>
+                    onOpenArtist ? onOpenArtist(a.artist) : onPlayTrack(a.tracks[0], a.tracks)
+                  }
+                  className="group rounded-2xl border border-[#1E293B] bg-[#111622] p-3 text-center hover:border-[#06B6D4]"
+                >
+                  <MediaArtwork
+                    src={a.artworkUrl}
+                    alt={a.artist}
+                    kind="music"
+                    aspectClass="aspect-square"
+                    className="mx-auto w-full rounded-full transition-transform duration-300 group-hover:scale-105"
+                  />
+                  <p className="mt-2.5 truncate text-xs font-semibold text-[#F1F5F9] group-hover:text-[#06B6D4]">
+                    {a.artist}
+                  </p>
+                  <p className="text-[11px] text-[#64748B]">
+                    {a.tracks.length} tracks · {a.albumCount.size} albums
+                  </p>
+                </button>
+              ))}
+            </div>
+          </section>
+
+          {moodMixes.length > 0 && (
+            <section className="space-y-4">
+              <h2 className="font-display text-lg font-bold text-[#F1F5F9]">Mood & Tempo Mixes</h2>
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+                {moodMixes.map((mix) => (
+                  <button
+                    key={mix.id}
+                    type="button"
+                    onClick={() => onPlayTrack(mix.tracks[0], mix.tracks)}
+                    className="rounded-xl border border-[#1E293B] bg-gradient-to-br from-[#111622] to-[#0B1220] p-4 text-left hover:border-[#06B6D4]"
+                  >
+                    <p className="font-display text-sm font-bold text-white">{mix.title}</p>
+                    <p className="mt-1 text-xs text-[#94A3B8]">
+                      {mix.tracks.length} tracks · Instant Shuffle
+                    </p>
+                  </button>
+                ))}
+              </div>
+            </section>
+          )}
         </div>
       ) : tab === 'tracks' ? (
         <TrackTable
@@ -417,6 +507,7 @@ export const MusicView: React.FC<MusicViewProps> = ({
           onPlayTrack={(t) => onPlayTrack(t, filteredTracks)}
           onTogglePlay={onTogglePlay}
           onOpenAlbum={openAlbumForTrack}
+          onOpenArtist={onOpenArtist}
         />
       ) : tab === 'suggestions' ? (
         /* Spotify-Style Suggestions Section */
@@ -716,6 +807,7 @@ interface TrackTableProps {
   onPlayTrack: (track: MediaItem) => void;
   onTogglePlay: () => void;
   onOpenAlbum?: (track: MediaItem) => void;
+  onOpenArtist?: (artistName: string) => void;
 }
 
 const TrackTable: React.FC<TrackTableProps> = ({
@@ -725,6 +817,7 @@ const TrackTable: React.FC<TrackTableProps> = ({
   onPlayTrack,
   onTogglePlay,
   onOpenAlbum,
+  onOpenArtist,
 }) => {
   return (
     <div className="overflow-hidden rounded-xl border border-[#1E293B] bg-[#111622]/70">
@@ -792,7 +885,20 @@ const TrackTable: React.FC<TrackTableProps> = ({
                   </div>
                 </td>
                 <td className="hidden px-4 py-3 text-xs text-[#94A3B8] md:table-cell">
-                  {track.artist || 'Unknown Artist'}
+                  {onOpenArtist && track.artist ? (
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onOpenArtist(track.artist!);
+                      }}
+                      className="hover:text-[#06B6D4] hover:underline"
+                    >
+                      {track.artist}
+                    </button>
+                  ) : (
+                    track.artist || 'Unknown Artist'
+                  )}
                 </td>
                 <td className="hidden px-4 py-3 text-xs text-[#94A3B8] lg:table-cell">
                   {onOpenAlbum ? (

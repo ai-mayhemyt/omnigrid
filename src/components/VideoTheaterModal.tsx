@@ -2,35 +2,108 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import Hls from 'hls.js';
 import {
   AlertCircle,
+  Bookmark,
   Captions,
+  Cast,
   Check,
   Cpu,
   Download,
   FastForward,
+  Headphones,
+  Languages,
+  ListChecks,
   Maximize2,
+  MessageSquare,
+  Minimize2,
   PictureInPicture2,
   Play,
   RefreshCw,
+  Repeat,
+  Save,
+  Scissors,
   Search,
+  Send,
   SkipForward,
+  Sliders,
+  Sparkles,
+  Trash2,
+  Users,
   Volume2,
   VolumeX,
   X,
 } from 'lucide-react';
 import {
+  MediaBookmark,
+  MediaChapter,
   MediaItem,
   MediaProbeResponse,
   PlaybackProgress,
+  RemoteSubtitleResult,
   TranscodeQuality,
   TranscodingConfig,
+  WatchPartyChatMessage,
+  WatchPartyReaction,
+  WatchPartyRoom,
 } from '../types/omnigrid';
 import {
+  buildEmbeddedSubtitleUrl,
   buildHlsTranscodeUrl,
   buildTranscodeUrl,
+  downloadSubtitleToMedia,
   identifyMetadata,
   probeMediaItem,
+  searchRemoteSubtitles,
 } from '../services/bridge';
+import {
+  createBookmark,
+  deleteBookmark,
+  fetchBookmarks,
+  fetchMediaChapters,
+  fetchThumbnailCues,
+  ThumbnailCue,
+} from '../services/bridge-pro';
+import { exportMediaClip, saveSubtitleSidecar } from '../services/bridge-mega';
 import { formatBytes, formatDuration, groupCinemaByFolder, isTvEpisode } from '../utils/format';
+
+interface ParsedCue {
+  startSec: number;
+  endSec: number;
+  text: string;
+}
+
+function parseSubtitleCues(rawText: string): ParsedCue[] {
+  const lines = rawText.replace(/\r/g, '').split('\n');
+  const cues: ParsedCue[] = [];
+  const toSec = (ts: string): number => {
+    const clean = ts.trim().replace(',', '.');
+    const parts = clean.split(':').map(Number);
+    if (parts.length === 3) return parts[0] * 3600 + parts[1] * 60 + parts[2];
+    if (parts.length === 2) return parts[0] * 60 + parts[1];
+    return 0;
+  };
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i].trim();
+    const match = line.match(
+      /^(\d{1,2}:?\d{2}:\d{2}[.,]\d{3})\s+-->\s+(\d{1,2}:?\d{2}:\d{2}[.,]\d{3})/
+    );
+    if (match) {
+      const startSec = toSec(match[1]);
+      const endSec = toSec(match[2]);
+      const textLines: string[] = [];
+      i++;
+      while (i < lines.length && lines[i].trim() !== '') {
+        textLines.push(lines[i].replace(/<[^>]+>/g, '').trim());
+        i++;
+      }
+      if (textLines.length > 0) {
+        cues.push({ startSec, endSec, text: textLines.join('\n') });
+      }
+    }
+    i++;
+  }
+  return cues;
+}
 
 interface VideoTheaterModalProps {
   activeVideo: MediaItem | null;
@@ -38,6 +111,21 @@ interface VideoTheaterModalProps {
   progressMap: Record<string, PlaybackProgress>;
   transcodingConfig?: TranscodingConfig;
   initialQuality?: TranscodeQuality;
+  activeProfileId?: string;
+  biasLighting?: boolean;
+  watchPartyRoom?: WatchPartyRoom | null;
+  watchPartyChat?: WatchPartyChatMessage[];
+  watchPartyReactions?: WatchPartyReaction[];
+  watchPartyError?: string | null;
+  isWatchPartyRemoteRef?: React.MutableRefObject<boolean>;
+  onStartWatchParty?: (item: MediaItem, posSec: number, paused: boolean) => Promise<WatchPartyRoom | null>;
+  onJoinWatchParty?: (code: string) => Promise<WatchPartyRoom | null>;
+  onLeaveWatchParty?: () => void;
+  onSyncWatchParty?: (patch: { positionSec?: number; paused?: boolean; playbackRate?: number; mediaId?: string; mediaTitle?: string }) => void;
+  onSendWatchPartyChat?: (text: string) => Promise<void>;
+  onSendWatchPartyReaction?: (emoji: string) => Promise<void>;
+  onListenAudioOnly?: (item: MediaItem, currentSec: number) => void;
+  onMinimizeToMiniPlayer?: (item: MediaItem, currentSec: number) => void;
   onSelectVideo: (item: MediaItem | null) => void;
   onSaveProgress: (progress: PlaybackProgress) => void;
   onMetadataUpdated?: (itemId: string, patch: Partial<MediaItem>) => void;
@@ -96,6 +184,21 @@ export const VideoTheaterModal: React.FC<VideoTheaterModalProps> = ({
   progressMap,
   transcodingConfig,
   initialQuality,
+  activeProfileId = 'default',
+  biasLighting = false,
+  watchPartyRoom,
+  watchPartyChat = [],
+  watchPartyReactions = [],
+  watchPartyError,
+  isWatchPartyRemoteRef,
+  onStartWatchParty,
+  onJoinWatchParty,
+  onLeaveWatchParty,
+  onSyncWatchParty,
+  onSendWatchPartyChat,
+  onSendWatchPartyReaction,
+  onListenAudioOnly,
+  onMinimizeToMiniPlayer,
   onSelectVideo,
   onSaveProgress,
   onMetadataUpdated,
@@ -103,7 +206,66 @@ export const VideoTheaterModal: React.FC<VideoTheaterModalProps> = ({
   const [playbackRate, setPlaybackRate] = useState(1);
   const [subtitlesEnabled, setSubtitlesEnabled] = useState(true);
   const [localSubUrl, setLocalSubUrl] = useState<string | null>(null);
+  const [rawSubtitleText, setRawSubtitleText] = useState('');
+  const [selectedEmbeddedSubIdx, setSelectedEmbeddedSubIdx] = useState<number | null>(null);
+  const [selectedAudioStreamIdx, setSelectedAudioStreamIdx] = useState<number | null>(null);
   const [muted, setMuted] = useState(false);
+
+  // Remote Subtitle Search + Sync/Style + Secondary Track + Sidecar Export
+  const [showSubDrawer, setShowSubDrawer] = useState(false);
+  const [subSearchQuery, setSubSearchQuery] = useState('');
+  const [subResults, setSubResults] = useState<RemoteSubtitleResult[]>([]);
+  const [searchingSubs, setSearchingSubs] = useState(false);
+  const [subStatusMsg, setSubStatusMsg] = useState<string | null>(null);
+  const [subOffsetSec, setSubOffsetSec] = useState(0);
+  const [subFontSizePx, setSubFontSizePx] = useState(18);
+  const [subBgOpacity, setSubBgOpacity] = useState(0.75);
+  const [primaryCues, setPrimaryCues] = useState<ParsedCue[]>([]);
+  const [secondarySubUrl, setSecondarySubUrl] = useState<string | null>(null);
+  const [secondaryCues, setSecondaryCues] = useState<ParsedCue[]>([]);
+  const [savingSidecar, setSavingSidecar] = useState(false);
+
+  // Chapters, Up Next Countdown, Thumbnails, Bookmarks, A-B Loop, Picture Filters & Touch Seek
+  const [chapters, setChapters] = useState<MediaChapter[]>([]);
+  const [showProToolsBar, setShowProToolsBar] = useState(false);
+  const [bookmarks, setBookmarks] = useState<MediaBookmark[]>([]);
+  const [bookmarkLabel, setBookmarkLabel] = useState('');
+  const [loopA, setLoopA] = useState<number | null>(null);
+  const [loopB, setLoopB] = useState<number | null>(null);
+  const [thumbSpriteUrl, setThumbSpriteUrl] = useState('');
+  const [thumbCues, setThumbCues] = useState<ThumbnailCue[]>([]);
+  const [hoverScrubSec, setHoverScrubSec] = useState<number | null>(null);
+  const [hoverScrubX, setHoverScrubX] = useState(0);
+  const [upNextCountdown, setUpNextCountdown] = useState<number | null>(null);
+  const [upNextCancelled, setUpNextCancelled] = useState(false);
+
+  // Mega-Suite: Bias Lighting, Clip/GIF/PNG Exporter & Watch Party Chat
+  const [localBiasGlow, setLocalBiasGlow] = useState(biasLighting);
+  useEffect(() => {
+    setLocalBiasGlow(biasLighting);
+  }, [biasLighting]);
+  const [showClipExporter, setShowClipExporter] = useState(false);
+  const [clipStartSec, setClipStartSec] = useState(0);
+  const [clipEndSec, setClipEndSec] = useState(15);
+  const [clipFormat, setClipFormat] = useState<'mp4' | 'gif' | 'png'>('mp4');
+  const [clipSaveToGallery, setClipSaveToGallery] = useState(false);
+  const [clipExporting, setClipExporting] = useState(false);
+  const [clipResult, setClipResult] = useState<{ downloadUrl: string; fileName: string; savedToGallery: boolean } | null>(null);
+  const [clipError, setClipError] = useState<string | null>(null);
+
+  const [brightness, setBrightness] = useState(1);
+  const [contrast, setContrast] = useState(1);
+  const [saturate, setSaturate] = useState(1);
+  const [warmNight, setWarmNight] = useState(0);
+  const [touchSeekFlash, setTouchSeekFlash] = useState<'back' | 'fwd' | null>(null);
+  const lastTapRef = useRef<{ ts: number; side: 'back' | 'fwd' }>({ ts: 0, side: 'back' });
+
+  // Watch Party popover & live chat state
+  const [showPartyPanel, setShowPartyPanel] = useState(false);
+  const [showPartyChat, setShowPartyChat] = useState(false);
+  const [chatDraft, setChatDraft] = useState('');
+  const [joinCodeInput, setJoinCodeInput] = useState('');
+  const [castNotice, setCastNotice] = useState<string | null>(null);
 
   // FFmpeg HLS / fMP4 Transcode & Probe state
   const [streamMode, setStreamMode] = useState<TranscodeQuality>('direct');
@@ -131,6 +293,7 @@ export const VideoTheaterModal: React.FC<VideoTheaterModalProps> = ({
   const hlsRef = useRef<Hls | null>(null);
   const hlsFallbackMp4Ref = useRef(false);
   const subInputRef = useRef<HTMLInputElement | null>(null);
+  const secondarySubInputRef = useRef<HTMLInputElement | null>(null);
   const stallTimerRef = useRef<number | null>(null);
   const playbackStartedRef = useRef(false);
 
@@ -166,9 +329,27 @@ export const VideoTheaterModal: React.FC<VideoTheaterModalProps> = ({
     clearStallTimer();
     playbackStartedRef.current = false;
     setLocalSubUrl(null);
+    setSecondarySubUrl(null);
+    setPrimaryCues([]);
+    setSecondaryCues([]);
+    setSubOffsetSec(0);
+    setSelectedEmbeddedSubIdx(null);
+    setSelectedAudioStreamIdx(null);
+    setShowSubDrawer(false);
+    setSubResults([]);
+    setSubStatusMsg(null);
+    setCastNotice(null);
     setPlaybackError(null);
     setAutoFallbackAttempted(false);
     setProbeInfo(null);
+    setChapters([]);
+    setBookmarks([]);
+    setLoopA(null);
+    setLoopB(null);
+    setThumbSpriteUrl('');
+    setThumbCues([]);
+    setUpNextCountdown(null);
+    setUpNextCancelled(false);
     setShowIdentify(false);
     setIdentifyMsg(null);
     setSeekOffsetSec(0);
@@ -179,7 +360,13 @@ export const VideoTheaterModal: React.FC<VideoTheaterModalProps> = ({
 
     if (!activeVideo) return;
     setIdentifyQuery(activeVideo.title);
+    setSubSearchQuery(activeVideo.title);
     setIdentifyYear(activeVideo.year ? String(activeVideo.year) : '');
+
+    if (!activeVideo.isLocal) {
+      fetchMediaChapters(activeVideo.id).then(setChapters);
+      fetchBookmarks(activeVideo.id, activeProfileId).then(setBookmarks);
+    }
 
     const saved = progressMap[activeVideo.id];
     const resumeSec = saved && saved.positionSec > 5 ? Math.floor(saved.positionSec) : 0;
@@ -279,11 +466,13 @@ export const VideoTheaterModal: React.FC<VideoTheaterModalProps> = ({
     const hlsUrl = buildHlsTranscodeUrl(activeVideo, {
       quality: streamMode as Exclude<TranscodeQuality, 'direct'>,
       startTimeSec: seekOffsetSec,
+      audioStreamIndex: selectedAudioStreamIdx ?? undefined,
     });
     const mp4Url = buildTranscodeUrl(activeVideo, {
       kind: 'video',
       quality: streamMode as Exclude<TranscodeQuality, 'direct'>,
       startTimeSec: seekOffsetSec,
+      audioStreamIndex: selectedAudioStreamIdx ?? undefined,
     });
 
     if (!hlsFallbackMp4Ref.current && el.canPlayType('application/vnd.apple.mpegurl')) {
@@ -333,7 +522,22 @@ export const VideoTheaterModal: React.FC<VideoTheaterModalProps> = ({
         hlsRef.current = null;
       }
     };
-  }, [activeVideo?.id, activeVideo?.streamUrl, isTranscoding, streamMode, seekOffsetSec]);
+  }, [activeVideo?.id, activeVideo?.streamUrl, isTranscoding, streamMode, seekOffsetSec, selectedAudioStreamIdx]);
+
+  // Apply incoming Watch Party SSE state changes to video element cleanly
+  useEffect(() => {
+    const el = videoRef.current;
+    if (!el || !watchPartyRoom || !activeVideo) return;
+    if (!isWatchPartyRemoteRef?.current) return;
+    if (Math.abs(el.currentTime - watchPartyRoom.positionSec) > 1.8) {
+      el.currentTime = watchPartyRoom.positionSec;
+    }
+    if (watchPartyRoom.paused && !el.paused) {
+      el.pause();
+    } else if (!watchPartyRoom.paused && el.paused) {
+      el.play().catch(() => {});
+    }
+  }, [watchPartyRoom?.updatedAt, watchPartyRoom?.paused, watchPartyRoom?.positionSec]);
 
   // Restore position on direct play metadata load
   useEffect(() => {
@@ -362,6 +566,71 @@ export const VideoTheaterModal: React.FC<VideoTheaterModalProps> = ({
       videoRef.current.playbackRate = playbackRate;
     }
   }, [playbackRate]);
+
+  // Fetch sprite sheet thumbnail cues once duration/probe is known
+  useEffect(() => {
+    if (!activeVideo || activeVideo.isLocal || !activeVideo.streamUrl.startsWith('/api/server/')) return;
+    const dur = probeInfo?.durationSec || (activeVideo.runtimeMin ? activeVideo.runtimeMin * 60 : 1200);
+    fetchThumbnailCues(activeVideo.id, dur).then((res) => {
+      setThumbSpriteUrl(res.spriteUrl);
+      setThumbCues(res.cues);
+    });
+  }, [activeVideo?.id, probeInfo?.durationSec]);
+
+  // Auto-load primary subtitle cues when active track URL changes
+  useEffect(() => {
+    if (!activeVideo) {
+      setPrimaryCues([]);
+      return;
+    }
+    const trackUrl =
+      localSubUrl ||
+      (selectedEmbeddedSubIdx !== null
+        ? buildEmbeddedSubtitleUrl(activeVideo, selectedEmbeddedSubIdx)
+        : activeVideo.subtitleUrl);
+    if (!trackUrl) {
+      setPrimaryCues([]);
+      return;
+    }
+    let cancelled = false;
+    fetch(trackUrl)
+      .then((r) => (r.ok ? r.text() : ''))
+      .then((text) => {
+        if (!cancelled && text) {
+          setPrimaryCues(parseSubtitleCues(text));
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [activeVideo?.id, activeVideo?.subtitleUrl, localSubUrl, selectedEmbeddedSubIdx]);
+
+  // Up Next 10s binge countdown timer
+  useEffect(() => {
+    if (upNextCountdown === null) return;
+    if (upNextCountdown <= 0) {
+      setUpNextCountdown(null);
+      if (nextEpisode) onSelectVideo(nextEpisode);
+      return;
+    }
+    const timer = window.setTimeout(() => setUpNextCountdown((c) => (c !== null ? c - 1 : null)), 1000);
+    return () => window.clearTimeout(timer);
+  }, [upNextCountdown, nextEpisode, onSelectVideo]);
+
+  // Apply remote Watch Party play/pause/seek events
+  useEffect(() => {
+    const el = videoRef.current;
+    if (!el || !watchPartyRoom || !isWatchPartyRemoteRef?.current) return;
+    if (Math.abs(el.currentTime - watchPartyRoom.positionSec) > 2.2) {
+      el.currentTime = Math.max(0, watchPartyRoom.positionSec);
+    }
+    if (watchPartyRoom.paused && !el.paused) {
+      el.pause();
+    } else if (!watchPartyRoom.paused && el.paused) {
+      el.play().catch(() => {});
+    }
+  }, [watchPartyRoom?.updatedAt, watchPartyRoom?.paused, watchPartyRoom?.positionSec, isWatchPartyRemoteRef]);
 
   useEffect(() => {
     if (!activeVideo) return;
@@ -437,7 +706,16 @@ export const VideoTheaterModal: React.FC<VideoTheaterModalProps> = ({
 
   if (!activeVideo) return null;
 
-  const activeTrackUrl = localSubUrl || activeVideo.subtitleUrl;
+  const activeTrackUrl =
+    localSubUrl ||
+    (selectedEmbeddedSubIdx !== null
+      ? buildEmbeddedSubtitleUrl(activeVideo, selectedEmbeddedSubIdx)
+      : activeVideo.subtitleUrl);
+
+  const customSubtitleOverlayActive = Boolean(
+    subtitlesEnabled &&
+      (subOffsetSec !== 0 || subFontSizePx !== 18 || subBgOpacity !== 0.75 || secondarySubUrl)
+  );
 
   const showSkipIntro = Boolean(
     introWindow &&
@@ -510,6 +788,12 @@ export const VideoTheaterModal: React.FC<VideoTheaterModalProps> = ({
     const absPos = isTranscoding ? seekOffsetSec + el.currentTime : el.currentTime;
     setCurrentTimeSec(absPos);
 
+    // Enforce A-B loop playback
+    if (loopA !== null && loopB !== null && loopB > loopA + 0.5 && absPos >= loopB) {
+      jumpToSeconds(loopA);
+      return;
+    }
+
     const totalDur =
       probeInfo?.durationSec && probeInfo.durationSec > 0
         ? probeInfo.durationSec
@@ -517,6 +801,17 @@ export const VideoTheaterModal: React.FC<VideoTheaterModalProps> = ({
         ? el.duration
         : 0;
     if (totalDur <= 0) return;
+
+    // Trigger 10s Up Next countdown near end of TV episode
+    if (
+      nextEpisode &&
+      !upNextCancelled &&
+      upNextCountdown === null &&
+      totalDur > 60 &&
+      totalDur - absPos <= 12
+    ) {
+      setUpNextCountdown(10);
+    }
 
     onSaveProgress({
       itemId: activeVideo.id,
@@ -563,11 +858,121 @@ export const VideoTheaterModal: React.FC<VideoTheaterModalProps> = ({
     );
   };
 
+  const loadSubtitleUrlForOverlay = async (url: string, target: 'primary' | 'secondary') => {
+    try {
+      const r = await fetch(url);
+      if (!r.ok) return;
+      const text = await r.text();
+      if (target === 'primary') setRawSubtitleText(text);
+      const cues = parseSubtitleCues(text);
+      if (target === 'primary') setPrimaryCues(cues);
+      else setSecondaryCues(cues);
+    } catch {
+      // fallback silently
+    }
+  };
+
   const handleAttachSubtitle = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
-    setLocalSubUrl(URL.createObjectURL(file));
+    const objUrl = URL.createObjectURL(file);
+    setSelectedEmbeddedSubIdx(null);
+    setLocalSubUrl(objUrl);
     setSubtitlesEnabled(true);
+    void loadSubtitleUrlForOverlay(objUrl, 'primary');
+  };
+
+  const handleAttachSecondarySubtitle = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const objUrl = URL.createObjectURL(file);
+    setSecondarySubUrl(objUrl);
+    setSubtitlesEnabled(true);
+    void loadSubtitleUrlForOverlay(objUrl, 'secondary');
+  };
+
+  const handleVideoSurfaceTap = (e: React.MouseEvent<HTMLDivElement>) => {
+    const rect = e.currentTarget.getBoundingClientRect();
+    const relX = e.clientX - rect.left;
+    const side: 'back' | 'fwd' = relX < rect.width / 2 ? 'back' : 'fwd';
+    const now = Date.now();
+    if (now - lastTapRef.current.ts < 320 && lastTapRef.current.side === side) {
+      lastTapRef.current.ts = 0;
+      const target = Math.max(0, currentTimeSec + (side === 'back' ? -10 : 10));
+      jumpToSeconds(target);
+      setTouchSeekFlash(side);
+      window.setTimeout(() => setTouchSeekFlash(null), 650);
+    } else {
+      lastTapRef.current = { ts: now, side };
+    }
+  };
+
+  const handleSaveBookmarkHere = async () => {
+    if (!activeVideo) return;
+    const label = bookmarkLabel.trim() || `Moment @ ${formatDuration(currentTimeSec)}`;
+    const list = await createBookmark({
+      mediaId: activeVideo.id,
+      profileId: activeProfileId,
+      positionSec: currentTimeSec,
+      label,
+    });
+    setBookmarks(list);
+    setBookmarkLabel('');
+  };
+
+  const handleSearchSubtitles = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!subSearchQuery.trim()) return;
+    setSearchingSubs(true);
+    setSubStatusMsg(null);
+    try {
+      const results = await searchRemoteSubtitles(subSearchQuery.trim(), 'en');
+      setSubResults(results);
+      if (results.length === 0) {
+        setSubStatusMsg('No remote subtitles found. Add an OpenSubtitles API key in Admin → Plugins or attach a local .srt/.vtt file.');
+      }
+    } catch (err) {
+      setSubStatusMsg(err instanceof Error ? err.message : 'Subtitle search failed.');
+    } finally {
+      setSearchingSubs(false);
+    }
+  };
+
+  const handleDownloadSubtitle = async (sub: RemoteSubtitleResult) => {
+    setSubStatusMsg('Downloading subtitle sidecar...');
+    try {
+      const res = await downloadSubtitleToMedia({
+        mediaId: activeVideo.id,
+        downloadUrl: sub.downloadUrl,
+        format: sub.format,
+        language: sub.language,
+      });
+      setSelectedEmbeddedSubIdx(null);
+      setLocalSubUrl(`${res.subtitleUrl}&t=${Date.now()}`);
+      setSubtitlesEnabled(true);
+      onMetadataUpdated?.(activeVideo.id, { subtitleUrl: res.subtitleUrl });
+      setSubStatusMsg(`Saved & activated: ${sub.title}`);
+    } catch (err) {
+      setSubStatusMsg(err instanceof Error ? err.message : 'Failed downloading subtitle.');
+    }
+  };
+
+  const handleCastTrigger = () => {
+    const el = videoRef.current as (HTMLVideoElement & {
+      webkitShowPlaybackTargetPicker?: () => void;
+      remote?: { prompt?: () => Promise<void> };
+    }) | null;
+    if (el?.webkitShowPlaybackTargetPicker) {
+      el.webkitShowPlaybackTargetPicker();
+      return;
+    }
+    if (el?.remote?.prompt) {
+      el.remote.prompt().catch(() => {
+        setCastNotice('Use your browser Cast / AirPlay menu to send this video to a TV.');
+      });
+      return;
+    }
+    setCastNotice('Open Chrome Cast or Safari AirPlay icon to cast this stream to your TV.');
   };
 
   const handleIdentifySubmit = async (e: React.FormEvent) => {
@@ -690,6 +1095,34 @@ export const VideoTheaterModal: React.FC<VideoTheaterModalProps> = ({
             </div>
           )}
 
+          {/* Multi-Audio Track Picker */}
+          {canTranscode && probeInfo?.audioTracks && probeInfo.audioTracks.length > 1 && (
+            <div className="flex items-center gap-1.5">
+              <Languages size={14} className="text-[#94A3B8]" />
+              <select
+                aria-label="Audio Track"
+                value={selectedAudioStreamIdx ?? ''}
+                onChange={(e) => {
+                  const val = e.target.value === '' ? null : Number(e.target.value);
+                  setSelectedAudioStreamIdx(val);
+                  if (val !== null && streamMode === 'direct') {
+                    const currentElPos = videoRef.current?.currentTime || 0;
+                    if (currentElPos > 2) setSeekOffsetSec(Math.floor(currentElPos));
+                    setStreamMode('remux');
+                  }
+                }}
+                className="h-8 rounded-lg border border-[#1E293B] bg-[#111622] px-2 font-mono-data text-xs text-[#F1F5F9]"
+              >
+                <option value="">Audio: Default</option>
+                {probeInfo.audioTracks.map((tr) => (
+                  <option key={tr.streamIndex} value={tr.streamIndex}>
+                    {tr.language.toUpperCase()} {tr.title ? `· ${tr.title}` : ''} ({tr.codec})
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
+
           {!activeVideo.isLocal && (
             <button
               type="button"
@@ -708,13 +1141,42 @@ export const VideoTheaterModal: React.FC<VideoTheaterModalProps> = ({
             onChange={handleAttachSubtitle}
             className="hidden"
           />
+          <input
+            ref={secondarySubInputRef}
+            type="file"
+            accept=".vtt,.srt"
+            onChange={handleAttachSecondarySubtitle}
+            className="hidden"
+          />
           <button
             type="button"
-            onClick={() => subInputRef.current?.click()}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-[#1E293B] bg-[#111622] px-3 py-1.5 text-xs font-medium text-[#F1F5F9] hover:bg-[#161D2D] whitespace-nowrap shrink-0"
+            onClick={() => {
+              setShowSubDrawer((v) => !v);
+              if (activeTrackUrl && primaryCues.length === 0) {
+                void loadSubtitleUrlForOverlay(activeTrackUrl, 'primary');
+              }
+            }}
+            className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium whitespace-nowrap shrink-0 ${
+              showSubDrawer
+                ? 'border-[#2563EB] bg-[#2563EB]/20 text-white'
+                : 'border-[#1E293B] bg-[#111622] text-[#F1F5F9] hover:bg-[#161D2D]'
+            }`}
           >
             <Captions size={14} />
-            Load Subtitle
+            Subtitles
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setShowProToolsBar((v) => !v)}
+            className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium whitespace-nowrap shrink-0 ${
+              showProToolsBar || loopB !== null || bookmarks.length > 0
+                ? 'border-cyan-500/40 bg-cyan-950/30 text-cyan-300'
+                : 'border-[#1E293B] bg-[#111622] text-[#F1F5F9] hover:bg-[#161D2D]'
+            }`}
+          >
+            <Sliders size={13} />
+            Tools & Bookmarks
           </button>
 
           {activeTrackUrl && (
@@ -728,6 +1190,23 @@ export const VideoTheaterModal: React.FC<VideoTheaterModalProps> = ({
               }`}
             >
               CC {subtitlesEnabled ? 'On' : 'Off'}
+            </button>
+          )}
+
+          {onStartWatchParty && (
+            <button
+              type="button"
+              onClick={() => setShowPartyPanel((v) => !v)}
+              className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium whitespace-nowrap shrink-0 ${
+                watchPartyRoom
+                  ? 'border-emerald-500/40 bg-emerald-950/30 text-emerald-300'
+                  : 'border-[#1E293B] bg-[#111622] text-[#F1F5F9] hover:bg-[#161D2D]'
+              }`}
+            >
+              <Users size={13} />
+              {watchPartyRoom
+                ? `Party ${watchPartyRoom.roomId} (${watchPartyRoom.participants.length})`
+                : 'Watch Party'}
             </button>
           )}
 
@@ -761,8 +1240,83 @@ export const VideoTheaterModal: React.FC<VideoTheaterModalProps> = ({
 
           <button
             type="button"
+            onClick={handleCastTrigger}
+            aria-label="Cast or AirPlay"
+            title="Cast / AirPlay"
+            className="flex h-8 w-8 items-center justify-center rounded-lg border border-[#1E293B] bg-[#111622] text-[#94A3B8] hover:text-[#F1F5F9]"
+          >
+            <Cast size={15} />
+          </button>
+
+          {!activeVideo.isLocal && activeVideo.streamUrl.startsWith('/api/server/') && (
+            <button
+              type="button"
+              onClick={() => {
+                const start = loopA !== null ? Math.floor(loopA) : Math.max(0, Math.floor(currentTimeSec));
+                const end =
+                  loopB !== null && loopB > start
+                    ? Math.ceil(loopB)
+                    : Math.min(totalKnownDuration || start + 15, start + 15);
+                setClipStartSec(start);
+                setClipEndSec(Math.max(start + 1, end));
+                setClipResult(null);
+                setClipError(null);
+                setShowClipExporter((v) => !v);
+              }}
+              className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium whitespace-nowrap shrink-0 ${
+                showClipExporter
+                  ? 'border-[#EC4899] bg-[#EC4899]/20 text-pink-200'
+                  : 'border-[#1E293B] bg-[#111622] text-[#F1F5F9] hover:bg-[#161D2D]'
+              }`}
+            >
+              <Scissors size={13} />
+              Clip / GIF
+            </button>
+          )}
+
+          <button
+            type="button"
+            onClick={() => setLocalBiasGlow((v) => !v)}
+            title="Cinema Ambient Bias Lighting"
+            className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium whitespace-nowrap shrink-0 ${
+              localBiasGlow
+                ? 'border-[#38BDF8] bg-[#38BDF8]/15 text-[#38BDF8]'
+                : 'border-[#1E293B] bg-[#111622] text-[#94A3B8] hover:text-white'
+            }`}
+          >
+            <Sparkles size={13} />
+            Glow
+          </button>
+
+          {onListenAudioOnly && (
+            <button
+              type="button"
+              onClick={() => onListenAudioOnly(activeVideo, currentTimeSec)}
+              title="Listen Audio-Only in background dock"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-[#1E293B] bg-[#111622] px-2.5 py-1.5 text-xs font-medium text-[#CBD5E1] hover:border-[#06B6D4] hover:text-white whitespace-nowrap shrink-0"
+            >
+              <Headphones size={13} />
+              Audio Only
+            </button>
+          )}
+
+          {onMinimizeToMiniPlayer && (
+            <button
+              type="button"
+              onClick={() => onMinimizeToMiniPlayer(activeVideo, currentTimeSec)}
+              aria-label="Minimize to Floating Mini-Player"
+              title="Float Mini-Player"
+              className="flex h-8 w-8 items-center justify-center rounded-lg border border-[#1E293B] bg-[#111622] text-[#94A3B8] hover:text-[#F1F5F9]"
+            >
+              <Minimize2 size={15} />
+            </button>
+          )}
+
+          <button
+            type="button"
             onClick={() => videoRef.current?.requestPictureInPicture?.().catch(() => {})}
-            aria-label="Picture in Picture"
+            aria-label="Browser Picture in Picture"
+            title="Native Browser PiP"
             className="flex h-8 w-8 items-center justify-center rounded-lg border border-[#1E293B] bg-[#111622] text-[#94A3B8] hover:text-[#F1F5F9]"
           >
             <PictureInPicture2 size={15} />
@@ -798,6 +1352,535 @@ export const VideoTheaterModal: React.FC<VideoTheaterModalProps> = ({
           </button>
         </div>
       </div>
+
+      {/* Subtitles Picker & Remote Downloader Drawer */}
+      {showSubDrawer && (
+        <div className="border-b border-[#1E293B] bg-[#0B0F18] px-5 py-3 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-xs font-semibold text-[#F1F5F9]">Subtitles:</span>
+              {probeInfo?.subtitleTracks?.filter((s) => s.textBased).map((sub) => (
+                <button
+                  key={sub.streamIndex}
+                  type="button"
+                  onClick={() => {
+                    setLocalSubUrl(null);
+                    setSelectedEmbeddedSubIdx(sub.streamIndex);
+                    setSubtitlesEnabled(true);
+                  }}
+                  className={`rounded-lg border px-2.5 py-1 text-xs ${
+                    selectedEmbeddedSubIdx === sub.streamIndex
+                      ? 'border-[#2563EB] bg-[#2563EB]/20 text-white'
+                      : 'border-[#1E293B] bg-[#111622] text-[#CBD5E1]'
+                  }`}
+                >
+                  Embedded: {sub.language.toUpperCase()} {sub.title ? `· ${sub.title}` : ''}
+                </button>
+              ))}
+              <button
+                type="button"
+                onClick={() => subInputRef.current?.click()}
+                className="rounded-lg border border-[#1E293B] bg-[#111622] px-2.5 py-1 text-xs text-[#CBD5E1] hover:text-white"
+              >
+                Attach Local .srt / .vtt
+              </button>
+              <button
+                type="button"
+                onClick={() => secondarySubInputRef.current?.click()}
+                className="rounded-lg border border-[#1E293B] bg-[#111622] px-2.5 py-1 text-xs text-cyan-300 hover:border-cyan-500/40"
+              >
+                + Dual Subtitle Track
+              </button>
+            </div>
+
+            {!activeVideo.isLocal && (
+              <form onSubmit={handleSearchSubtitles} className="flex items-center gap-2">
+                <input
+                  type="text"
+                  value={subSearchQuery}
+                  onChange={(e) => setSubSearchQuery(e.target.value)}
+                  placeholder="Search OpenSubtitles..."
+                  className="h-8 w-52 rounded-lg border border-[#1E293B] bg-[#111622] px-2.5 text-xs text-[#F1F5F9]"
+                />
+                <button
+                  type="submit"
+                  disabled={searchingSubs}
+                  className="h-8 rounded-lg bg-[#2563EB] px-3 text-xs font-semibold text-white hover:bg-[#1D4ED8] disabled:opacity-50"
+                >
+                  {searchingSubs ? 'Searching...' : 'Search Online'}
+                </button>
+              </form>
+            )}
+          </div>
+
+          {/* Subtitle Timing Sync & Caption Style Controls */}
+          <div className="flex flex-wrap items-center gap-4 border-t border-[#1E293B] pt-2.5 text-xs">
+            <div className="flex items-center gap-1.5">
+              <span className="text-[#94A3B8]">Timing Sync:</span>
+              <button
+                type="button"
+                onClick={() => {
+                  if (activeTrackUrl && primaryCues.length === 0) {
+                    void loadSubtitleUrlForOverlay(activeTrackUrl, 'primary');
+                  }
+                  setSubOffsetSec((v) => Number((v - 0.5).toFixed(1)));
+                }}
+                className="rounded border border-[#1E293B] bg-[#111622] px-2 py-0.5 font-mono-data text-[#F1F5F9]"
+              >
+                -0.5s
+              </button>
+              <span className="font-mono-data w-12 text-center text-cyan-300">
+                {subOffsetSec >= 0 ? `+${subOffsetSec.toFixed(1)}s` : `${subOffsetSec.toFixed(1)}s`}
+              </span>
+              <button
+                type="button"
+                onClick={() => {
+                  if (activeTrackUrl && primaryCues.length === 0) {
+                    void loadSubtitleUrlForOverlay(activeTrackUrl, 'primary');
+                  }
+                  setSubOffsetSec((v) => Number((v + 0.5).toFixed(1)));
+                }}
+                className="rounded border border-[#1E293B] bg-[#111622] px-2 py-0.5 font-mono-data text-[#F1F5F9]"
+              >
+                +0.5s
+              </button>
+            </div>
+            <div className="flex items-center gap-2">
+              <span className="text-[#94A3B8]">Size:</span>
+              <select
+                value={subFontSizePx}
+                onChange={(e) => {
+                  if (activeTrackUrl && primaryCues.length === 0) {
+                    void loadSubtitleUrlForOverlay(activeTrackUrl, 'primary');
+                  }
+                  setSubFontSizePx(Number(e.target.value));
+                }}
+                className="rounded border border-[#1E293B] bg-[#111622] px-2 py-0.5 text-xs text-[#F1F5F9]"
+              >
+                <option value={14}>Small</option>
+                <option value={18}>Medium</option>
+                <option value={22}>Large</option>
+                <option value={28}>XL</option>
+              </select>
+            </div>
+            <div className="flex items-center gap-2">
+              <span className="text-[#94A3B8]">Backdrop:</span>
+              <input
+                type="range"
+                min={0}
+                max={0.95}
+                step={0.05}
+                value={subBgOpacity}
+                onChange={(e) => {
+                  if (activeTrackUrl && primaryCues.length === 0) {
+                    void loadSubtitleUrlForOverlay(activeTrackUrl, 'primary');
+                  }
+                  setSubBgOpacity(Number(e.target.value));
+                }}
+                className="w-20 accent-[#2563EB]"
+              />
+            </div>
+
+            {!activeVideo.isLocal && (rawSubtitleText || primaryCues.length > 0) && (
+              <div className="flex items-center gap-1.5">
+                {(['vtt', 'srt'] as const).map((fmt) => (
+                  <button
+                    key={fmt}
+                    type="button"
+                    disabled={savingSidecar}
+                    onClick={async () => {
+                      setSavingSidecar(true);
+                      try {
+                        const raw =
+                          rawSubtitleText ||
+                          primaryCues
+                            .map((c, idx) => `${idx + 1}\n00:00:00,000 --> 00:00:05,000\n${c.text}`)
+                            .join('\n\n');
+                        const res = await saveSubtitleSidecar({
+                          mediaId: activeVideo.id,
+                          rawText: raw,
+                          format: fmt,
+                          offsetSec: subOffsetSec,
+                          lang: 'en',
+                        });
+                        setSubStatusMsg(`Saved converted .${fmt} sidecar (${res.cueCount} cues) next to video!`);
+                      } catch (err) {
+                        setSubStatusMsg(err instanceof Error ? err.message : 'Sidecar export failed.');
+                      } finally {
+                        setSavingSidecar(false);
+                      }
+                    }}
+                    className="inline-flex items-center gap-1 rounded border border-[#1E293B] bg-[#111622] px-2.5 py-1 text-[11px] font-medium text-emerald-300 hover:border-emerald-400 disabled:opacity-50"
+                  >
+                    <Save size={11} />
+                    Save .{fmt.toUpperCase()} Sidecar
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+
+          {subStatusMsg && <p className="text-xs text-[#38BDF8]">{subStatusMsg}</p>}
+          {subResults.length > 0 && (
+            <div className="grid max-h-40 grid-cols-1 gap-1.5 overflow-y-auto sm:grid-cols-2 lg:grid-cols-3">
+              {subResults.map((sub) => (
+                <button
+                  key={sub.id}
+                  type="button"
+                  onClick={() => handleDownloadSubtitle(sub)}
+                  className="flex items-center justify-between gap-2 rounded-lg border border-[#1E293B] bg-[#111622] px-3 py-1.5 text-left text-xs hover:border-[#2563EB]"
+                >
+                  <span className="truncate text-[#F1F5F9]">{sub.title}</span>
+                  <span className="font-mono-data shrink-0 text-[10px] text-[#38BDF8]">
+                    {sub.language.toUpperCase()} · {sub.format}
+                  </span>
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Pro Playback Tools: Bookmarks, A-B Loop, Chapters, Video Picture Filters */}
+      {showProToolsBar && (
+        <div className="border-b border-[#1E293B] bg-[#0B0F18] px-5 py-3 space-y-3 text-xs">
+          <div className="flex flex-wrap items-center gap-3">
+            {/* A-B Section Loop */}
+            <div className="flex items-center gap-1.5 rounded-lg border border-[#1E293B] bg-[#111622] px-2.5 py-1.5">
+              <Repeat size={13} className="text-cyan-400" />
+              <span className="text-[#94A3B8]">A-B Loop:</span>
+              <button
+                type="button"
+                onClick={() => setLoopA(currentTimeSec)}
+                className="rounded bg-[#1E293B] px-2 py-0.5 font-mono-data text-[#F1F5F9] hover:bg-[#2563EB]"
+              >
+                {loopA !== null ? `A: ${formatDuration(loopA)}` : 'Set A'}
+              </button>
+              <button
+                type="button"
+                onClick={() => setLoopB(currentTimeSec)}
+                className="rounded bg-[#1E293B] px-2 py-0.5 font-mono-data text-[#F1F5F9] hover:bg-[#2563EB]"
+              >
+                {loopB !== null ? `B: ${formatDuration(loopB)}` : 'Set B'}
+              </button>
+              {(loopA !== null || loopB !== null) && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setLoopA(null);
+                    setLoopB(null);
+                  }}
+                  className="text-rose-400 hover:underline"
+                >
+                  Clear
+                </button>
+              )}
+            </div>
+
+            {/* Bookmark Saver */}
+            <div className="flex items-center gap-1.5">
+              <input
+                type="text"
+                value={bookmarkLabel}
+                onChange={(e) => setBookmarkLabel(e.target.value)}
+                placeholder={`Bookmark @ ${formatDuration(currentTimeSec)}`}
+                className="h-8 w-44 rounded-lg border border-[#1E293B] bg-[#111622] px-2.5 text-xs text-[#F1F5F9]"
+              />
+              <button
+                type="button"
+                onClick={handleSaveBookmarkHere}
+                className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-[#2563EB] px-3 font-medium text-white hover:bg-[#3B82F6]"
+              >
+                <Bookmark size={12} /> Save Moment
+              </button>
+            </div>
+
+            {/* Video Picture Filters */}
+            <div className="flex flex-wrap items-center gap-3 rounded-lg border border-[#1E293B] bg-[#111622] px-3 py-1.5">
+              <span className="text-[#94A3B8]">Brightness</span>
+              <input
+                type="range"
+                min={0.5}
+                max={1.6}
+                step={0.05}
+                value={brightness}
+                onChange={(e) => setBrightness(Number(e.target.value))}
+                className="w-16 accent-cyan-400"
+              />
+              <span className="text-[#94A3B8]">Contrast</span>
+              <input
+                type="range"
+                min={0.6}
+                max={1.6}
+                step={0.05}
+                value={contrast}
+                onChange={(e) => setContrast(Number(e.target.value))}
+                className="w-16 accent-cyan-400"
+              />
+              <span className="text-[#94A3B8]">Color</span>
+              <input
+                type="range"
+                min={0.5}
+                max={1.8}
+                step={0.05}
+                value={saturate}
+                onChange={(e) => setSaturate(Number(e.target.value))}
+                className="w-16 accent-cyan-400"
+              />
+              <span className="text-[#94A3B8]">Warmth</span>
+              <input
+                type="range"
+                min={0}
+                max={0.45}
+                step={0.05}
+                value={warmNight}
+                onChange={(e) => setWarmNight(Number(e.target.value))}
+                className="w-14 accent-amber-400"
+              />
+              <button
+                type="button"
+                onClick={() => {
+                  setBrightness(1);
+                  setContrast(1);
+                  setSaturate(1);
+                  setWarmNight(0);
+                }}
+                className="text-[11px] text-[#94A3B8] hover:text-white"
+              >
+                Reset
+              </button>
+            </div>
+          </div>
+
+          {/* Saved Bookmarks & Chapters Pills */}
+          {(bookmarks.length > 0 || chapters.length > 0) && (
+            <div className="flex flex-wrap items-center gap-2">
+              {chapters.map((ch) => (
+                <button
+                  key={`ch_${ch.index}`}
+                  type="button"
+                  onClick={() => jumpToSeconds(ch.startSec)}
+                  className="inline-flex items-center gap-1 rounded-md border border-[#1E293B] bg-[#121824] px-2.5 py-1 text-[11px] text-[#CBD5E1] hover:border-[#2563EB]"
+                >
+                  <ListChecks size={11} className="text-blue-400" />
+                  {ch.title} ({formatDuration(ch.startSec)})
+                </button>
+              ))}
+              {bookmarks.map((bm) => (
+                <div
+                  key={bm.id}
+                  className="inline-flex items-center gap-1.5 rounded-md border border-cyan-500/30 bg-cyan-950/25 px-2.5 py-1 text-[11px] text-cyan-200"
+                >
+                  <button type="button" onClick={() => jumpToSeconds(bm.positionSec)} className="hover:underline">
+                    {bm.label} · {formatDuration(bm.positionSec)}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      await deleteBookmark(bm.id);
+                      setBookmarks((prev) => prev.filter((x) => x.id !== bm.id));
+                    }}
+                    className="text-cyan-400/70 hover:text-rose-400"
+                  >
+                    <Trash2 size={11} />
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Video Clip / GIF / Screenshot Exporter */}
+      {showClipExporter && (
+        <div className="border-b border-[#1E293B] bg-[#0B0F18] px-5 py-3 space-y-2 text-xs">
+          <div className="flex flex-wrap items-center gap-3">
+            <span className="font-semibold text-[#EC4899]">Clip &amp; GIF Exporter</span>
+            <label className="flex items-center gap-1.5 text-[#94A3B8]">
+              Start (s):
+              <input
+                type="number"
+                min={0}
+                value={clipStartSec}
+                onChange={(e) => setClipStartSec(Math.max(0, Number(e.target.value)))}
+                className="h-8 w-20 rounded-lg border border-[#1E293B] bg-[#111622] px-2 font-mono-data text-white"
+              />
+            </label>
+            <label className="flex items-center gap-1.5 text-[#94A3B8]">
+              End (s):
+              <input
+                type="number"
+                min={clipStartSec + 1}
+                value={clipEndSec}
+                onChange={(e) => setClipEndSec(Number(e.target.value))}
+                className="h-8 w-20 rounded-lg border border-[#1E293B] bg-[#111622] px-2 font-mono-data text-white"
+              />
+            </label>
+            <select
+              value={clipFormat}
+              onChange={(e) => setClipFormat(e.target.value as 'mp4' | 'gif' | 'png')}
+              className="h-8 rounded-lg border border-[#1E293B] bg-[#111622] px-2.5 text-white"
+            >
+              <option value="mp4">MP4 Video Clip</option>
+              <option value="gif">Animated Reaction GIF</option>
+              <option value="png">PNG Frame Screenshot</option>
+            </select>
+            <label className="inline-flex items-center gap-1.5 text-[#CBD5E1]">
+              <input
+                type="checkbox"
+                checked={clipSaveToGallery}
+                onChange={(e) => setClipSaveToGallery(e.target.checked)}
+                className="accent-[#EC4899]"
+              />
+              Save to Gallery/Shorts Folder
+            </label>
+            <button
+              type="button"
+              disabled={clipExporting}
+              onClick={async () => {
+                setClipExporting(true);
+                setClipError(null);
+                try {
+                  const res = await exportMediaClip({
+                    mediaId: activeVideo.id,
+                    startSec: clipStartSec,
+                    endSec: clipEndSec,
+                    format: clipFormat,
+                    saveToGallery: clipSaveToGallery,
+                  });
+                  setClipResult({
+                    downloadUrl: res.downloadUrl,
+                    fileName: res.fileName,
+                    savedToGallery: res.savedToGallery,
+                  });
+                } catch (err) {
+                  setClipError(err instanceof Error ? err.message : 'Export failed');
+                } finally {
+                  setClipExporting(false);
+                }
+              }}
+              className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-[#EC4899] px-3.5 font-semibold text-white hover:bg-[#DB2777] disabled:opacity-50"
+            >
+              <Scissors size={12} />
+              {clipExporting ? 'Rendering...' : 'Export Clip'}
+            </button>
+          </div>
+          {clipError && <p className="text-red-300">{clipError}</p>}
+          {clipResult && (
+            <div className="flex flex-wrap items-center gap-3 text-emerald-300">
+              <span>
+                Exported {clipResult.fileName}
+                {clipResult.savedToGallery ? ' (also saved in Gallery)' : ''}
+              </span>
+              <a
+                href={clipResult.downloadUrl}
+                download={clipResult.fileName}
+                className="inline-flex items-center gap-1 rounded bg-emerald-500/20 px-2.5 py-1 font-semibold text-emerald-200 hover:bg-emerald-500/30"
+              >
+                <Download size={12} /> Download Now
+              </a>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Watch-Together Party Sync Bar */}
+      {showPartyPanel && onStartWatchParty && (
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#1E293B] bg-[#0B0F18] px-5 py-2.5">
+          {watchPartyRoom ? (
+            <>
+              <div className="flex flex-wrap items-center gap-3 text-xs">
+                <span className="font-mono-data rounded-lg border border-emerald-500/40 bg-emerald-950/30 px-2.5 py-1 font-bold text-emerald-300">
+                  Room Code: {watchPartyRoom.roomId}
+                </span>
+                <span className="text-[#CBD5E1]">
+                  Synced with {watchPartyRoom.participants.map((p) => p.name).join(', ') || watchPartyRoom.hostName}
+                </span>
+                {onSendWatchPartyReaction && (
+                  <div className="flex items-center gap-1">
+                    {['🔥', '😂', '😮', '❤️', '👏'].map((em) => (
+                      <button
+                        key={em}
+                        type="button"
+                        onClick={() => void onSendWatchPartyReaction(em)}
+                        className="rounded-md border border-[#1E293B] bg-[#111622] px-2 py-0.5 text-sm hover:border-[#38BDF8]"
+                      >
+                        {em}
+                      </button>
+                    ))}
+                  </div>
+                )}
+                {watchPartyError && <span className="text-amber-300">{watchPartyError}</span>}
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setShowPartyChat((v) => !v)}
+                  className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1 text-xs font-medium ${
+                    showPartyChat
+                      ? 'border-[#38BDF8] bg-[#38BDF8]/15 text-[#38BDF8]'
+                      : 'border-[#1E293B] bg-[#111622] text-[#CBD5E1]'
+                  }`}
+                >
+                  <MessageSquare size={12} />
+                  Party Chat ({watchPartyChat.length})
+                </button>
+                <button
+                  type="button"
+                  onClick={onLeaveWatchParty}
+                  className="rounded-lg border border-red-500/30 bg-red-950/30 px-3 py-1 text-xs text-red-200 hover:bg-red-950/50"
+                >
+                  Leave Watch Party
+                </button>
+              </div>
+            </>
+          ) : (
+            <div className="flex flex-wrap items-center gap-3">
+              <button
+                type="button"
+                onClick={() =>
+                  onStartWatchParty(
+                    activeVideo,
+                    videoRef.current?.currentTime || 0,
+                    Boolean(videoRef.current?.paused)
+                  )
+                }
+                className="rounded-lg bg-emerald-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-emerald-500"
+              >
+                Host Watch Party
+              </button>
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  onJoinWatchParty?.(joinCodeInput);
+                }}
+                className="flex items-center gap-2"
+              >
+                <input
+                  type="text"
+                  value={joinCodeInput}
+                  onChange={(e) => setJoinCodeInput(e.target.value.toUpperCase())}
+                  placeholder="Room Code (e.g. A4F29C)"
+                  className="h-8 w-44 rounded-lg border border-[#1E293B] bg-[#111622] px-2.5 font-mono-data text-xs text-[#F1F5F9]"
+                />
+                <button
+                  type="submit"
+                  className="h-8 rounded-lg border border-[#1E293B] bg-[#111622] px-3 text-xs font-medium text-[#F1F5F9] hover:border-[#2563EB]"
+                >
+                  Join
+                </button>
+              </form>
+              {watchPartyError && <span className="text-xs text-red-300">{watchPartyError}</span>}
+            </div>
+          )}
+        </div>
+      )}
+
+      {castNotice && (
+        <div className="border-b border-[#1E293B] bg-[#0B0F18] px-5 py-2 text-xs text-[#38BDF8]">
+          {castNotice}
+        </div>
+      )}
 
       {/* Inline Metadata Identify Bar */}
       {showIdentify && (
@@ -864,7 +1947,14 @@ export const VideoTheaterModal: React.FC<VideoTheaterModalProps> = ({
             </div>
           )}
 
-          <div className="relative flex w-full max-w-6xl items-center justify-center">
+          <div
+            className={`relative flex w-full max-w-6xl items-center justify-center rounded-xl transition-shadow duration-700 ${
+              localBiasGlow
+                ? 'ring-1 ring-[#38BDF8]/30 shadow-[0_0_110px_-10px_rgba(56,189,248,0.45)]'
+                : ''
+            }`}
+            onClick={handleVideoSurfaceTap}
+          >
             <video
               ref={videoRef}
               key={activeVideo.id}
@@ -873,6 +1963,9 @@ export const VideoTheaterModal: React.FC<VideoTheaterModalProps> = ({
               playsInline
               muted={muted}
               crossOrigin={activeTrackUrl ? 'anonymous' : undefined}
+              style={{
+                filter: `brightness(${brightness}) contrast(${contrast}) saturate(${saturate}) sepia(${warmNight})`,
+              }}
               onPlaying={() => {
                 playbackStartedRef.current = true;
                 clearStallTimer();
@@ -883,17 +1976,128 @@ export const VideoTheaterModal: React.FC<VideoTheaterModalProps> = ({
               onCanPlay={() => {
                 clearStallTimer();
               }}
+              onEnded={() => {
+                if (nextEpisode && !upNextCancelled) {
+                  onSelectVideo(nextEpisode);
+                }
+              }}
+              onPlay={() => {
+                if (watchPartyRoom && !isWatchPartyRemoteRef?.current) {
+                  onSyncWatchParty?.({ paused: false, positionSec: videoRef.current?.currentTime || 0 });
+                }
+              }}
+              onPause={() => {
+                if (watchPartyRoom && !isWatchPartyRemoteRef?.current) {
+                  onSyncWatchParty?.({ paused: true, positionSec: videoRef.current?.currentTime || 0 });
+                }
+              }}
+              onSeeked={() => {
+                if (watchPartyRoom && !isWatchPartyRemoteRef?.current) {
+                  onSyncWatchParty?.({ positionSec: videoRef.current?.currentTime || 0 });
+                }
+              }}
               onTimeUpdate={handleTimeUpdate}
               onError={handleVideoError}
               className="max-h-[75vh] w-full rounded-lg bg-black shadow-2xl"
             >
-              {activeTrackUrl && subtitlesEnabled && (
+              {activeTrackUrl && subtitlesEnabled && !customSubtitleOverlayActive && (
                 <track kind="subtitles" src={activeTrackUrl} default label="Subtitles" />
               )}
             </video>
 
+            {/* Watch Party Floating Emoji Reactions */}
+            {watchPartyReactions.length > 0 && (
+              <div className="pointer-events-none absolute right-6 bottom-16 z-30 flex flex-col items-end gap-1.5">
+                {watchPartyReactions.map((rx) => (
+                  <div
+                    key={rx.id}
+                    className="animate-bounce rounded-full border border-white/15 bg-black/75 px-3 py-1 text-sm shadow-lg backdrop-blur-md"
+                  >
+                    <span>{rx.emoji}</span>{' '}
+                    <span className="text-[10px] font-medium text-[#CBD5E1]">{rx.sender}</span>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {/* Double-tap Touch Seek Visual Ripple */}
+            {touchSeekFlash && (
+              <div
+                className={`pointer-events-none absolute top-1/2 -translate-y-1/2 rounded-full bg-black/70 px-5 py-3 text-sm font-bold text-white backdrop-blur-md ${
+                  touchSeekFlash === 'back' ? 'left-10' : 'right-10'
+                }`}
+              >
+                {touchSeekFlash === 'back' ? '« -10s' : '+10s »'}
+              </div>
+            )}
+
+            {/* Custom Styled / Shifted / Dual Subtitle Overlay */}
+            {customSubtitleOverlayActive && (() => {
+              const adjTime = currentTimeSec - subOffsetSec;
+              const pMatch = primaryCues.find((c) => adjTime >= c.startSec && adjTime <= c.endSec);
+              const sMatch = secondaryCues.find((c) => adjTime >= c.startSec && adjTime <= c.endSec);
+              if (!pMatch && !sMatch) return null;
+              return (
+                <div className="pointer-events-none absolute inset-x-8 bottom-16 z-10 flex flex-col items-center gap-1 text-center">
+                  {sMatch && (
+                    <span
+                      className="rounded px-2.5 py-1 text-cyan-200 whitespace-pre-line"
+                      style={{
+                        fontSize: `${Math.max(12, subFontSizePx - 3)}px`,
+                        backgroundColor: `rgba(0,0,0,${subBgOpacity})`,
+                      }}
+                    >
+                      {sMatch.text}
+                    </span>
+                  )}
+                  {pMatch && (
+                    <span
+                      className="rounded px-3 py-1 font-medium text-white whitespace-pre-line"
+                      style={{
+                        fontSize: `${subFontSizePx}px`,
+                        backgroundColor: `rgba(0,0,0,${subBgOpacity})`,
+                      }}
+                    >
+                      {pMatch.text}
+                    </span>
+                  )}
+                </div>
+              );
+            })()}
+
+            {/* Up Next 10s Binge Countdown Card */}
+            {upNextCountdown !== null && nextEpisode && (
+              <div className="absolute right-5 bottom-24 z-30 flex items-center gap-3 rounded-xl border border-[#2563EB]/60 bg-[#0B0F17]/95 p-3 shadow-2xl backdrop-blur-md">
+                <div>
+                  <p className="text-[10px] font-semibold uppercase tracking-wider text-cyan-400">
+                    Up Next in {upNextCountdown}s
+                  </p>
+                  <p className="max-w-[180px] truncate text-xs font-semibold text-white">
+                    {nextEpisode.title}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => onSelectVideo(nextEpisode)}
+                  className="rounded-lg bg-[#2563EB] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#3B82F6]"
+                >
+                  Play Now
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setUpNextCountdown(null);
+                    setUpNextCancelled(true);
+                  }}
+                  className="rounded-lg border border-[#1E293B] px-2 py-1.5 text-xs text-[#94A3B8] hover:text-white"
+                >
+                  Cancel
+                </button>
+              </div>
+            )}
+
             {/* Floating TV Skip Intro / Save Intro End / Next Episode */}
-            {(showSkipIntro || showSetIntroEnd || showNextEpisode) && (
+            {(showSkipIntro || showSetIntroEnd || showNextEpisode || chapters.some((c) => c.kind === 'intro' && currentTimeSec >= c.startSec && currentTimeSec < c.endSec)) && (
               <div className="pointer-events-none absolute right-5 bottom-14 z-20 flex flex-wrap items-center justify-end gap-2">
                 {showSetIntroEnd && (
                   <button
@@ -916,6 +2120,23 @@ export const VideoTheaterModal: React.FC<VideoTheaterModalProps> = ({
                   </button>
                 )}
 
+                {(() => {
+                  const activeCh = chapters.find(
+                    (c) => (c.kind === 'intro' || c.kind === 'recap' || c.kind === 'credits') && currentTimeSec >= c.startSec && currentTimeSec < c.endSec - 1
+                  );
+                  if (!activeCh || showSkipIntro) return null;
+                  return (
+                    <button
+                      type="button"
+                      onClick={() => jumpToSeconds(activeCh.endSec)}
+                      className="pointer-events-auto inline-flex items-center gap-2 rounded-lg border border-white/25 bg-white px-4 py-2 text-xs font-bold text-[#07090F] shadow-2xl"
+                    >
+                      <FastForward size={14} fill="currentColor" />
+                      Skip {activeCh.kind === 'credits' ? 'Credits' : activeCh.kind === 'recap' ? 'Recap' : 'Intro'}
+                    </button>
+                  );
+                })()}
+
                 {showNextEpisode && nextEpisode && (
                   <button
                     type="button"
@@ -930,37 +2151,143 @@ export const VideoTheaterModal: React.FC<VideoTheaterModalProps> = ({
             )}
           </div>
 
-          {/* Seek Bar for Transcoded Streams + Metadata Overview */}
-          {(isTranscoding && totalKnownDuration > 0) || activeVideo.description ? (
-            <div className="mt-3 flex w-full max-w-6xl flex-col gap-2 px-1">
-              {isTranscoding && totalKnownDuration > 0 && (
-                <div className="flex items-center gap-3">
-                  <span className="font-mono-data text-xs text-[#94A3B8]">
-                    {streamMode === 'remux' ? 'Remux' : 'Transcode'} Seek ·{' '}
-                    {formatDuration(seekOffsetSec)} / {formatDuration(totalKnownDuration)}
-                  </span>
-                  <input
-                    type="range"
-                    min={0}
-                    max={Math.floor(totalKnownDuration)}
-                    value={seekOffsetSec}
-                    onChange={(e) => {
-                      hlsFallbackMp4Ref.current = false;
-                      setSeekOffsetSec(Number(e.target.value));
-                    }}
-                    className="h-1 flex-1 cursor-pointer accent-[#38BDF8]"
-                    aria-label="Seek transcoded stream position"
+          {/* Seek Bar for Transcoded Streams, Sprite Hover Preview Scrubbing & Overview */}
+          <div className="mt-3 flex w-full max-w-6xl flex-col gap-2 px-1">
+            {totalKnownDuration > 0 && thumbCues.length > 0 && thumbSpriteUrl && (
+              <div
+                className="relative flex items-center gap-3"
+                onMouseLeave={() => setHoverScrubSec(null)}
+              >
+                <span className="font-mono-data text-[11px] text-[#94A3B8]">Storyboard Scrub</span>
+                <div
+                  className="relative h-2 flex-1 cursor-pointer rounded-full bg-[#1E293B]"
+                  onMouseMove={(e) => {
+                    const rect = e.currentTarget.getBoundingClientRect();
+                    const pct = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+                    setHoverScrubSec(pct * totalKnownDuration);
+                    setHoverScrubX(e.clientX - rect.left);
+                  }}
+                  onClick={(e) => {
+                    const rect = e.currentTarget.getBoundingClientRect();
+                    const pct = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+                    jumpToSeconds(pct * totalKnownDuration);
+                  }}
+                >
+                  <div
+                    className="h-full rounded-full bg-[#38BDF8]"
+                    style={{ width: `${Math.min(100, (currentTimeSec / totalKnownDuration) * 100)}%` }}
                   />
+                  {hoverScrubSec !== null && (() => {
+                    const cue =
+                      thumbCues.find((c) => hoverScrubSec >= c.startSec && hoverScrubSec <= c.endSec) ||
+                      thumbCues[thumbCues.length - 1];
+                    if (!cue) return null;
+                    return (
+                      <div
+                        className="pointer-events-none absolute bottom-5 z-30 -translate-x-1/2 overflow-hidden rounded-lg border border-white/25 bg-black shadow-2xl"
+                        style={{ left: `${hoverScrubX}px` }}
+                      >
+                        <div
+                          style={{
+                            width: `${cue.w}px`,
+                            height: `${cue.h}px`,
+                            backgroundImage: `url(${thumbSpriteUrl})`,
+                            backgroundPosition: `-${cue.x}px -${cue.y}px`,
+                          }}
+                        />
+                        <div className="bg-black/90 px-2 py-0.5 text-center font-mono-data text-[10px] text-white">
+                          {formatDuration(hoverScrubSec)}
+                        </div>
+                      </div>
+                    );
+                  })()}
                 </div>
-              )}
-              {activeVideo.description && (
-                <p className="line-clamp-2 text-xs text-[#94A3B8]">{activeVideo.description}</p>
-              )}
-            </div>
-          ) : null}
+              </div>
+            )}
+
+            {isTranscoding && totalKnownDuration > 0 && (
+              <div className="flex items-center gap-3">
+                <span className="font-mono-data text-xs text-[#94A3B8]">
+                  {streamMode === 'remux' ? 'Remux' : 'Transcode'} Seek ·{' '}
+                  {formatDuration(seekOffsetSec)} / {formatDuration(totalKnownDuration)}
+                </span>
+                <input
+                  type="range"
+                  min={0}
+                  max={Math.floor(totalKnownDuration)}
+                  value={seekOffsetSec}
+                  onChange={(e) => {
+                    hlsFallbackMp4Ref.current = false;
+                    setSeekOffsetSec(Number(e.target.value));
+                  }}
+                  className="h-1 flex-1 cursor-pointer accent-[#38BDF8]"
+                  aria-label="Seek transcoded stream position"
+                />
+              </div>
+            )}
+            {activeVideo.description && (
+              <p className="line-clamp-2 text-xs text-[#94A3B8]">{activeVideo.description}</p>
+            )}
+          </div>
         </div>
 
-        {activeGroup && activeGroup.items.length > 1 && (
+        {watchPartyRoom && showPartyChat && (
+          <aside className="flex w-full shrink-0 flex-col border-t border-[#1E293B] bg-[#0A0D14] lg:w-80 lg:border-t-0 lg:border-l">
+            <div className="flex items-center justify-between border-b border-[#1E293B] px-4 py-3">
+              <p className="font-display text-xs font-bold uppercase tracking-wider text-emerald-300">
+                Watch Party Chat ({watchPartyRoom.participants.length})
+              </p>
+              <button
+                type="button"
+                onClick={() => setShowPartyChat(false)}
+                className="text-[#94A3B8] hover:text-white"
+              >
+                <X size={14} />
+              </button>
+            </div>
+            <div className="flex-1 space-y-2 overflow-y-auto p-3 max-h-[300px] lg:max-h-none">
+              {watchPartyChat.length === 0 ? (
+                <p className="py-6 text-center text-xs text-[#64748B]">
+                  No messages yet. Say hello or react with emojis!
+                </p>
+              ) : (
+                watchPartyChat.map((m) => (
+                  <div key={m.id} className="rounded-lg border border-[#1E293B] bg-[#111622] px-2.5 py-1.5 text-xs">
+                    <span className="font-semibold text-[#38BDF8]">{m.sender}: </span>
+                    <span className="text-[#E2E8F0]">{m.text}</span>
+                  </div>
+                ))
+              )}
+            </div>
+            {onSendWatchPartyChat && (
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  if (!chatDraft.trim()) return;
+                  void onSendWatchPartyChat(chatDraft.trim());
+                  setChatDraft('');
+                }}
+                className="flex gap-1.5 border-t border-[#1E293B] p-2.5"
+              >
+                <input
+                  type="text"
+                  value={chatDraft}
+                  onChange={(e) => setChatDraft(e.target.value)}
+                  placeholder="Chat with Watch Party..."
+                  className="h-8 min-w-0 flex-1 rounded-lg border border-[#1E293B] bg-[#111622] px-2.5 text-xs text-white"
+                />
+                <button
+                  type="submit"
+                  className="flex h-8 w-8 items-center justify-center rounded-lg bg-emerald-600 text-white hover:bg-emerald-500"
+                >
+                  <Send size={13} />
+                </button>
+              </form>
+            )}
+          </aside>
+        )}
+
+        {activeGroup && activeGroup.items.length > 1 && !(watchPartyRoom && showPartyChat) && (
           <aside className="w-full shrink-0 overflow-y-auto border-t border-[#1E293B] bg-[#0A0D14] p-4 lg:w-80 lg:border-t-0 lg:border-l">
             <h3 className="font-display mb-3 text-sm font-semibold text-[#F1F5F9]">
               {activeGroup.folder}

@@ -1,12 +1,31 @@
-import React, { useMemo, useState } from 'react';
-import { CheckCircle2, DownloadCloud, AlertCircle, Send, Sparkles } from 'lucide-react';
-import { BridgeSettings, BridgeVerifyResponse } from '../types/omnigrid';
+import React, { useEffect, useMemo, useState } from 'react';
+import {
+  AlertCircle,
+  CalendarClock,
+  CheckCircle2,
+  DownloadCloud,
+  Play,
+  Plus,
+  RotateCcw,
+  Send,
+  Sparkles,
+  Trash2,
+} from 'lucide-react';
+import { BridgeSettings, BridgeVerifyResponse, GrabberSchedule } from '../types/omnigrid';
 import { grabMedia } from '../services/bridge';
+import {
+  createGrabberSchedule,
+  deleteGrabberSchedule,
+  fetchGrabberSchedules,
+  runGrabberScheduleNow,
+} from '../services/bridge-pro';
 import { isShortOrSocialVideoUrl } from '../utils/format';
 
 interface RemoteGrabViewProps {
   bridgeSettings: BridgeSettings;
   connectedServer: BridgeVerifyResponse | null;
+  initialUrl?: string;
+  onClearInitialUrl?: () => void;
   onGoToSettings: () => void;
   onRefreshCatalog: () => void;
 }
@@ -24,17 +43,39 @@ interface GrabHistoryItem {
 export const RemoteGrabView: React.FC<RemoteGrabViewProps> = ({
   bridgeSettings,
   connectedServer,
+  initialUrl,
+  onClearInitialUrl,
   onGoToSettings,
   onRefreshCatalog,
 }) => {
-  const [urlInput, setUrlInput] = useState('');
+  const [urlInput, setUrlInput] = useState(initialUrl || '');
   const [mode, setMode] = useState<'video' | 'audio'>('video');
+  const [formatPreset, setFormatPreset] = useState<'best-mp4' | 'audio-mp3' | 'shorts-vertical'>('best-mp4');
   const [destinationMode, setDestinationMode] = useState<'auto' | 'gallery' | 'youtube'>('auto');
   const [embedSubtitles, setEmbedSubtitles] = useState(true);
   const [sponsorBlock, setSponsorBlock] = useState(true);
   const [playlistMode, setPlaylistMode] = useState<'single' | 'playlist'>('single');
   const [submitting, setSubmitting] = useState(false);
   const [history, setHistory] = useState<GrabHistoryItem[]>([]);
+
+  // Scheduled Channel / Playlist Auto-Sync
+  const [schedules, setSchedules] = useState<GrabberSchedule[]>([]);
+  const [schedUrl, setSchedUrl] = useState('');
+  const [schedLabel, setSchedLabel] = useState('');
+  const [schedPreset, setSchedPreset] = useState<'best-mp4' | 'audio-mp3' | 'shorts-vertical'>('best-mp4');
+  const [schedHours, setSchedHours] = useState(24);
+  const [schedNotice, setSchedNotice] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (initialUrl) {
+      setUrlInput(initialUrl);
+      onClearInitialUrl?.();
+    }
+  }, [initialUrl, onClearInitialUrl]);
+
+  useEffect(() => {
+    fetchGrabberSchedules().then(setSchedules);
+  }, []);
 
   const parsedUrls = useMemo(
     () =>
@@ -213,20 +254,30 @@ export const RemoteGrabView: React.FC<RemoteGrabViewProps> = ({
 
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
             <div className="space-y-1.5">
-              <span className="block text-xs font-medium text-[#94A3B8]">Download Mode</span>
+              <span className="block text-xs font-medium text-[#94A3B8]">Format Preset</span>
               <div className="flex gap-1 rounded-lg border border-[#1E293B] bg-[#0A0D14] p-1">
-                {(['video', 'audio'] as const).map((m) => (
+                {(
+                  [
+                    { id: 'best-mp4', label: 'Best MP4', mode: 'video', dest: 'auto' },
+                    { id: 'audio-mp3', label: 'Audio MP3', mode: 'audio', dest: 'youtube' },
+                    { id: 'shorts-vertical', label: 'Shorts', mode: 'video', dest: 'gallery' },
+                  ] as const
+                ).map((p) => (
                   <button
-                    key={m}
+                    key={p.id}
                     type="button"
-                    onClick={() => setMode(m)}
-                    className={`flex-1 rounded-md py-1.5 text-xs font-medium capitalize transition-colors ${
-                      mode === m
+                    onClick={() => {
+                      setFormatPreset(p.id);
+                      setMode(p.mode);
+                      setDestinationMode(p.dest);
+                    }}
+                    className={`flex-1 rounded-md py-1.5 text-xs font-medium transition-colors ${
+                      formatPreset === p.id
                         ? 'bg-[#2563EB] text-white'
                         : 'text-[#94A3B8] hover:text-[#F1F5F9]'
                     }`}
                   >
-                    {m}
+                    {p.label}
                   </button>
                 ))}
               </div>
@@ -324,27 +375,167 @@ export const RemoteGrabView: React.FC<RemoteGrabViewProps> = ({
             {history.map((item) => (
               <div
                 key={item.id}
-                className="flex items-start gap-3 rounded-xl border border-[#1E293B] bg-[#111622] p-4"
+                className="flex items-start justify-between gap-3 rounded-xl border border-[#1E293B] bg-[#111622] p-4"
               >
-                {item.status === 'queued' ? (
-                  <CheckCircle2 size={18} className="mt-0.5 shrink-0 text-emerald-400" />
-                ) : (
-                  <AlertCircle size={18} className="mt-0.5 shrink-0 text-red-400" />
-                )}
-                <div className="min-w-0 flex-1 space-y-1">
-                  <p className="text-sm font-medium text-[#F1F5F9]">{item.message}</p>
-                  <p className="font-mono-data truncate text-xs text-[#94A3B8]">
-                    {item.mode.toUpperCase()} →{' '}
-                    {item.destination === 'gallery' ? 'GALLERY' : 'YOUTUBE'} · {item.urls[0]}
-                    {item.urls.length > 1 ? ` (+${item.urls.length - 1} more)` : ''} ·{' '}
-                    {item.timestamp}
-                  </p>
+                <div className="flex min-w-0 items-start gap-3">
+                  {item.status === 'queued' ? (
+                    <CheckCircle2 size={18} className="mt-0.5 shrink-0 text-emerald-400" />
+                  ) : (
+                    <AlertCircle size={18} className="mt-0.5 shrink-0 text-red-400" />
+                  )}
+                  <div className="min-w-0 flex-1 space-y-1">
+                    <p className="text-sm font-medium text-[#F1F5F9]">{item.message}</p>
+                    <p className="font-mono-data truncate text-xs text-[#94A3B8]">
+                      {item.mode.toUpperCase()} →{' '}
+                      {item.destination === 'gallery' ? 'GALLERY' : 'YOUTUBE'} · {item.urls[0]}
+                      {item.urls.length > 1 ? ` (+${item.urls.length - 1} more)` : ''} ·{' '}
+                      {item.timestamp}
+                    </p>
+                  </div>
                 </div>
+                {item.status === 'error' && (
+                  <button
+                    type="button"
+                    onClick={() => sendBatch(item.urls, item.destination)}
+                    className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-amber-500/35 bg-amber-950/30 px-2.5 py-1 text-xs font-medium text-amber-200 hover:bg-amber-900/40"
+                  >
+                    <RotateCcw size={12} />
+                    Retry
+                  </button>
+                )}
               </div>
             ))}
           </div>
         </div>
       )}
+
+      {/* Scheduled Channel / Playlist Auto-Sync */}
+      <div className="space-y-4 rounded-xl border border-[#1E293B] bg-[#111622] p-6">
+        <div className="flex items-center gap-2">
+          <CalendarClock size={18} className="text-cyan-400" />
+          <div>
+            <h2 className="font-display text-base font-semibold text-[#F1F5F9]">
+              Scheduled Channel & Playlist Auto-Sync
+            </h2>
+            <p className="text-xs text-[#94A3B8]">
+              Track recurring YouTube channels or playlists and sync new videos automatically.
+            </p>
+          </div>
+        </div>
+
+        <form
+          onSubmit={async (e) => {
+            e.preventDefault();
+            if (!schedUrl.trim()) return;
+            setSchedNotice(null);
+            try {
+              const list = await createGrabberSchedule({
+                url: schedUrl.trim(),
+                label: schedLabel.trim() || schedUrl.trim(),
+                preset: schedPreset,
+                targetLibrary: schedPreset === 'shorts-vertical' ? 'gallery' : schedPreset === 'audio-mp3' ? 'music' : 'youtube',
+                intervalHours: schedHours,
+              });
+              setSchedules(list);
+              setSchedUrl('');
+              setSchedLabel('');
+            } catch (err) {
+              setSchedNotice(err instanceof Error ? err.message : 'Failed to save schedule');
+            }
+          }}
+          className="grid grid-cols-1 gap-2.5 sm:grid-cols-12"
+        >
+          <input
+            type="url"
+            required
+            value={schedUrl}
+            onChange={(e) => setSchedUrl(e.target.value)}
+            placeholder="Channel or Playlist URL"
+            className="h-9 rounded-lg border border-[#1E293B] bg-[#0A0D14] px-3 text-xs text-[#F1F5F9] sm:col-span-4"
+          />
+          <input
+            type="text"
+            value={schedLabel}
+            onChange={(e) => setSchedLabel(e.target.value)}
+            placeholder="Label (optional)"
+            className="h-9 rounded-lg border border-[#1E293B] bg-[#0A0D14] px-3 text-xs text-[#F1F5F9] sm:col-span-2"
+          />
+          <select
+            aria-label="Schedule Format Preset"
+            value={schedPreset}
+            onChange={(e) => setSchedPreset(e.target.value as 'best-mp4' | 'audio-mp3' | 'shorts-vertical')}
+            className="h-9 rounded-lg border border-[#1E293B] bg-[#0A0D14] px-2 text-xs text-[#F1F5F9] sm:col-span-2"
+          >
+            <option value="best-mp4">Best MP4</option>
+            <option value="audio-mp3">Audio MP3</option>
+            <option value="shorts-vertical">Shorts</option>
+          </select>
+          <select
+            aria-label="Sync Interval"
+            value={schedHours}
+            onChange={(e) => setSchedHours(Number(e.target.value))}
+            className="h-9 rounded-lg border border-[#1E293B] bg-[#0A0D14] px-2 font-mono-data text-xs text-[#F1F5F9] sm:col-span-2"
+          >
+            <option value={6}>Every 6h</option>
+            <option value={12}>Every 12h</option>
+            <option value={24}>Every 24h</option>
+            <option value={168}>Weekly</option>
+          </select>
+          <button
+            type="submit"
+            className="inline-flex h-9 items-center justify-center gap-1 rounded-lg bg-[#2563EB] px-3 text-xs font-medium text-white hover:bg-[#3B82F6] sm:col-span-2"
+          >
+            <Plus size={13} /> Add
+          </button>
+        </form>
+
+        {schedNotice && <p className="text-xs text-cyan-300">{schedNotice}</p>}
+
+        {schedules.length > 0 && (
+          <div className="space-y-2">
+            {schedules.map((s) => (
+              <div
+                key={s.id}
+                className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[#1E293B] bg-[#0A0D14] px-3.5 py-2.5 text-xs"
+              >
+                <div className="min-w-0 flex-1">
+                  <p className="truncate font-medium text-[#F1F5F9]">{s.label}</p>
+                  <p className="font-mono-data truncate text-[11px] text-[#64748B]">
+                    {s.preset} · every {s.intervalHours}h {s.lastStatus ? `· ${s.lastStatus}` : ''}
+                  </p>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      try {
+                        const list = await runGrabberScheduleNow(s.id);
+                        setSchedules(list);
+                        setSchedNotice(`Triggered sync for ${s.label}`);
+                      } catch (err) {
+                        setSchedNotice(err instanceof Error ? err.message : 'Sync failed');
+                      }
+                    }}
+                    className="inline-flex items-center gap-1 rounded border border-[#1E293B] bg-[#121824] px-2.5 py-1 text-[11px] text-cyan-300 hover:border-cyan-500/40"
+                  >
+                    <Play size={11} /> Sync Now
+                  </button>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const list = await deleteGrabberSchedule(s.id);
+                      setSchedules(list);
+                    }}
+                    className="p-1 text-[#64748B] hover:text-rose-400"
+                  >
+                    <Trash2 size={13} />
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
     </div>
   );
 };

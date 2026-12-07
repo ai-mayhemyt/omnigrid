@@ -1,7 +1,10 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Activity,
   ArrowDown,
   ArrowUp,
+  ChevronLeft,
+  ChevronRight,
   Download,
   Edit3,
   Film,
@@ -18,8 +21,11 @@ import {
   Volume2,
   VolumeX,
   X,
+  ZoomIn,
+  ZoomOut,
 } from 'lucide-react';
-import { MediaItem } from '../types/omnigrid';
+import { MediaGallerySpecs, MediaItem } from '../types/omnigrid';
+import { fetchGallerySpecs } from '../services/bridge-mega';
 import { formatBytes } from '../utils/format';
 
 interface ShortsViewProps {
@@ -55,20 +61,73 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
 }) => {
   const [viewMode, setViewMode] = useState<'feed' | 'grid'>('feed');
   const [filterKind, setFilterKind] = useState<'all' | 'videos' | 'images'>('all');
+  const [aspectFilter, setAspectFilter] = useState<'all' | 'portrait' | 'landscape'>('all');
+  const [specsMap, setSpecsMap] = useState<Record<string, MediaGallerySpecs>>({});
+  const [inspectSpecsItem, setInspectSpecsItem] = useState<MediaItem | null>(null);
+  const [inspectLoading, setInspectLoading] = useState(false);
   const [activeIndex, setActiveIndex] = useState(0);
   const [muted, setMuted] = useState(false);
   const [pausedByTap, setPausedByTap] = useState(false);
   const [lightboxImage, setLightboxImage] = useState<MediaItem | null>(null);
+  const [lightboxZoom, setLightboxZoom] = useState(1);
+  const [slideshowActive, setSlideshowActive] = useState(false);
 
   const feedContainerRef = useRef<HTMLDivElement | null>(null);
   const slideRefs = useRef<Array<HTMLDivElement | null>>([]);
   const videoRefs = useRef<Array<HTMLVideoElement | null>>([]);
 
+  // Prefetch gallery EXIF / video specs when aspect filter is active
+  useEffect(() => {
+    if (aspectFilter === 'all') return;
+    const missing = items.filter((i) => !i.isLocal && !specsMap[i.id]).slice(0, 12);
+    if (missing.length === 0) return;
+    let cancelled = false;
+    void (async () => {
+      const updates: Record<string, MediaGallerySpecs> = {};
+      for (const it of missing) {
+        const sp = await fetchGallerySpecs(it.id);
+        if (cancelled) return;
+        if (sp) updates[it.id] = sp;
+      }
+      if (!cancelled && Object.keys(updates).length > 0) {
+        setSpecsMap((prev) => ({ ...prev, ...updates }));
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [aspectFilter, items, specsMap]);
+
+  const handleInspectSpecs = async (item: MediaItem) => {
+    setInspectSpecsItem(item);
+    if (!specsMap[item.id] && !item.isLocal) {
+      setInspectLoading(true);
+      try {
+        const sp = await fetchGallerySpecs(item.id);
+        if (sp) setSpecsMap((prev) => ({ ...prev, [item.id]: sp }));
+      } finally {
+        setInspectLoading(false);
+      }
+    }
+  };
+
   const filteredItems = useMemo(() => {
-    if (filterKind === 'videos') return items.filter((i) => i.mediaType !== 'image');
-    if (filterKind === 'images') return items.filter((i) => i.mediaType === 'image');
-    return items;
-  }, [items, filterKind]);
+    let base = items;
+    if (filterKind === 'videos') base = base.filter((i) => i.mediaType !== 'image');
+    else if (filterKind === 'images') base = base.filter((i) => i.mediaType === 'image');
+    if (aspectFilter === 'portrait') {
+      base = base.filter((i) => {
+        const sp = specsMap[i.id];
+        return sp ? sp.aspectCategory === 'portrait' : i.mediaType !== 'image';
+      });
+    } else if (aspectFilter === 'landscape') {
+      base = base.filter((i) => {
+        const sp = specsMap[i.id];
+        return sp ? sp.aspectCategory === 'landscape' : false;
+      });
+    }
+    return base;
+  }, [items, filterKind, aspectFilter, specsMap]);
 
   const videoCount = useMemo(() => items.filter((i) => i.mediaType !== 'image').length, [items]);
   const imageCount = useMemo(() => items.filter((i) => i.mediaType === 'image').length, [items]);
@@ -140,7 +199,35 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
   };
 
   useEffect(() => {
-    if (viewMode !== 'feed' || filteredItems.length === 0) return;
+    if (!lightboxImage) {
+      setSlideshowActive(false);
+      setLightboxZoom(1);
+      return;
+    }
+    const imageItems = filteredItems.filter((i) => i.mediaType === 'image');
+    const stepImage = (delta: 1 | -1) => {
+      if (imageItems.length <= 1) return;
+      const idx = imageItems.findIndex((i) => i.id === lightboxImage.id);
+      if (idx < 0) return;
+      const nextIdx = (idx + delta + imageItems.length) % imageItems.length;
+      setLightboxImage(imageItems[nextIdx]);
+      setLightboxZoom(1);
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setLightboxImage(null);
+      else if (e.key === 'ArrowRight') stepImage(1);
+      else if (e.key === 'ArrowLeft') stepImage(-1);
+    };
+    window.addEventListener('keydown', onKey);
+    const slideTimer = slideshowActive ? window.setInterval(() => stepImage(1), 4000) : null;
+    return () => {
+      window.removeEventListener('keydown', onKey);
+      if (slideTimer) window.clearInterval(slideTimer);
+    };
+  }, [lightboxImage, filteredItems, slideshowActive]);
+
+  useEffect(() => {
+    if (viewMode !== 'feed' || filteredItems.length === 0 || lightboxImage) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
       if (e.key === 'ArrowDown') {
@@ -227,6 +314,17 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
               </button>
             ))}
           </div>
+
+          <select
+            aria-label="Aspect Ratio Filter"
+            value={aspectFilter}
+            onChange={(e) => setAspectFilter(e.target.value as 'all' | 'portrait' | 'landscape')}
+            className="h-9 rounded-lg border border-[#1E293B] bg-[#111622] px-2.5 text-xs font-medium text-[#F1F5F9]"
+          >
+            <option value="all">All Aspects</option>
+            <option value="portrait">Portrait (9:16)</option>
+            <option value="landscape">Landscape (16:9)</option>
+          </select>
 
           {onRefresh && (
             <button
@@ -470,6 +568,16 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
                         <Info size={17} />
                       </button>
 
+                      <button
+                        type="button"
+                        onClick={() => void handleInspectSpecs(item)}
+                        aria-label="Video Specs and EXIF Inspector"
+                        title="Inspect EXIF / Codec Specs"
+                        className="flex h-11 w-11 items-center justify-center rounded-full border border-white/15 bg-black/60 text-white backdrop-blur-md hover:bg-[#EC4899]"
+                      >
+                        <Activity size={17} />
+                      </button>
+
                       {onEditMetadata && (
                         <button
                           type="button"
@@ -571,50 +679,205 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
         </div>
       )}
 
-      {/* Gallery Image Lightbox */}
-      {lightboxImage && (
-        <div
-          className="fixed inset-0 z-50 flex flex-col items-center justify-center bg-black/90 p-4 backdrop-blur-md"
-          role="dialog"
-          aria-modal="true"
-          aria-label={lightboxImage.title}
-        >
-          <div className="mb-3 flex w-full max-w-4xl items-center justify-between gap-4">
-            <div className="min-w-0">
-              <p className="truncate font-display text-base font-bold text-white">
-                {lightboxImage.title}
-              </p>
-              <p className="font-mono-data truncate text-xs text-[#94A3B8]">
-                {lightboxImage.relativePath} · {formatBytes(lightboxImage.sizeBytes)}
-              </p>
-            </div>
-            <div className="flex items-center gap-2 shrink-0">
-              {onEditMetadata && (
+      {/* Full Photo & Media Gallery Lightbox (Zoom, Slideshow, Prev/Next) */}
+      {lightboxImage && (() => {
+        const imageItems = filteredItems.filter((i) => i.mediaType === 'image');
+        const currentIdx = imageItems.findIndex((i) => i.id === lightboxImage.id);
+        const goRelative = (delta: 1 | -1) => {
+          if (imageItems.length <= 1 || currentIdx < 0) return;
+          const next = imageItems[(currentIdx + delta + imageItems.length) % imageItems.length];
+          setLightboxImage(next);
+          setLightboxZoom(1);
+        };
+        return (
+          <div
+            className="fixed inset-0 z-50 flex flex-col items-center justify-center bg-black/95 p-4 backdrop-blur-md"
+            role="dialog"
+            aria-modal="true"
+            aria-label={lightboxImage.title}
+          >
+            <div className="mb-3 flex w-full max-w-5xl flex-wrap items-center justify-between gap-4">
+              <div className="min-w-0">
+                <p className="truncate font-display text-base font-bold text-white">
+                  {lightboxImage.title}
+                  {imageItems.length > 1 && currentIdx >= 0
+                    ? ` (${currentIdx + 1}/${imageItems.length})`
+                    : ''}
+                </p>
+                <p className="font-mono-data truncate text-xs text-[#94A3B8]">
+                  {lightboxImage.relativePath} · {lightboxImage.extension.toUpperCase()} ·{' '}
+                  {formatBytes(lightboxImage.sizeBytes)}
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
                 <button
                   type="button"
-                  onClick={() => onEditMetadata(lightboxImage)}
+                  onClick={() => setLightboxZoom((z) => Math.max(1, Number((z - 0.5).toFixed(1))))}
+                  className="flex h-8 w-8 items-center justify-center rounded-lg border border-white/15 bg-[#111622] text-white"
+                  title="Zoom Out"
+                >
+                  <ZoomOut size={14} />
+                </button>
+                <span className="font-mono-data text-xs text-[#CBD5E1]">{lightboxZoom}x</span>
+                <button
+                  type="button"
+                  onClick={() => setLightboxZoom((z) => Math.min(3.5, Number((z + 0.5).toFixed(1))))}
+                  className="flex h-8 w-8 items-center justify-center rounded-lg border border-white/15 bg-[#111622] text-white"
+                  title="Zoom In"
+                >
+                  <ZoomIn size={14} />
+                </button>
+                {imageItems.length > 1 && (
+                  <button
+                    type="button"
+                    onClick={() => setSlideshowActive((s) => !s)}
+                    className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium ${
+                      slideshowActive
+                        ? 'border-[#EC4899] bg-[#EC4899]/20 text-pink-200'
+                        : 'border-white/15 bg-[#111622] text-white'
+                    }`}
+                  >
+                    {slideshowActive ? <Pause size={13} /> : <Play size={13} />}
+                    {slideshowActive ? 'Stop Slideshow' : 'Slideshow'}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => void handleInspectSpecs(lightboxImage)}
                   className="inline-flex items-center gap-1.5 rounded-lg border border-white/15 bg-[#111622] px-3 py-1.5 text-xs font-medium text-white hover:border-[#EC4899]"
                 >
-                  <Edit3 size={13} />
-                  Edit
+                  <Activity size={13} />
+                  Specs / EXIF
+                </button>
+                {onEditMetadata && (
+                  <button
+                    type="button"
+                    onClick={() => onEditMetadata(lightboxImage)}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-white/15 bg-[#111622] px-3 py-1.5 text-xs font-medium text-white hover:border-[#EC4899]"
+                  >
+                    <Edit3 size={13} />
+                    Edit
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setLightboxImage(null)}
+                  aria-label="Close Lightbox"
+                  className="flex h-9 w-9 items-center justify-center rounded-lg border border-white/15 bg-[#111622] text-white"
+                >
+                  <X size={16} />
+                </button>
+              </div>
+            </div>
+
+            <div className="relative flex w-full max-w-5xl flex-1 items-center justify-center overflow-auto">
+              {imageItems.length > 1 && (
+                <button
+                  type="button"
+                  onClick={() => goRelative(-1)}
+                  className="absolute left-3 z-10 flex h-11 w-11 items-center justify-center rounded-full border border-white/20 bg-black/70 text-white hover:bg-black"
+                >
+                  <ChevronLeft size={20} />
                 </button>
               )}
-              <button
-                type="button"
-                onClick={() => setLightboxImage(null)}
-                aria-label="Close Lightbox"
-                className="flex h-9 w-9 items-center justify-center rounded-lg border border-white/15 bg-[#111622] text-white"
-              >
-                <X size={16} />
-              </button>
+              <img
+                src={lightboxImage.streamUrl}
+                alt={lightboxImage.title}
+                referrerPolicy="no-referrer"
+                onClick={() => setLightboxZoom((z) => (z > 1 ? 1 : 2))}
+                style={{ transform: `scale(${lightboxZoom})` }}
+                className="max-h-[80vh] max-w-full cursor-zoom-in rounded-xl border border-[#1E293B] object-contain shadow-2xl transition-transform duration-200"
+              />
+              {imageItems.length > 1 && (
+                <button
+                  type="button"
+                  onClick={() => goRelative(1)}
+                  className="absolute right-3 z-10 flex h-11 w-11 items-center justify-center rounded-full border border-white/20 bg-black/70 text-white hover:bg-black"
+                >
+                  <ChevronRight size={20} />
+                </button>
+              )}
             </div>
           </div>
-          <img
-            src={lightboxImage.streamUrl}
-            alt={lightboxImage.title}
-            referrerPolicy="no-referrer"
-            className="max-h-[82vh] max-w-full rounded-xl border border-[#1E293B] object-contain shadow-2xl"
-          />
+        );
+      })()}
+
+      {/* EXIF & Codec Specs Inspector Modal */}
+      {inspectSpecsItem && (
+        <div
+          className="fixed inset-0 z-[60] flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Media Technical Specs Inspector"
+        >
+          <div className="w-full max-w-md rounded-2xl border border-[#1E293B] bg-[#0B0F17] p-5 space-y-4">
+            <div className="flex items-start justify-between gap-3">
+              <div className="min-w-0">
+                <p className="text-xs font-semibold uppercase tracking-wider text-[#EC4899]">
+                  EXIF &amp; Codec Inspector
+                </p>
+                <p className="truncate font-display text-base font-bold text-white">
+                  {inspectSpecsItem.title}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setInspectSpecsItem(null)}
+                className="flex h-8 w-8 items-center justify-center rounded-lg border border-[#1E293B] bg-[#111622] text-[#94A3B8] hover:text-white"
+              >
+                <X size={15} />
+              </button>
+            </div>
+
+            {inspectLoading ? (
+              <p className="py-6 text-center text-xs text-[#94A3B8]">Reading media container streams...</p>
+            ) : (() => {
+              const sp = specsMap[inspectSpecsItem.id];
+              if (!sp) {
+                return (
+                  <p className="rounded-xl border border-[#1E293B] bg-[#111622] p-4 text-xs text-[#94A3B8]">
+                    Deep ffprobe inspection is available for server library files. Basic info:{' '}
+                    {inspectSpecsItem.extension.toUpperCase()} · {formatBytes(inspectSpecsItem.sizeBytes)}.
+                  </p>
+                );
+              }
+              return (
+                <div className="grid grid-cols-2 gap-2.5 text-xs">
+                  <div className="rounded-xl border border-[#1E293B] bg-[#111622] p-3">
+                    <p className="text-[10px] uppercase text-[#64748B]">Dimensions</p>
+                    <p className="font-mono-data mt-0.5 text-sm font-semibold text-white">
+                      {sp.width && sp.height ? `${sp.width} × ${sp.height}` : 'Unknown'}
+                    </p>
+                  </div>
+                  <div className="rounded-xl border border-[#1E293B] bg-[#111622] p-3">
+                    <p className="text-[10px] uppercase text-[#64748B]">Orientation</p>
+                    <p className="font-mono-data mt-0.5 text-sm font-semibold capitalize text-white">
+                      {sp.aspectCategory}
+                    </p>
+                  </div>
+                  <div className="rounded-xl border border-[#1E293B] bg-[#111622] p-3">
+                    <p className="text-[10px] uppercase text-[#64748B]">Video / Audio Codec</p>
+                    <p className="font-mono-data mt-0.5 text-sm font-semibold text-white">
+                      {sp.videoCodec || 'Image'} {sp.audioCodec ? `/ ${sp.audioCodec}` : ''}
+                    </p>
+                  </div>
+                  <div className="rounded-xl border border-[#1E293B] bg-[#111622] p-3">
+                    <p className="text-[10px] uppercase text-[#64748B]">Frame Rate / Bitrate</p>
+                    <p className="font-mono-data mt-0.5 text-sm font-semibold text-white">
+                      {sp.fps ? `${sp.fps} fps` : 'Still'} · {sp.bitrateKbps ? `${sp.bitrateKbps} kbps` : '—'}
+                    </p>
+                  </div>
+                  <div className="col-span-2 rounded-xl border border-[#1E293B] bg-[#111622] p-3">
+                    <p className="text-[10px] uppercase text-[#64748B]">Size &amp; Captured / Modified</p>
+                    <p className="font-mono-data mt-0.5 text-xs text-[#E2E8F0]">
+                      {formatBytes(sp.sizeBytes)}
+                      {sp.durationSec ? ` · ${Math.round(sp.durationSec)}s` : ''} · {new Date(sp.modifiedAt).toLocaleString()}
+                    </p>
+                  </div>
+                </div>
+              );
+            })()}
+          </div>
         </div>
       )}
     </div>

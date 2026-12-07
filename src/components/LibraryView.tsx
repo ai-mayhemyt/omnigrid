@@ -1,11 +1,17 @@
 import React, { useEffect, useState } from 'react';
 import {
+  ArrowLeftRight,
+  BookMarked,
   BookOpen,
+  Check,
   ChevronLeft,
   ChevronRight,
+  Columns2,
+  Crop,
   Download,
   ExternalLink,
   FolderOpen,
+  HardDriveDownload,
   Headphones,
   Image as ImageIcon,
   List,
@@ -13,10 +19,16 @@ import {
   Pause,
   Play,
   Plus,
+  RefreshCw,
+  ScrollText,
   Search,
+  Sparkles,
+  Volume2,
+  VolumeX,
   X,
 } from 'lucide-react';
 import {
+  AniListMediaMatch,
   BridgeSettings,
   CbzPageEntry,
   EpubChapter,
@@ -28,7 +40,9 @@ import {
   buildCbzPageImageUrl,
   fetchCbzPages,
   fetchEpubChapters,
+  searchAniList,
 } from '../services/bridge';
+import { lookupDictionaryWord } from '../services/bridge-mega';
 import { formatBytes, formatDuration } from '../utils/format';
 import { parseLocalCbz, parseLocalEpub } from '../utils/localMedia';
 import { MediaArtwork } from './MediaArtwork';
@@ -48,9 +62,23 @@ interface LibraryViewProps {
   onOpenLocalFiles: () => void;
   externalOpenBook: MediaItem | null;
   onClearExternalOpenBook: () => void;
+  isOfflinePinned?: (id: string) => boolean;
+  offlineDownloadingIds?: Set<string>;
+  onToggleOffline?: (item: MediaItem) => void;
 }
 
-type ReaderTheme = 'obsidian' | 'sepia' | 'paper';
+type ReaderTheme = 'obsidian' | 'sepia' | 'paper' | 'oled';
+
+interface EpubNoteEntry {
+  id: string;
+  chapterIndex: number;
+  chapterTitle: string;
+  excerpt: string;
+  note: string;
+  createdAt: number;
+}
+
+const EPUB_NOTES_KEY = 'omnigrid_epub_notes_v1';
 
 export const LibraryView: React.FC<LibraryViewProps> = ({
   initialFilter = 'all',
@@ -67,6 +95,9 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
   onOpenLocalFiles,
   externalOpenBook,
   onClearExternalOpenBook,
+  isOfflinePinned,
+  offlineDownloadingIds,
+  onToggleOffline,
 }) => {
   const [filter, setFilter] = useState<'all' | 'ebooks' | 'comics' | 'audiobooks'>(initialFilter);
   const [search, setSearch] = useState('');
@@ -83,8 +114,21 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
   const [epubError, setEpubError] = useState<string | null>(null);
   const [epubTheme, setEpubTheme] = useState<ReaderTheme>('obsidian');
   const [epubFontSize, setEpubFontSize] = useState(17);
+  const [epubLineHeight, setEpubLineHeight] = useState<1.55 | 1.75 | 2.0>(1.75);
+  const [epubWidth, setEpubWidth] = useState<'narrow' | 'normal' | 'wide'>('normal');
   const [epubSerif, setEpubSerif] = useState(true);
   const [showToc, setShowToc] = useState(true);
+  const [showNotesPanel, setShowNotesPanel] = useState(false);
+  const [noteInput, setNoteInput] = useState('');
+  const [selectedHighlightExcerpt, setSelectedHighlightExcerpt] = useState('');
+  const [epubNotesMap, setEpubNotesMap] = useState<Record<string, EpubNoteEntry[]>>(() => {
+    try {
+      const raw = localStorage.getItem(EPUB_NOTES_KEY);
+      return raw ? (JSON.parse(raw) as Record<string, EpubNoteEntry[]>) : {};
+    } catch {
+      return {};
+    }
+  });
 
   const [activeCbz, setActiveCbz] = useState<MediaItem | null>(null);
   const [cbzPages, setCbzPages] = useState<CbzPageEntry[]>([]);
@@ -92,6 +136,31 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
   const [cbzLoading, setCbzLoading] = useState(false);
   const [cbzError, setCbzError] = useState<string | null>(null);
   const [cbzFitMode, setCbzFitMode] = useState<'height' | 'width'>('height');
+  const [cbzRtl, setCbzRtl] = useState(false);
+  const [cbzDoublePage, setCbzDoublePage] = useState(false);
+  const [cbzWebtoonMode, setCbzWebtoonMode] = useState(false);
+  const [cbzAutoTrim, setCbzAutoTrim] = useState(false);
+  const [showAniListDrawer, setShowAniListDrawer] = useState(false);
+  const [anilistQuery, setAnilistQuery] = useState('');
+  const [anilistMatches, setAnilistMatches] = useState<AniListMediaMatch[]>([]);
+  const [searchingAniList, setSearchingAniList] = useState(false);
+  const [selectedAniList, setSelectedAniList] = useState<AniListMediaMatch | null>(null);
+
+  // EPUB Read-Aloud (TTS) & Dictionary Lookup state
+  const [ttsPlaying, setTtsPlaying] = useState(false);
+  const [ttsBlockIdx, setTtsBlockIdx] = useState<number | null>(null);
+  const [ttsRate, setTtsRate] = useState(1.0);
+  const [ttsVoices, setTtsVoices] = useState<SpeechSynthesisVoice[]>([]);
+  const [ttsVoiceUri, setTtsVoiceUri] = useState('');
+  const [showDictDrawer, setShowDictDrawer] = useState(false);
+  const [dictQuery, setDictQuery] = useState('');
+  const [dictLoading, setDictLoading] = useState(false);
+  const [dictError, setDictError] = useState<string | null>(null);
+  const [dictResult, setDictResult] = useState<{
+    word: string;
+    phonetic: string;
+    meanings: Array<{ partOfSpeech: string; definitions: Array<{ definition?: string; example?: string }> }>;
+  } | null>(null);
 
   const [activePdf, setActivePdf] = useState<MediaItem | null>(null);
 
@@ -152,7 +221,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
     }
   }, [externalOpenBook]);
 
-  // Persist EPUB chapter progress
+  // Persist EPUB chapter progress & load speech voices
   useEffect(() => {
     if (!activeEpub || epubChapters.length === 0) return;
     onSaveReadingProgress({
@@ -162,7 +231,88 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
     });
   }, [activeEpub?.id, epubChapterIdx, epubChapters.length]);
 
-  // Persist CBZ page progress & bind keyboard arrows
+  useEffect(() => {
+    if (typeof window === 'undefined' || !('speechSynthesis' in window)) return;
+    const loadVoices = () => {
+      const list = window.speechSynthesis.getVoices();
+      if (list.length > 0) {
+        setTtsVoices(list);
+        if (!ttsVoiceUri) {
+          const eng = list.find((v) => v.lang.startsWith('en')) || list[0];
+          if (eng) setTtsVoiceUri(eng.voiceURI);
+        }
+      }
+    };
+    loadVoices();
+    window.speechSynthesis.onvoiceschanged = loadVoices;
+    return () => {
+      window.speechSynthesis.cancel();
+    };
+  }, []);
+
+  const stopTts = () => {
+    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+      window.speechSynthesis.cancel();
+    }
+    setTtsPlaying(false);
+    setTtsBlockIdx(null);
+  };
+
+  const speakChapterBlock = (idx: number, rateOverride?: number) => {
+    if (typeof window === 'undefined' || !('speechSynthesis' in window)) return;
+    const blocks = currentChapter?.blocks || [];
+    if (idx < 0 || idx >= blocks.length) {
+      stopTts();
+      return;
+    }
+    window.speechSynthesis.cancel();
+    const utterance = new SpeechSynthesisUtterance(blocks[idx].text);
+    utterance.rate = rateOverride ?? ttsRate;
+    const chosenVoice = ttsVoices.find((v) => v.voiceURI === ttsVoiceUri);
+    if (chosenVoice) utterance.voice = chosenVoice;
+    utterance.onend = () => {
+      speakChapterBlock(idx + 1, rateOverride ?? ttsRate);
+    };
+    utterance.onerror = () => {
+      setTtsPlaying(false);
+    };
+    setTtsBlockIdx(idx);
+    setTtsPlaying(true);
+    window.speechSynthesis.speak(utterance);
+  };
+
+  const handleLookupWord = async (raw: string) => {
+    const clean = raw.replace(/[^a-zA-Z'-]/g, '').trim().toLowerCase();
+    if (!clean) return;
+    setDictQuery(clean);
+    setShowDictDrawer(true);
+    setDictLoading(true);
+    setDictError(null);
+    try {
+      const res = await lookupDictionaryWord(clean);
+      setDictResult(res);
+    } catch (err) {
+      setDictResult(null);
+      setDictError(err instanceof Error ? err.message : 'Definition unavailable.');
+    } finally {
+      setDictLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    stopTts();
+  }, [activeEpub?.id, epubChapterIdx]);
+
+  const cbzStep = cbzDoublePage ? 2 : 1;
+
+  const advanceCbz = (dir: 1 | -1) => {
+    setCbzPageIdx((p) => {
+      const next = p + dir * cbzStep;
+      return Math.min(Math.max(0, cbzPages.length - 1), Math.max(0, next));
+    });
+  };
+
+  // Persist CBZ page progress & bind keyboard arrows (respecting RTL manga reading order)
   useEffect(() => {
     if (!activeCbz) return;
     if (cbzPages.length > 0) {
@@ -173,14 +323,22 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
       });
     }
     const onKeyDown = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement)?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA') return;
       if (e.key === 'Escape') {
         setActiveCbz(null);
-      } else if (e.key === 'ArrowRight' || e.key === 'PageDown' || e.key === ' ') {
+      } else if (e.key === 'ArrowRight') {
         e.preventDefault();
-        setCbzPageIdx((p) => Math.min(Math.max(0, cbzPages.length - 1), p + 1));
-      } else if (e.key === 'ArrowLeft' || e.key === 'PageUp') {
+        advanceCbz(cbzRtl ? -1 : 1);
+      } else if (e.key === 'ArrowLeft') {
         e.preventDefault();
-        setCbzPageIdx((p) => Math.max(0, p - 1));
+        advanceCbz(cbzRtl ? 1 : -1);
+      } else if (e.key === 'PageDown' || e.key === ' ') {
+        e.preventDefault();
+        advanceCbz(1);
+      } else if (e.key === 'PageUp') {
+        e.preventDefault();
+        advanceCbz(-1);
       } else if (e.key === 'Home') {
         e.preventDefault();
         setCbzPageIdx(0);
@@ -191,7 +349,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [activeCbz, cbzPageIdx, cbzPages.length]);
+  }, [activeCbz, cbzPageIdx, cbzPages.length, cbzRtl, cbzDoublePage]);
 
   const combined = [...books, ...audiobooks].filter((item) => {
     const ext = item.extension.toLowerCase().replace('.', '');
@@ -213,14 +371,66 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
 
   const currentChapter = epubChapters[epubChapterIdx];
   const currentCbzEntry = cbzPages[cbzPageIdx];
+  const nextCbzEntry = cbzDoublePage && cbzPageIdx + 1 < cbzPages.length ? cbzPages[cbzPageIdx + 1] : null;
   const currentCbzSrc = activeCbz
     ? currentCbzEntry?.objectUrl || buildCbzPageImageUrl(bridgeSettings, activeCbz, cbzPageIdx)
     : '';
+  const nextCbzSrc =
+    activeCbz && nextCbzEntry
+      ? nextCbzEntry.objectUrl || buildCbzPageImageUrl(bridgeSettings, activeCbz, cbzPageIdx + 1)
+      : '';
 
   const themeClasses: Record<ReaderTheme, string> = {
     obsidian: 'bg-[#0A0D14] text-[#E2E8F0]',
     sepia: 'bg-[#F4ECD8] text-[#3B2F21]',
     paper: 'bg-[#FFFFFF] text-[#111827]',
+    oled: 'bg-black text-[#E5E7EB]',
+  };
+
+  const widthClasses: Record<'narrow' | 'normal' | 'wide', string> = {
+    narrow: 'max-w-xl',
+    normal: 'max-w-2xl',
+    wide: 'max-w-4xl',
+  };
+
+  const activeBookNotes = activeEpub ? epubNotesMap[activeEpub.id] || [] : [];
+
+  const saveEpubNote = (excerpt: string, note: string) => {
+    if (!activeEpub || (!excerpt.trim() && !note.trim())) return;
+    const entry: EpubNoteEntry = {
+      id: `note_${Date.now()}`,
+      chapterIndex: epubChapterIdx,
+      chapterTitle: currentChapter?.title || `Chapter ${epubChapterIdx + 1}`,
+      excerpt: excerpt.trim().slice(0, 220),
+      note: note.trim(),
+      createdAt: Date.now(),
+    };
+    const next = {
+      ...epubNotesMap,
+      [activeEpub.id]: [entry, ...(epubNotesMap[activeEpub.id] || [])],
+    };
+    setEpubNotesMap(next);
+    try {
+      localStorage.setItem(EPUB_NOTES_KEY, JSON.stringify(next));
+    } catch {
+      // ignore storage errors
+    }
+    setNoteInput('');
+    setSelectedHighlightExcerpt('');
+  };
+
+  const deleteEpubNote = (noteId: string) => {
+    if (!activeEpub) return;
+    const next = {
+      ...epubNotesMap,
+      [activeEpub.id]: (epubNotesMap[activeEpub.id] || []).filter((n) => n.id !== noteId),
+    };
+    setEpubNotesMap(next);
+    try {
+      localStorage.setItem(EPUB_NOTES_KEY, JSON.stringify(next));
+    } catch {
+      // ignore
+    }
   };
 
   return (
@@ -311,80 +521,110 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                 ? Math.min(100, Math.round((audioProg.positionSec / audioProg.durationSec) * 100))
                 : 0;
 
+            const pinned = isOfflinePinned?.(item.id) || false;
+            const pinning = offlineDownloadingIds?.has(item.id) || false;
+
             return (
-              <button
-                key={item.id}
-                type="button"
-                onClick={() => {
-                  if (isAudio) {
-                    if (isCurrentAudio) onTogglePlay();
-                    else onPlayAudiobook(item);
-                  } else {
-                    openBookItem(item);
-                  }
-                }}
-                className="group flex flex-col text-left"
-              >
-                <div
-                  className={`relative w-full overflow-hidden rounded-xl border bg-[#111622] transition-transform duration-200 group-hover:-translate-y-1 ${
-                    isCurrentAudio ? 'border-[#8B5CF6]' : 'border-[#1E293B]'
-                  }`}
-                >
-                  <MediaArtwork
-                    src={item.artworkUrl}
-                    alt={item.title}
-                    kind={isAudio ? 'audiobook' : 'book'}
-                    aspectClass={isAudio ? 'aspect-square' : 'aspect-[3/4]'}
-                    className="transition-transform duration-300 group-hover:scale-[1.03]"
-                  />
-                  <div
-                    className={`absolute right-3 bottom-3 flex h-10 w-10 items-center justify-center rounded-full bg-[#8B5CF6] text-white shadow-xl transition-all ${
-                      isCurrentAudio
-                        ? 'translate-y-0 opacity-100'
-                        : 'translate-y-2 opacity-0 group-hover:translate-y-0 group-hover:opacity-100'
+              <div key={item.id} className="group relative flex flex-col text-left">
+                {onToggleOffline && !item.isLocal && (
+                  <button
+                    type="button"
+                    disabled={pinning}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onToggleOffline(item);
+                    }}
+                    title={pinned ? 'Pinned Offline (Click to Remove)' : 'Save Offline in Browser'}
+                    aria-label={pinned ? `Remove ${item.title} from Offline Cache` : `Save ${item.title} Offline`}
+                    className={`absolute top-2.5 right-2.5 z-10 flex h-7 w-7 items-center justify-center rounded-full border backdrop-blur-md transition-colors ${
+                      pinned
+                        ? 'border-emerald-400/50 bg-emerald-500/80 text-white'
+                        : 'border-white/15 bg-black/60 text-[#CBD5E1] opacity-0 group-hover:opacity-100 hover:text-white'
                     }`}
                   >
-                    {isAudio ? (
-                      isCurrentAudio && isPlaying ? (
-                        <Pause size={16} fill="currentColor" />
-                      ) : (
-                        <Play size={16} fill="currentColor" />
-                      )
+                    {pinning ? (
+                      <RefreshCw size={12} className="animate-spin" />
+                    ) : pinned ? (
+                      <Check size={12} />
                     ) : (
-                      <BookOpen size={16} />
+                      <HardDriveDownload size={12} />
+                    )}
+                  </button>
+                )}
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (isAudio) {
+                      if (isCurrentAudio) onTogglePlay();
+                      else onPlayAudiobook(item);
+                    } else {
+                      openBookItem(item);
+                    }
+                  }}
+                  className="flex flex-col text-left"
+                >
+                  <div
+                    className={`relative w-full overflow-hidden rounded-xl border bg-[#111622] transition-transform duration-200 group-hover:-translate-y-1 ${
+                      isCurrentAudio ? 'border-[#8B5CF6]' : 'border-[#1E293B]'
+                    }`}
+                  >
+                    <MediaArtwork
+                      src={item.artworkUrl}
+                      alt={item.title}
+                      kind={isAudio ? 'audiobook' : 'book'}
+                      aspectClass={isAudio ? 'aspect-square' : 'aspect-[3/4]'}
+                      className="transition-transform duration-300 group-hover:scale-[1.03]"
+                    />
+                    <div
+                      className={`absolute right-3 bottom-3 flex h-10 w-10 items-center justify-center rounded-full bg-[#8B5CF6] text-white shadow-xl transition-all ${
+                        isCurrentAudio
+                          ? 'translate-y-0 opacity-100'
+                          : 'translate-y-2 opacity-0 group-hover:translate-y-0 group-hover:opacity-100'
+                      }`}
+                    >
+                      {isAudio ? (
+                        isCurrentAudio && isPlaying ? (
+                          <Pause size={16} fill="currentColor" />
+                        ) : (
+                          <Play size={16} fill="currentColor" />
+                        )
+                      ) : (
+                        <BookOpen size={16} />
+                      )}
+                    </div>
+                    {audioPct > 0 && (
+                      <div className="absolute right-0 bottom-0 left-0 h-1 bg-black/60">
+                        <div className="h-full bg-[#8B5CF6]" style={{ width: `${audioPct}%` }} />
+                      </div>
                     )}
                   </div>
-                  {audioPct > 0 && (
-                    <div className="absolute right-0 bottom-0 left-0 h-1 bg-black/60">
-                      <div className="h-full bg-[#8B5CF6]" style={{ width: `${audioPct}%` }} />
-                    </div>
-                  )}
-                </div>
 
-                <div className="mt-2.5 space-y-0.5">
-                  <p className="line-clamp-2 text-sm font-semibold text-[#F1F5F9] group-hover:text-white">
-                    {item.title}
-                  </p>
-                  <p className="font-mono-data truncate text-xs text-[#94A3B8]">
-                    {item.extension.replace('.', '').toUpperCase()} · {formatBytes(item.sizeBytes)}
-                  </p>
-                  {audioProg && audioProg.positionSec > 5 && (
-                    <p className="font-mono-data truncate text-xs text-[#8B5CF6]">
-                      Resume {formatDuration(audioProg.positionSec)}
+                  <div className="mt-2.5 space-y-0.5">
+                    <p className="line-clamp-2 text-sm font-semibold text-[#F1F5F9] group-hover:text-white">
+                      {item.title}
                     </p>
-                  )}
-                  {readProg?.chapterIndex !== undefined && (
-                    <p className="font-mono-data truncate text-xs text-[#8B5CF6]">
-                      Chapter {readProg.chapterIndex + 1}
+                    <p className="font-mono-data truncate text-xs text-[#94A3B8]">
+                      {item.extension.replace('.', '').toUpperCase()} · {formatBytes(item.sizeBytes)}
                     </p>
-                  )}
-                  {readProg?.pageIndex !== undefined && (
-                    <p className="font-mono-data truncate text-xs text-[#8B5CF6]">
-                      Page {readProg.pageIndex + 1}
-                    </p>
-                  )}
-                </div>
-              </button>
+                    {audioProg && audioProg.positionSec > 5 && (
+                      <p className="font-mono-data truncate text-xs text-[#8B5CF6]">
+                        Resume {formatDuration(audioProg.positionSec)}
+                      </p>
+                    )}
+                    {readProg?.chapterIndex !== undefined && (
+                      <p className="font-mono-data truncate text-xs text-[#8B5CF6]">
+                        Chapter {readProg.chapterIndex + 1}
+                      </p>
+                    )}
+                    {readProg?.pageIndex !== undefined && (
+                      <p className="font-mono-data truncate text-xs text-[#8B5CF6]">
+                        Page {readProg.pageIndex + 1}
+                      </p>
+                    )}
+                  </div>
+                </button>
+              </div>
             );
           })}
         </div>
@@ -423,7 +663,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
 
             <div className="flex flex-wrap items-center gap-2">
               <div className="flex items-center gap-1 rounded-lg border border-[#1E293B] bg-[#111622] p-0.5">
-                {(['obsidian', 'sepia', 'paper'] as const).map((theme) => (
+                {(['obsidian', 'oled', 'sepia', 'paper'] as const).map((theme) => (
                   <button
                     key={theme}
                     type="button"
@@ -434,7 +674,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                         : 'text-[#94A3B8] hover:text-[#F1F5F9]'
                     }`}
                   >
-                    {theme}
+                    {theme === 'oled' ? 'OLED' : theme}
                   </button>
                 ))}
               </div>
@@ -446,6 +686,28 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
               >
                 {epubSerif ? 'Serif' : 'Sans'}
               </button>
+
+              <select
+                aria-label="Line Height"
+                value={epubLineHeight}
+                onChange={(e) => setEpubLineHeight(Number(e.target.value) as 1.55 | 1.75 | 2.0)}
+                className="h-7 rounded-lg border border-[#1E293B] bg-[#111622] px-2 text-xs text-[#F1F5F9]"
+              >
+                <option value={1.55}>Compact Line</option>
+                <option value={1.75}>Balanced Line</option>
+                <option value={2.0}>Relaxed Line</option>
+              </select>
+
+              <select
+                aria-label="Column Margin"
+                value={epubWidth}
+                onChange={(e) => setEpubWidth(e.target.value as 'narrow' | 'normal' | 'wide')}
+                className="h-7 rounded-lg border border-[#1E293B] bg-[#111622] px-2 text-xs text-[#F1F5F9]"
+              >
+                <option value="narrow">Narrow</option>
+                <option value="normal">Standard</option>
+                <option value="wide">Wide</option>
+              </select>
 
               <div className="flex items-center gap-1 rounded-lg border border-[#1E293B] bg-[#111622] px-1.5 py-1">
                 <button
@@ -471,7 +733,76 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
 
               <button
                 type="button"
-                onClick={() => setActiveEpub(null)}
+                onClick={() => {
+                  if (ttsPlaying) {
+                    stopTts();
+                  } else {
+                    speakChapterBlock(ttsBlockIdx ?? 0);
+                  }
+                }}
+                className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-xs font-medium ${
+                  ttsPlaying
+                    ? 'border-emerald-400 bg-emerald-500/20 text-emerald-200'
+                    : 'border-[#1E293B] bg-[#111622] text-[#CBD5E1] hover:text-white'
+                }`}
+                title="Read chapter aloud using Text-to-Speech"
+              >
+                {ttsPlaying ? <VolumeX size={13} /> : <Volume2 size={13} />}
+                {ttsPlaying ? 'Stop Read' : 'Read Aloud'}
+              </button>
+
+              {ttsVoices.length > 0 && (
+                <select
+                  aria-label="Read Aloud Rate"
+                  value={ttsRate}
+                  onChange={(e) => {
+                    const next = Number(e.target.value);
+                    setTtsRate(next);
+                    if (ttsPlaying && ttsBlockIdx !== null) {
+                      speakChapterBlock(ttsBlockIdx, next);
+                    }
+                  }}
+                  className="h-7 rounded-lg border border-[#1E293B] bg-[#111622] px-1.5 text-xs text-[#F1F5F9]"
+                >
+                  <option value={0.85}>0.85x</option>
+                  <option value={1}>1.0x</option>
+                  <option value={1.25}>1.25x</option>
+                  <option value={1.5}>1.5x</option>
+                </select>
+              )}
+
+              <button
+                type="button"
+                onClick={() => setShowDictDrawer((v) => !v)}
+                className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-xs font-medium ${
+                  showDictDrawer
+                    ? 'border-[#38BDF8] bg-[#38BDF8]/20 text-[#38BDF8]'
+                    : 'border-[#1E293B] bg-[#111622] text-[#CBD5E1] hover:text-white'
+                }`}
+                title="Select a word in the text or search the dictionary"
+              >
+                <BookMarked size={13} />
+                Define
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setShowNotesPanel((v) => !v)}
+                className={`rounded-lg border px-2.5 py-1 text-xs font-medium ${
+                  showNotesPanel
+                    ? 'border-[#8B5CF6] bg-[#8B5CF6]/20 text-white'
+                    : 'border-[#1E293B] bg-[#111622] text-[#CBD5E1]'
+                }`}
+              >
+                Highlights ({activeBookNotes.length})
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  stopTts();
+                  setActiveEpub(null);
+                }}
                 aria-label="Close EPUB Reader"
                 className="flex h-8 w-8 items-center justify-center rounded-lg border border-[#1E293B] bg-[#111622] text-[#94A3B8] hover:text-white"
               >
@@ -517,29 +848,39 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                 </div>
               ) : currentChapter ? (
                 <article
-                  className={`mx-auto max-w-2xl space-y-5 leading-relaxed ${
+                  onMouseUp={() => {
+                    const sel = window.getSelection()?.toString().trim() || '';
+                    if (sel && !sel.includes(' ') && sel.length >= 2 && sel.length <= 32) {
+                      void handleLookupWord(sel);
+                    }
+                  }}
+                  className={`mx-auto ${widthClasses[epubWidth]} space-y-5 ${
                     epubSerif ? 'font-serif-reader' : ''
                   }`}
-                  style={{ fontSize: `${epubFontSize}px` }}
+                  style={{ fontSize: `${epubFontSize}px`, lineHeight: epubLineHeight }}
                 >
                   {currentChapter.blocks.map((block, idx) => {
+                    const isHighlighted = activeBookNotes.some(
+                      (n) => n.chapterIndex === epubChapterIdx && n.excerpt && block.text.includes(n.excerpt)
+                    );
+                    const isSpoken = ttsBlockIdx === idx && ttsPlaying;
                     if (block.tag === 'h1') {
                       return (
-                        <h1 key={idx} className="font-display text-2xl font-bold pt-2">
+                        <h1 key={idx} className={`font-display text-2xl font-bold pt-2 ${isSpoken ? 'rounded bg-emerald-500/15 px-2' : ''}`}>
                           {block.text}
                         </h1>
                       );
                     }
                     if (block.tag === 'h2') {
                       return (
-                        <h2 key={idx} className="font-display text-xl font-semibold pt-2">
+                        <h2 key={idx} className={`font-display text-xl font-semibold pt-2 ${isSpoken ? 'rounded bg-emerald-500/15 px-2' : ''}`}>
                           {block.text}
                         </h2>
                       );
                     }
                     if (block.tag === 'h3') {
                       return (
-                        <h3 key={idx} className="font-display text-lg font-semibold pt-1">
+                        <h3 key={idx} className={`font-display text-lg font-semibold pt-1 ${isSpoken ? 'rounded bg-emerald-500/15 px-2' : ''}`}>
                           {block.text}
                         </h3>
                       );
@@ -548,7 +889,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                       return (
                         <blockquote
                           key={idx}
-                          className="rounded-lg border border-current/15 bg-current/5 p-4 italic opacity-90"
+                          className={`rounded-lg border border-current/15 bg-current/5 p-4 italic opacity-90 ${isSpoken ? 'ring-1 ring-emerald-400' : ''}`}
                         >
                           {block.text}
                         </blockquote>
@@ -556,12 +897,28 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                     }
                     if (block.tag === 'li') {
                       return (
-                        <p key={idx} className="pl-5">
+                        <p key={idx} className={`pl-5 ${isSpoken ? 'rounded bg-emerald-500/15' : ''}`}>
                           • {block.text}
                         </p>
                       );
                     }
-                    return <p key={idx}>{block.text}</p>;
+                    return (
+                      <p
+                        key={idx}
+                        onClick={() => {
+                          const sel = window.getSelection()?.toString().trim() || '';
+                          if (sel && !sel.includes(' ')) return;
+                          setSelectedHighlightExcerpt(block.text.slice(0, 180));
+                          setShowNotesPanel(true);
+                        }}
+                        title="Click paragraph to highlight/note, or highlight any single word to define"
+                        className={`cursor-pointer rounded px-1.5 py-0.5 transition-colors hover:bg-[#8B5CF6]/10 ${
+                          isHighlighted ? 'border-l-2 border-[#8B5CF6] bg-[#8B5CF6]/15 pl-3' : ''
+                        } ${isSpoken ? 'ring-1 ring-emerald-400/70 bg-emerald-500/15' : ''}`}
+                      >
+                        {block.text}
+                      </p>
+                    );
                   })}
 
                   <div className="flex items-center justify-between border-t border-current/15 pt-8">
@@ -593,11 +950,145 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                 </div>
               )}
             </div>
+
+            {showDictDrawer && (
+              <aside className="flex w-72 shrink-0 flex-col border-l border-[#1E293B] bg-[#07090F] p-3">
+                <div className="mb-2 flex items-center justify-between">
+                  <p className="text-xs font-semibold text-[#38BDF8]">Dictionary Lookup</p>
+                  <button
+                    type="button"
+                    onClick={() => setShowDictDrawer(false)}
+                    className="text-[#94A3B8] hover:text-white"
+                  >
+                    <X size={13} />
+                  </button>
+                </div>
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    void handleLookupWord(dictQuery);
+                  }}
+                  className="flex gap-1.5 pb-3 border-b border-[#1E293B]"
+                >
+                  <input
+                    type="text"
+                    value={dictQuery}
+                    onChange={(e) => setDictQuery(e.target.value)}
+                    placeholder="Type or select a word..."
+                    className="h-8 min-w-0 flex-1 rounded-lg border border-[#1E293B] bg-[#111622] px-2.5 text-xs text-white"
+                  />
+                  <button
+                    type="submit"
+                    disabled={dictLoading}
+                    className="h-8 rounded-lg bg-[#38BDF8] px-2.5 text-xs font-semibold text-[#07090F]"
+                  >
+                    {dictLoading ? '...' : 'Go'}
+                  </button>
+                </form>
+                <div className="mt-3 flex-1 overflow-y-auto space-y-2 text-xs">
+                  {dictError && (
+                    <p className="rounded-lg border border-red-500/30 bg-red-950/30 p-2 text-red-200">{dictError}</p>
+                  )}
+                  {dictResult ? (
+                    <div className="space-y-2">
+                      <div>
+                        <p className="font-display text-base font-bold text-white">{dictResult.word}</p>
+                        {dictResult.phonetic && (
+                          <p className="font-mono-data text-[11px] text-[#38BDF8]">{dictResult.phonetic}</p>
+                        )}
+                      </div>
+                      {dictResult.meanings.map((m, i) => (
+                        <div key={i} className="rounded-lg border border-[#1E293B] bg-[#111622] p-2.5 space-y-1">
+                          <p className="text-[10px] font-semibold uppercase tracking-wider text-[#A78BFA]">
+                            {m.partOfSpeech}
+                          </p>
+                          {m.definitions.slice(0, 3).map((d, j) => (
+                            <div key={j} className="text-[11px] text-[#E2E8F0]">
+                              <p>• {d.definition}</p>
+                              {d.example && (
+                                <p className="mt-0.5 italic text-[#94A3B8]">&ldquo;{d.example}&rdquo;</p>
+                              )}
+                            </div>
+                          ))}
+                        </div>
+                      ))}
+                    </div>
+                  ) : !dictLoading && !dictError ? (
+                    <p className="text-[11px] text-[#64748B]">
+                      Highlight any single word while reading to look up its phonetic &amp; definition instantly.
+                    </p>
+                  ) : null}
+                </div>
+              </aside>
+            )}
+
+            {showNotesPanel && (
+              <aside className="flex w-72 shrink-0 flex-col border-l border-[#1E293B] bg-[#07090F] p-3">
+                <p className="mb-2 text-xs font-semibold text-[#F1F5F9]">Highlights &amp; Notes</p>
+                <div className="space-y-2 border-b border-[#1E293B] pb-3">
+                  <textarea
+                    rows={2}
+                    value={selectedHighlightExcerpt}
+                    onChange={(e) => setSelectedHighlightExcerpt(e.target.value)}
+                    placeholder="Click any paragraph or paste excerpt..."
+                    className="w-full rounded-lg border border-[#1E293B] bg-[#111622] p-2 text-[11px] text-[#E2E8F0]"
+                  />
+                  <input
+                    type="text"
+                    value={noteInput}
+                    onChange={(e) => setNoteInput(e.target.value)}
+                    placeholder="Add reading note..."
+                    className="h-8 w-full rounded-lg border border-[#1E293B] bg-[#111622] px-2.5 text-xs text-[#F1F5F9]"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => saveEpubNote(selectedHighlightExcerpt, noteInput)}
+                    className="w-full rounded-lg bg-[#8B5CF6] py-1.5 text-xs font-semibold text-white hover:bg-[#7C3AED]"
+                  >
+                    Save Highlight
+                  </button>
+                </div>
+                <div className="mt-3 flex-1 space-y-2 overflow-y-auto">
+                  {activeBookNotes.length === 0 ? (
+                    <p className="text-[11px] text-[#64748B]">
+                      Click any paragraph in the book to highlight it and attach a note.
+                    </p>
+                  ) : (
+                    activeBookNotes.map((entry) => (
+                      <div key={entry.id} className="rounded-lg border border-[#1E293B] bg-[#111622] p-2.5 text-xs">
+                        <div className="flex items-center justify-between gap-2">
+                          <button
+                            type="button"
+                            onClick={() => setEpubChapterIdx(entry.chapterIndex)}
+                            className="truncate font-mono-data text-[10px] text-[#A78BFA] hover:underline"
+                          >
+                            {entry.chapterTitle}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => deleteEpubNote(entry.id)}
+                            className="text-[10px] text-[#64748B] hover:text-rose-400"
+                          >
+                            Delete
+                          </button>
+                        </div>
+                        {entry.excerpt && (
+                          <p className="mt-1 border-l-2 border-[#8B5CF6] pl-2 text-[11px] italic text-[#CBD5E1]">
+                            &ldquo;{entry.excerpt}&rdquo;
+                          </p>
+                        )}
+                        {entry.note && <p className="mt-1 text-[11px] text-[#F1F5F9]">{entry.note}</p>}
+                      </div>
+                    ))
+                  )}
+                </div>
+              </aside>
+            )}
           </div>
         </div>
       )}
 
-      {/* CBZ Comic Viewer Modal */}
+      {/* CBZ Comic / Manga Viewer Modal */}
       {activeCbz && (
         <div
           className="fixed inset-0 z-50 flex flex-col bg-[#07090F]"
@@ -605,30 +1096,112 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
           aria-modal="true"
           aria-label={`Comic Viewer: ${activeCbz.title}`}
         >
-          <div className="flex items-center justify-between gap-4 border-b border-[#1E293B] bg-[#0A0D14] px-4 py-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#1E293B] bg-[#0A0D14] px-4 py-2.5">
             <div className="min-w-0">
               <p className="truncate font-display text-sm font-semibold text-[#F1F5F9]">
                 {activeCbz.title}
               </p>
               <p className="font-mono-data text-xs text-[#94A3B8]">
                 {cbzPages.length > 0
-                  ? `Page ${cbzPageIdx + 1} of ${cbzPages.length} · Use Arrow keys`
+                  ? `Page ${cbzPageIdx + 1}${nextCbzSrc ? `–${cbzPageIdx + 2}` : ''} of ${cbzPages.length} · ${cbzRtl ? 'Manga RTL' : 'Western LTR'}`
                   : 'CBZ Viewer'}
               </p>
             </div>
 
-            <div className="flex items-center gap-2 shrink-0">
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => setCbzRtl((r) => !r)}
+                className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs font-medium whitespace-nowrap shrink-0 ${
+                  cbzRtl
+                    ? 'border-[#8B5CF6] bg-[#8B5CF6]/20 text-white'
+                    : 'border-[#1E293B] bg-[#111622] text-[#CBD5E1]'
+                }`}
+              >
+                <ArrowLeftRight size={13} />
+                {cbzRtl ? 'RTL (Manga)' : 'LTR (Comic)'}
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setCbzWebtoonMode((w) => {
+                    const next = !w;
+                    if (next) setCbzDoublePage(false);
+                    return next;
+                  });
+                }}
+                className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs font-medium whitespace-nowrap shrink-0 ${
+                  cbzWebtoonMode
+                    ? 'border-[#8B5CF6] bg-[#8B5CF6]/20 text-white'
+                    : 'border-[#1E293B] bg-[#111622] text-[#CBD5E1]'
+                }`}
+              >
+                <ScrollText size={13} />
+                {cbzWebtoonMode ? 'Webtoon Strip' : 'Paged'}
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setCbzDoublePage((d) => !d)}
+                disabled={cbzWebtoonMode}
+                className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs font-medium whitespace-nowrap shrink-0 disabled:opacity-40 ${
+                  cbzDoublePage
+                    ? 'border-[#8B5CF6] bg-[#8B5CF6]/20 text-white'
+                    : 'border-[#1E293B] bg-[#111622] text-[#CBD5E1]'
+                }`}
+              >
+                <Columns2 size={13} />
+                {cbzDoublePage ? '2-Page Spread' : 'Single Page'}
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setCbzAutoTrim((t) => !t)}
+                className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs font-medium whitespace-nowrap shrink-0 ${
+                  cbzAutoTrim
+                    ? 'border-[#8B5CF6] bg-[#8B5CF6]/20 text-white'
+                    : 'border-[#1E293B] bg-[#111622] text-[#CBD5E1]'
+                }`}
+                title="Crop white/black scanner borders"
+              >
+                <Crop size={13} />
+                Auto-Trim
+              </button>
+
               <button
                 type="button"
                 onClick={() => setCbzFitMode((m) => (m === 'height' ? 'width' : 'height'))}
-                className="rounded-lg border border-[#1E293B] bg-[#111622] px-3 py-1.5 text-xs font-medium text-[#F1F5F9] whitespace-nowrap shrink-0"
+                className="rounded-lg border border-[#1E293B] bg-[#111622] px-2.5 py-1.5 text-xs font-medium text-[#F1F5F9] whitespace-nowrap shrink-0"
               >
                 Fit: {cbzFitMode === 'height' ? 'Height' : 'Width'}
               </button>
 
               <button
                 type="button"
-                onClick={() => setActiveCbz(null)}
+                onClick={() => {
+                  const next = !showAniListDrawer;
+                  setShowAniListDrawer(next);
+                  if (next && !anilistQuery) {
+                    setAnilistQuery(activeCbz.title);
+                  }
+                }}
+                className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs font-medium whitespace-nowrap shrink-0 ${
+                  showAniListDrawer
+                    ? 'border-[#38BDF8] bg-[#38BDF8]/15 text-[#38BDF8]'
+                    : 'border-[#1E293B] bg-[#111622] text-[#CBD5E1]'
+                }`}
+              >
+                <Sparkles size={13} />
+                AniList
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setActiveCbz(null);
+                  setShowAniListDrawer(false);
+                }}
                 aria-label="Close Comic Viewer"
                 className="flex h-8 w-8 items-center justify-center rounded-lg border border-[#1E293B] bg-[#111622] text-[#94A3B8] hover:text-white"
               >
@@ -637,29 +1210,175 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
             </div>
           </div>
 
-          <div className="relative flex min-h-0 flex-1 items-center justify-center overflow-auto bg-[#05070B] p-4">
-            {cbzLoading ? (
-              <p className="text-sm text-[#94A3B8]">Unpacking comic archive...</p>
-            ) : cbzError ? (
-              <div className="max-w-md rounded-xl border border-red-500/30 bg-red-950/30 p-5 text-sm text-red-200">
-                {cbzError}
-              </div>
-            ) : currentCbzSrc ? (
-              <img
-                src={currentCbzSrc}
-                alt={`Page ${cbzPageIdx + 1}`}
-                referrerPolicy="no-referrer"
-                className={
-                  cbzFitMode === 'height'
-                    ? 'max-h-full w-auto rounded shadow-2xl'
-                    : 'h-auto w-full max-w-4xl rounded shadow-2xl'
-                }
-              />
-            ) : (
-              <div className="flex flex-col items-center gap-2 text-[#94A3B8]">
-                <ImageIcon size={28} />
-                <p className="text-sm">No pages found in this CBZ archive.</p>
-              </div>
+          <div className="relative flex min-h-0 flex-1 overflow-hidden">
+            <div
+              className={`relative flex min-h-0 flex-1 overflow-auto bg-[#05070B] p-4 ${
+                cbzWebtoonMode ? 'flex-col items-center justify-start' : 'items-center justify-center'
+              }`}
+            >
+              {cbzLoading ? (
+                <p className="text-sm text-[#94A3B8]">Unpacking comic archive...</p>
+              ) : cbzError ? (
+                <div className="max-w-md rounded-xl border border-red-500/30 bg-red-950/30 p-5 text-sm text-red-200">
+                  {cbzError}
+                </div>
+              ) : cbzWebtoonMode && cbzPages.length > 0 ? (
+                <div className="mx-auto flex w-full max-w-3xl flex-col items-center gap-1">
+                  {cbzPages.map((pg, idx) => {
+                    const src = pg.objectUrl || buildCbzPageImageUrl(bridgeSettings, activeCbz, idx);
+                    return (
+                      <div key={idx} className={`w-full ${cbzAutoTrim ? 'overflow-hidden rounded' : ''}`}>
+                        <img
+                          src={src}
+                          alt={`Webtoon Page ${idx + 1}`}
+                          referrerPolicy="no-referrer"
+                          loading="lazy"
+                          onClick={() => setCbzPageIdx(idx)}
+                          className={`w-full h-auto block ${cbzAutoTrim ? 'scale-[1.06]' : ''}`}
+                        />
+                      </div>
+                    );
+                  })}
+                </div>
+              ) : currentCbzSrc ? (
+                <div
+                  className={`flex items-center justify-center gap-2 ${
+                    cbzRtl && nextCbzSrc ? 'flex-row-reverse' : 'flex-row'
+                  }`}
+                >
+                  <div className={cbzAutoTrim ? 'overflow-hidden rounded shadow-2xl' : ''}>
+                    <img
+                      src={currentCbzSrc}
+                      alt={`Page ${cbzPageIdx + 1}`}
+                      referrerPolicy="no-referrer"
+                      className={`${
+                        cbzFitMode === 'height'
+                          ? nextCbzSrc
+                            ? 'max-h-[84vh] max-w-[48vw] w-auto rounded shadow-2xl'
+                            : 'max-h-[86vh] w-auto rounded shadow-2xl'
+                          : 'h-auto w-full max-w-4xl rounded shadow-2xl'
+                      } ${cbzAutoTrim ? 'scale-[1.06] transition-transform' : ''}`}
+                    />
+                  </div>
+                  {nextCbzSrc && (
+                    <div className={cbzAutoTrim ? 'overflow-hidden rounded shadow-2xl' : ''}>
+                      <img
+                        src={nextCbzSrc}
+                        alt={`Page ${cbzPageIdx + 2}`}
+                        referrerPolicy="no-referrer"
+                        className={`${
+                          cbzFitMode === 'height'
+                            ? 'max-h-[84vh] max-w-[48vw] w-auto rounded shadow-2xl'
+                            : 'h-auto w-full max-w-4xl rounded shadow-2xl'
+                        } ${cbzAutoTrim ? 'scale-[1.06] transition-transform' : ''}`}
+                      />
+                    </div>
+                  )}
+                </div>
+              ) : (
+                <div className="flex flex-col items-center gap-2 text-[#94A3B8]">
+                  <ImageIcon size={28} />
+                  <p className="text-sm">No pages found in this CBZ archive.</p>
+                </div>
+              )}
+            </div>
+
+            {showAniListDrawer && (
+              <aside className="w-80 shrink-0 overflow-y-auto border-l border-[#1E293B] bg-[#0A0D14] p-4 space-y-3">
+                <div className="flex items-center justify-between">
+                  <p className="font-display text-xs font-semibold uppercase tracking-wide text-[#38BDF8]">
+                    AniList Manga Sync
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => setShowAniListDrawer(false)}
+                    className="text-[#94A3B8] hover:text-white"
+                  >
+                    <X size={14} />
+                  </button>
+                </div>
+
+                <form
+                  onSubmit={async (e) => {
+                    e.preventDefault();
+                    if (!anilistQuery.trim()) return;
+                    setSearchingAniList(true);
+                    try {
+                      const matches = await searchAniList(anilistQuery.trim(), 'MANGA');
+                      setAnilistMatches(matches);
+                      if (matches[0]) setSelectedAniList(matches[0]);
+                    } finally {
+                      setSearchingAniList(false);
+                    }
+                  }}
+                  className="flex gap-1.5"
+                >
+                  <input
+                    type="text"
+                    value={anilistQuery}
+                    onChange={(e) => setAnilistQuery(e.target.value)}
+                    placeholder="Manga title..."
+                    className="h-8 min-w-0 flex-1 rounded-lg border border-[#1E293B] bg-[#111622] px-2.5 text-xs text-white"
+                  />
+                  <button
+                    type="submit"
+                    disabled={searchingAniList}
+                    className="h-8 rounded-lg bg-[#2563EB] px-2.5 text-xs font-medium text-white disabled:opacity-50"
+                  >
+                    {searchingAniList ? '...' : 'Find'}
+                  </button>
+                </form>
+
+                {selectedAniList && (
+                  <div className="space-y-2 rounded-xl border border-[#1E293B] bg-[#111622] p-3 text-xs">
+                    {selectedAniList.coverImage && (
+                      <img
+                        src={selectedAniList.coverImage}
+                        alt={selectedAniList.title}
+                        className="h-36 w-full rounded-lg object-cover"
+                      />
+                    )}
+                    <p className="font-semibold text-white">{selectedAniList.title}</p>
+                    {selectedAniList.nativeTitle && (
+                      <p className="text-[11px] text-[#94A3B8]">{selectedAniList.nativeTitle}</p>
+                    )}
+                    <p className="font-mono-data text-[11px] text-[#94A3B8]">
+                      {[
+                        selectedAniList.year ? String(selectedAniList.year) : null,
+                        selectedAniList.chapters ? `${selectedAniList.chapters} ch` : null,
+                        selectedAniList.averageScore ? `★ ${selectedAniList.averageScore}%` : null,
+                      ]
+                        .filter(Boolean)
+                        .join(' · ')}
+                    </p>
+                    {selectedAniList.description && (
+                      <p className="line-clamp-4 text-[11px] leading-relaxed text-[#CBD5E1]">
+                        {selectedAniList.description}
+                      </p>
+                    )}
+                  </div>
+                )}
+
+                <div className="space-y-1.5">
+                  {anilistMatches.map((m) => (
+                    <button
+                      key={m.id}
+                      type="button"
+                      onClick={() => setSelectedAniList(m)}
+                      className={`w-full rounded-lg border p-2 text-left text-xs transition-colors ${
+                        selectedAniList?.id === m.id
+                          ? 'border-[#38BDF8] bg-[#38BDF8]/10 text-white'
+                          : 'border-[#1E293B] bg-[#111622] text-[#CBD5E1] hover:border-[#334155]'
+                      }`}
+                    >
+                      <p className="truncate font-medium">{m.title}</p>
+                      <p className="font-mono-data text-[10px] text-[#94A3B8]">
+                        {m.type} {m.chapters ? `· ${m.chapters} chapters` : ''}
+                      </p>
+                    </button>
+                  ))}
+                </div>
+              </aside>
             )}
           </div>
 
@@ -667,12 +1386,12 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
             <div className="flex items-center justify-between gap-4 border-t border-[#1E293B] bg-[#0A0D14] px-4 py-2.5">
               <button
                 type="button"
-                disabled={cbzPageIdx <= 0}
-                onClick={() => setCbzPageIdx((p) => Math.max(0, p - 1))}
+                disabled={cbzRtl ? cbzPageIdx >= cbzPages.length - 1 : cbzPageIdx <= 0}
+                onClick={() => advanceCbz(cbzRtl ? 1 : -1)}
                 className="inline-flex items-center gap-1 rounded-lg border border-[#1E293B] bg-[#111622] px-3 py-1.5 text-xs font-medium text-[#F1F5F9] disabled:opacity-40"
               >
                 <ChevronLeft size={14} />
-                Prev
+                {cbzRtl ? 'Next' : 'Prev'}
               </button>
 
               <input
@@ -687,11 +1406,11 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
 
               <button
                 type="button"
-                disabled={cbzPageIdx >= cbzPages.length - 1}
-                onClick={() => setCbzPageIdx((p) => Math.min(cbzPages.length - 1, p + 1))}
+                disabled={cbzRtl ? cbzPageIdx <= 0 : cbzPageIdx >= cbzPages.length - 1}
+                onClick={() => advanceCbz(cbzRtl ? -1 : 1)}
                 className="inline-flex items-center gap-1 rounded-lg border border-[#1E293B] bg-[#111622] px-3 py-1.5 text-xs font-medium text-[#F1F5F9] disabled:opacity-40"
               >
-                Next
+                {cbzRtl ? 'Prev' : 'Next'}
                 <ChevronRight size={14} />
               </button>
             </div>

@@ -1,7 +1,9 @@
 import React, { useEffect, useState } from 'react';
-import { Check, Edit3, Image as ImageIcon, RefreshCw, Trash2, Upload, X } from 'lucide-react';
-import { MediaItem, ServerCatalogResponse } from '../types/omnigrid';
+import { Check, Disc3, Download, Edit3, FileText, Image as ImageIcon, RefreshCw, Search, Trash2, Upload, X } from 'lucide-react';
+import { MediaItem, MetadataCandidate, ServerCatalogResponse } from '../types/omnigrid';
 import { editItemMetadata } from '../services/bridge';
+import { fetchMetadataCandidates } from '../services/bridge-pro';
+import { exportMetadataNfo, importMetadataNfo, writeMusicId3Tags } from '../services/bridge-mega';
 
 interface MetadataEditorModalProps {
   item: MediaItem | null;
@@ -49,6 +51,11 @@ export const MetadataEditorModal: React.FC<MetadataEditorModalProps> = ({
 
   const [isSaving, setIsSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [sidecarMsg, setSidecarMsg] = useState<string | null>(null);
+  const [nfoBusy, setNfoBusy] = useState(false);
+  const [id3Busy, setId3Busy] = useState(false);
+  const [candidates, setCandidates] = useState<MetadataCandidate[]>([]);
+  const [loadingCandidates, setLoadingCandidates] = useState(false);
 
   useEffect(() => {
     if (!item) return;
@@ -430,6 +437,66 @@ export const MetadataEditorModal: React.FC<MetadataEditorModalProps> = ({
             </div>
           </div>
 
+          {/* Interactive Poster & Metadata Candidate Picker */}
+          <div className="space-y-3 rounded-xl border border-[#1E293B] bg-[#0A0D14] p-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <p className="font-display text-xs font-semibold uppercase tracking-wide text-[#94A3B8]">
+                Auto-Lookup &amp; Interactive Poster Picker
+              </p>
+              <button
+                type="button"
+                disabled={loadingCandidates}
+                onClick={async () => {
+                  setLoadingCandidates(true);
+                  const res = await fetchMetadataCandidates(title || item.title, item.kind);
+                  setCandidates(res);
+                  setLoadingCandidates(false);
+                }}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-[#1E293B] px-3 py-1.5 text-xs font-medium text-[#F1F5F9] hover:bg-[#2563EB]"
+              >
+                <Search size={12} />
+                {loadingCandidates ? 'Searching...' : 'Find Matches & Posters'}
+              </button>
+            </div>
+            {candidates.length > 0 && (
+              <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3">
+                {candidates.map((cand, idx) => (
+                  <button
+                    key={`${cand.source}_${idx}`}
+                    type="button"
+                    onClick={() => {
+                      if (cand.title) setTitle(cand.title);
+                      if (cand.artist) setArtist(cand.artist);
+                      if (cand.album) setAlbum(cand.album);
+                      if (cand.year) setYear(cand.year);
+                      if (cand.overview) setOverview(cand.overview);
+                      if (cand.genres?.length) setGenresText(cand.genres.join(', '));
+                      if (cand.posterUrl) setPosterUrl(cand.posterUrl);
+                      if (cand.backdropUrl) setBackdropUrl(cand.backdropUrl);
+                    }}
+                    className="flex items-center gap-2 rounded-lg border border-[#1E293B] bg-[#111622] p-2 text-left hover:border-[#2563EB]"
+                  >
+                    {cand.posterUrl && (
+                      <img
+                        src={cand.posterUrl}
+                        alt=""
+                        className="h-12 w-9 shrink-0 rounded object-cover"
+                      />
+                    )}
+                    <div className="min-w-0">
+                      <p className="truncate text-[11px] font-semibold text-[#F1F5F9]">
+                        {cand.title}
+                      </p>
+                      <p className="truncate text-[10px] text-[#64748B]">
+                        {cand.source} {cand.year ? `· ${cand.year}` : ''}
+                      </p>
+                    </div>
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+
           {/* Jellyfin-Style Artwork Overrides (Poster, Horizontal Backdrop, ClearLogo) */}
           <div className="space-y-3">
             <p className="font-display text-xs font-semibold uppercase tracking-wide text-[#94A3B8]">
@@ -459,22 +526,136 @@ export const MetadataEditorModal: React.FC<MetadataEditorModalProps> = ({
           </div>
         </div>
 
-        <div className="flex items-center justify-end gap-3 border-t border-[#1E293B] bg-[#07090F] px-6 py-4">
-          <button
-            type="button"
-            onClick={onClose}
-            className="rounded-lg border border-[#1E293B] bg-[#111622] px-4 py-2 text-xs font-medium text-[#CBD5E1] hover:text-white"
-          >
-            Cancel
-          </button>
-          <button
-            type="submit"
-            disabled={isSaving}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-[#2563EB] px-5 py-2 text-xs font-semibold text-white hover:bg-[#1D4ED8] disabled:opacity-50"
-          >
-            {isSaving ? <RefreshCw size={14} className="animate-spin" /> : <Check size={14} />}
-            {isSaving ? 'Saving Metadata...' : 'Save Metadata'}
-          </button>
+        {sidecarMsg && (
+          <div className="border-t border-[#1E293B] bg-[#0A0D14] px-6 py-2 text-xs text-emerald-300">
+            {sidecarMsg}
+          </div>
+        )}
+
+        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[#1E293B] bg-[#07090F] px-6 py-4">
+          <div className="flex flex-wrap items-center gap-2">
+            {!item.isLocal && (
+              <>
+                <button
+                  type="button"
+                  disabled={nfoBusy}
+                  onClick={async () => {
+                    setNfoBusy(true);
+                    setError(null);
+                    setSidecarMsg(null);
+                    try {
+                      const p = await exportMetadataNfo(item.id, {
+                        title: title.trim(),
+                        artist: artist.trim(),
+                        album: album.trim(),
+                        year: year.trim(),
+                        rating: rating.trim(),
+                        runtimeMin: runtimeMin.trim() ? Number(runtimeMin) : undefined,
+                        tagline: tagline.trim(),
+                        overview: overview.trim(),
+                        genres: genresText.split(',').map((s) => s.trim()).filter(Boolean),
+                        cast: castText.split(',').map((s) => s.trim()).filter(Boolean),
+                        posterUrl: posterUrl.trim(),
+                        backdropUrl: backdropUrl.trim(),
+                      });
+                      setSidecarMsg(`Exported .nfo sidecar: ${p}`);
+                    } catch (err) {
+                      setError(err instanceof Error ? err.message : 'Failed to export .nfo');
+                    } finally {
+                      setNfoBusy(false);
+                    }
+                  }}
+                  className="inline-flex items-center gap-1 rounded-lg border border-[#1E293B] bg-[#111622] px-2.5 py-2 text-[11px] font-medium text-[#CBD5E1] hover:border-[#38BDF8] hover:text-white disabled:opacity-50"
+                >
+                  <Download size={12} />
+                  Export .NFO
+                </button>
+                <button
+                  type="button"
+                  disabled={nfoBusy}
+                  onClick={async () => {
+                    setNfoBusy(true);
+                    setError(null);
+                    setSidecarMsg(null);
+                    try {
+                      const nfo = await importMetadataNfo(item.id);
+                      if (typeof nfo.title === 'string' && nfo.title) setTitle(nfo.title);
+                      if (typeof nfo.artist === 'string') setArtist(nfo.artist);
+                      if (typeof nfo.album === 'string') setAlbum(nfo.album);
+                      if (typeof nfo.year === 'string') setYear(nfo.year);
+                      if (typeof nfo.rating === 'string') setRating(nfo.rating);
+                      if (typeof nfo.runtimeMin === 'number') setRuntimeMin(String(nfo.runtimeMin));
+                      if (typeof nfo.tagline === 'string') setTagline(nfo.tagline);
+                      if (typeof nfo.overview === 'string') setOverview(nfo.overview);
+                      if (Array.isArray(nfo.genres)) setGenresText(nfo.genres.join(', '));
+                      if (Array.isArray(nfo.cast)) setCastText(nfo.cast.join(', '));
+                      setSidecarMsg('Imported metadata from local .nfo sidecar.');
+                    } catch (err) {
+                      setError(err instanceof Error ? err.message : 'Failed to import .nfo');
+                    } finally {
+                      setNfoBusy(false);
+                    }
+                  }}
+                  className="inline-flex items-center gap-1 rounded-lg border border-[#1E293B] bg-[#111622] px-2.5 py-2 text-[11px] font-medium text-[#CBD5E1] hover:border-[#38BDF8] hover:text-white disabled:opacity-50"
+                >
+                  <FileText size={12} />
+                  Import .NFO
+                </button>
+              </>
+            )}
+            {!item.isLocal && (item.kind === 'music' || item.kind === 'audiobook') && (
+              <button
+                type="button"
+                disabled={id3Busy}
+                onClick={async () => {
+                  setId3Busy(true);
+                  setError(null);
+                  setSidecarMsg(null);
+                  try {
+                    const firstGenre = genresText.split(',').map((s) => s.trim()).filter(Boolean)[0];
+                    const res = await writeMusicId3Tags({
+                      mediaId: item.id,
+                      title: title.trim() || undefined,
+                      artist: artist.trim() || undefined,
+                      album: album.trim() || undefined,
+                      genre: firstGenre || undefined,
+                      year: year.trim() || undefined,
+                    });
+                    if (res.catalog) {
+                      onSaved(item.id, { title: title.trim(), artist: artist.trim(), album: album.trim(), year: year.trim() }, res.catalog as ServerCatalogResponse);
+                    }
+                    setSidecarMsg('Wrote ID3/metadata tags directly to audio file on disk.');
+                  } catch (err) {
+                    setError(err instanceof Error ? err.message : 'Failed to write audio tags');
+                  } finally {
+                    setId3Busy(false);
+                  }
+                }}
+                className="inline-flex items-center gap-1 rounded-lg border border-cyan-500/35 bg-cyan-950/30 px-2.5 py-2 text-[11px] font-medium text-cyan-200 hover:bg-cyan-900/40 disabled:opacity-50"
+              >
+                <Disc3 size={12} className={id3Busy ? 'animate-spin' : ''} />
+                Write ID3 to File
+              </button>
+            )}
+          </div>
+
+          <div className="flex items-center gap-2.5">
+            <button
+              type="button"
+              onClick={onClose}
+              className="rounded-lg border border-[#1E293B] bg-[#111622] px-4 py-2 text-xs font-medium text-[#CBD5E1] hover:text-white"
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              disabled={isSaving}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-[#2563EB] px-5 py-2 text-xs font-semibold text-white hover:bg-[#1D4ED8] disabled:opacity-50"
+            >
+              {isSaving ? <RefreshCw size={14} className="animate-spin" /> : <Check size={14} />}
+              {isSaving ? 'Saving Metadata...' : 'Save Metadata'}
+            </button>
+          </div>
         </div>
       </form>
     </div>

@@ -26,6 +26,7 @@ export async function ingestLocalFiles(fileList: FileList | File[]): Promise<Med
   const files = Array.from(fileList);
   const lrcMap = new Map<string, string>();
   const subtitleMap = new Map<string, string>();
+  const subtitleTextMap = new Map<string, string>();
 
   for (const file of files) {
     const ext = file.name.split('.').pop()?.toLowerCase() || '';
@@ -33,6 +34,8 @@ export async function ingestLocalFiles(fileList: FileList | File[]): Promise<Med
     if (ext === 'lrc') {
       lrcMap.set(base, await file.text());
     } else if (ext === 'vtt' || ext === 'srt') {
+      const text = await file.text();
+      subtitleTextMap.set(base, text);
       subtitleMap.set(base, URL.createObjectURL(file));
     }
   }
@@ -64,6 +67,7 @@ export async function ingestLocalFiles(fileList: FileList | File[]): Promise<Med
       album: kind === 'music' ? folderTitle || 'Local Files' : undefined,
       streamUrl,
       subtitleUrl: subtitleMap.get(base.toLowerCase()),
+      localSubtitleText: subtitleTextMap.get(base.toLowerCase()),
       localLyricsText: lrcMap.get(base.toLowerCase()),
       isLocal: true,
       localFile: file,
@@ -71,6 +75,195 @@ export async function ingestLocalFiles(fileList: FileList | File[]): Promise<Med
   }
 
   return items;
+}
+
+const PERSIST_DB_NAME = 'omnigrid-persistent-library-v1';
+const LOCAL_ITEMS_STORE = 'local_items';
+const CATALOG_SNAPSHOTS_STORE = 'catalog_snapshots';
+
+interface StoredLocalMediaRecord {
+  id: string;
+  metadata: Omit<MediaItem, 'streamUrl' | 'subtitleUrl' | 'localFile'>;
+  localFile?: File;
+}
+
+function openPersistentLibraryDb(): Promise<IDBDatabase | null> {
+  if (typeof indexedDB === 'undefined') return Promise.resolve(null);
+  return new Promise((resolve) => {
+    try {
+      const req = indexedDB.open(PERSIST_DB_NAME, 1);
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        if (!db.objectStoreNames.contains(LOCAL_ITEMS_STORE)) {
+          db.createObjectStore(LOCAL_ITEMS_STORE, { keyPath: 'id' });
+        }
+        if (!db.objectStoreNames.contains(CATALOG_SNAPSHOTS_STORE)) {
+          db.createObjectStore(CATALOG_SNAPSHOTS_STORE, { keyPath: 'key' });
+        }
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => resolve(null);
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+export async function saveLocalItemsToDb(items: MediaItem[]): Promise<number> {
+  const db = await openPersistentLibraryDb();
+  if (!db) return 0;
+  let savedCount = 0;
+  try {
+    const existingKeys = await new Promise<string[]>((resolve) => {
+      try {
+        const tx = db.transaction(LOCAL_ITEMS_STORE, 'readonly');
+        const req = tx.objectStore(LOCAL_ITEMS_STORE).getAllKeys();
+        req.onsuccess = () => resolve((req.result as string[]) || []);
+        req.onerror = () => resolve([]);
+      } catch {
+        resolve([]);
+      }
+    });
+    const nextIds = new Set(items.map((i) => i.id));
+    const toRemove = existingKeys.filter((k) => !nextIds.has(String(k)));
+    if (toRemove.length > 0) {
+      await new Promise<void>((resolve) => {
+        try {
+          const tx = db.transaction(LOCAL_ITEMS_STORE, 'readwrite');
+          const store = tx.objectStore(LOCAL_ITEMS_STORE);
+          toRemove.forEach((k) => store.delete(k));
+          tx.oncomplete = () => resolve();
+          tx.onerror = () => resolve();
+        } catch {
+          resolve();
+        }
+      });
+    }
+
+    for (const item of items) {
+      const { streamUrl: _s, subtitleUrl: _sub, localFile, ...rest } = item;
+      const record: StoredLocalMediaRecord = {
+        id: item.id,
+        metadata: rest,
+        localFile: localFile && localFile.size <= 450 * 1024 * 1024 ? localFile : undefined,
+      };
+      const ok = await new Promise<boolean>((resolve) => {
+        try {
+          const tx = db.transaction(LOCAL_ITEMS_STORE, 'readwrite');
+          tx.objectStore(LOCAL_ITEMS_STORE).put(record);
+          tx.oncomplete = () => resolve(true);
+          tx.onerror = () => resolve(false);
+        } catch {
+          resolve(false);
+        }
+      });
+      if (ok && record.localFile) savedCount++;
+    }
+  } finally {
+    db.close();
+  }
+  return savedCount;
+}
+
+export async function loadSavedLocalItemsFromDb(): Promise<MediaItem[]> {
+  const db = await openPersistentLibraryDb();
+  if (!db) return [];
+  try {
+    const records = await new Promise<StoredLocalMediaRecord[]>((resolve) => {
+      try {
+        const tx = db.transaction(LOCAL_ITEMS_STORE, 'readonly');
+        const req = tx.objectStore(LOCAL_ITEMS_STORE).getAll();
+        req.onsuccess = () => resolve((req.result as StoredLocalMediaRecord[]) || []);
+        req.onerror = () => resolve([]);
+      } catch {
+        resolve([]);
+      }
+    });
+    const hydrated: MediaItem[] = [];
+    for (const rec of records) {
+      if (!rec?.localFile) continue;
+      const streamUrl = URL.createObjectURL(rec.localFile);
+      let subtitleUrl: string | undefined;
+      if (rec.metadata.localSubtitleText) {
+        const subBlob = new Blob([rec.metadata.localSubtitleText], { type: 'text/plain;charset=utf-8' });
+        subtitleUrl = URL.createObjectURL(subBlob);
+      }
+      hydrated.push({
+        ...rec.metadata,
+        streamUrl,
+        subtitleUrl,
+        isLocal: true,
+        localFile: rec.localFile,
+      });
+    }
+    return hydrated;
+  } finally {
+    db.close();
+  }
+}
+
+export async function clearSavedLocalItemsDb(): Promise<void> {
+  const db = await openPersistentLibraryDb();
+  if (!db) return;
+  try {
+    await new Promise<void>((resolve) => {
+      try {
+        const tx = db.transaction(LOCAL_ITEMS_STORE, 'readwrite');
+        tx.objectStore(LOCAL_ITEMS_STORE).clear();
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => resolve();
+      } catch {
+        resolve();
+      }
+    });
+  } finally {
+    db.close();
+  }
+}
+
+export async function saveCatalogSnapshotToDb(
+  key: 'server_catalog' | 'bridge_catalog',
+  data: unknown
+): Promise<void> {
+  if (!data) return;
+  const db = await openPersistentLibraryDb();
+  if (!db) return;
+  try {
+    await new Promise<void>((resolve) => {
+      try {
+        const tx = db.transaction(CATALOG_SNAPSHOTS_STORE, 'readwrite');
+        tx.objectStore(CATALOG_SNAPSHOTS_STORE).put({ key, data, savedAt: Date.now() });
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => resolve();
+      } catch {
+        resolve();
+      }
+    });
+  } finally {
+    db.close();
+  }
+}
+
+export async function loadCatalogSnapshotFromDb<T>(
+  key: 'server_catalog' | 'bridge_catalog'
+): Promise<T | null> {
+  const db = await openPersistentLibraryDb();
+  if (!db) return null;
+  try {
+    const rec = await new Promise<{ key: string; data: T } | undefined>((resolve) => {
+      try {
+        const tx = db.transaction(CATALOG_SNAPSHOTS_STORE, 'readonly');
+        const req = tx.objectStore(CATALOG_SNAPSHOTS_STORE).get(key);
+        req.onsuccess = () => resolve(req.result as { key: string; data: T } | undefined);
+        req.onerror = () => resolve(undefined);
+      } catch {
+        resolve(undefined);
+      }
+    });
+    return rec?.data ?? null;
+  } finally {
+    db.close();
+  }
 }
 
 export async function parseLocalEpub(file: File): Promise<EpubChapter[]> {

@@ -3,9 +3,11 @@ import {
   Activity,
   AlertTriangle,
   CheckCircle2,
+  Clock,
   Cpu,
   Database,
   HardDrive,
+  HeartPulse,
   KeyRound,
   Plus,
   Puzzle,
@@ -18,36 +20,64 @@ import {
 } from 'lucide-react';
 import {
   AdminOverviewResponse,
+  AutoWatchConfig,
+  HardwareTranscodeProbe,
+  HealthAuditReport,
   HwAccelMode,
+  MissingEpisodeGap,
   PluginConfig,
+  RenamePreviewItem,
+  RetentionRule,
   ServerCatalogResponse,
+  StorageAnalyticsReport,
   TranscodeQuality,
   TranscodeTestResponse,
   TranscodingConfig,
 } from '../types/omnigrid';
 import {
+  cleanHealthFiles,
   deleteCustomPlugin,
   fetchAdminOverview,
+  fetchAutoWatchConfig,
+  fetchHealthAudit,
   killActiveSession,
   refreshAllMetadata,
+  saveAutoWatchConfig,
   savePluginConfig,
   saveTranscodingConfig,
   testTranscodingDiagnostics,
+  triggerAutoWatchRun,
 } from '../services/bridge';
-import { formatDuration } from '../utils/format';
+import {
+  applyBatchRename,
+  fetchHardwareTranscodeProbe,
+  fetchRenamePreview,
+} from '../services/bridge-pro';
+import {
+  cleanServerCaches,
+  createRetentionRule,
+  deleteRetentionRule,
+  fetchMissingEpisodes,
+  fetchRetentionRules,
+  fetchStorageAnalytics,
+  runRetentionRulesNow,
+} from '../services/bridge-mega';
+import { formatBytes, formatDuration } from '../utils/format';
 
 interface AdminDashboardViewProps {
   onServerCatalogUpdated: (catalog: ServerCatalogResponse) => void;
   onRescanAll: () => Promise<void>;
   onTranscodingSaved: (tc: TranscodingConfig) => void;
+  onSendToGrabber?: (query: string) => void;
 }
 
-type AdminTab = 'overview' | 'transcoding' | 'plugins' | 'tasks';
+type AdminTab = 'overview' | 'transcoding' | 'plugins' | 'tasks' | 'health';
 
 export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
   onServerCatalogUpdated,
   onRescanAll,
   onTranscodingSaved,
+  onSendToGrabber,
 }) => {
   const [tab, setTab] = useState<AdminTab>('overview');
   const [overview, setOverview] = useState<AdminOverviewResponse | null>(null);
@@ -84,6 +114,59 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
   // Tasks state
   const [runningTask, setRunningTask] = useState<string | null>(null);
 
+  // Health, Auto-Watch, Hardware Probe & Batch Renamer state
+  const [autoWatch, setAutoWatch] = useState<AutoWatchConfig | null>(null);
+  const [healthReport, setHealthReport] = useState<HealthAuditReport | null>(null);
+  const [healthLoading, setHealthLoading] = useState(false);
+  const [selectedCleanPaths, setSelectedCleanPaths] = useState<string[]>([]);
+  const [cleaningFiles, setCleaningFiles] = useState(false);
+  const [autoWatchBusy, setAutoWatchBusy] = useState(false);
+
+  const [hwProbe, setHwProbe] = useState<HardwareTranscodeProbe | null>(null);
+  const [hwProbing, setHwProbing] = useState(false);
+  const [renameItems, setRenameItems] = useState<RenamePreviewItem[]>([]);
+  const [selectedRenamePaths, setSelectedRenamePaths] = useState<string[]>([]);
+  const [renameScanning, setRenameScanning] = useState(false);
+  const [applyingRenames, setApplyingRenames] = useState(false);
+
+  // Mega-Suite Health Analytics, Missing Episodes & Retention Rules
+  const [missingGaps, setMissingGaps] = useState<MissingEpisodeGap[]>([]);
+  const [storageStats, setStorageStats] = useState<StorageAnalyticsReport | null>(null);
+  const [cacheCleaning, setCacheCleaning] = useState(false);
+  const [retentionRules, setRetentionRules] = useState<RetentionRule[]>([]);
+  const [retName, setRetName] = useState('');
+  const [retTarget, setRetTarget] = useState<RetentionRule['target']>('dvr');
+  const [retDays, setRetDays] = useState(14);
+  const [retWatchedOnly, setRetWatchedOnly] = useState(true);
+  const [retBusy, setRetBusy] = useState(false);
+
+  const loadHealthAndAutoWatch = useCallback(async () => {
+    setHealthLoading(true);
+    try {
+      const [aw, hr, gaps, storage, rules] = await Promise.all([
+        fetchAutoWatchConfig(),
+        fetchHealthAudit(),
+        fetchMissingEpisodes(),
+        fetchStorageAnalytics(),
+        fetchRetentionRules(),
+      ]);
+      setAutoWatch(aw);
+      setHealthReport(hr);
+      setMissingGaps(gaps);
+      setStorageStats(storage);
+      setRetentionRules(rules);
+      const defaults: string[] = [
+        ...hr.orphanFiles.map((o) => o.filePath),
+        ...hr.duplicateGroups.flatMap((g) => g.files.slice(1).map((f) => f.filePath)),
+      ];
+      setSelectedCleanPaths(defaults);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to run health audit.');
+    } finally {
+      setHealthLoading(false);
+    }
+  }, []);
+
   const loadOverview = useCallback(async (silent = false) => {
     if (!silent) setLoading(true);
     try {
@@ -105,6 +188,20 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
     }, 5000);
     return () => window.clearInterval(timer);
   }, [loadOverview]);
+
+  useEffect(() => {
+    if (tab === 'health' && !healthReport && !healthLoading) {
+      loadHealthAndAutoWatch();
+    }
+    if (tab === 'transcoding' && !hwProbe && !hwProbing) {
+      setHwProbing(true);
+      fetchHardwareTranscodeProbe()
+        .then((res) => {
+          if (res) setHwProbe(res);
+        })
+        .finally(() => setHwProbing(false));
+    }
+  }, [tab, healthReport, healthLoading, loadHealthAndAutoWatch, hwProbe, hwProbing]);
 
   const handleSaveTranscoding = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -316,6 +413,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
               { id: 'transcoding', label: 'Transcoding', icon: <Sliders size={14} /> },
               { id: 'plugins', label: 'Plugins', icon: <Puzzle size={14} /> },
               { id: 'tasks', label: 'Metadata Tasks', icon: <Wrench size={14} /> },
+              { id: 'health', label: 'Health & Auto-Watch', icon: <HeartPulse size={14} /> },
             ] as const
           ).map((t) => (
             <button
@@ -645,6 +743,58 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
               </div>
             </div>
           )}
+
+          {/* Hardware Acceleration Capability Probe */}
+          <div className="rounded-lg border border-[#1E293B] bg-[#0A0D14]/80 p-4 space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-xs font-semibold text-[#F1F5F9]">
+                Hardware Encoder Capability Probe
+              </span>
+              <button
+                type="button"
+                disabled={hwProbing}
+                onClick={() => {
+                  setHwProbing(true);
+                  fetchHardwareTranscodeProbe()
+                    .then((res) => {
+                      if (res) setHwProbe(res);
+                    })
+                    .finally(() => setHwProbing(false));
+                }}
+                className="rounded border border-[#1E293B] bg-[#111622] px-2.5 py-1 text-[11px] text-[#CBD5E1] hover:border-[#2563EB]"
+              >
+                {hwProbing ? 'Probing...' : 'Re-Probe Encoders'}
+              </button>
+            </div>
+            {hwProbe && (
+              <div className="flex flex-wrap items-center gap-2 font-mono-data text-[11px]">
+                <span className="rounded bg-[#111622] px-2 py-1 text-cyan-300">
+                  Recommended: {hwProbe.recommendedEncoder}
+                </span>
+                {(
+                  [
+                    ['VAAPI', hwProbe.encoders.vaapi],
+                    ['NVENC', hwProbe.encoders.nvenc],
+                    ['QSV', hwProbe.encoders.qsv],
+                    ['VideoToolbox', hwProbe.encoders.videotoolbox],
+                    ['libx264', hwProbe.encoders.libx264],
+                  ] as const
+                ).map(([label, supported]) => (
+                  <span
+                    key={label}
+                    className={`rounded px-2 py-1 ${
+                      supported ? 'bg-emerald-950/50 text-emerald-300' : 'bg-[#111622] text-[#64748B]'
+                    }`}
+                  >
+                    {label}: {supported ? 'Yes' : 'No'}
+                  </span>
+                ))}
+                {hwProbe.driDevices.length > 0 && (
+                  <span className="text-[#94A3B8]">DRI: {hwProbe.driDevices.join(', ')}</span>
+                )}
+              </div>
+            )}
+          </div>
 
           <div className="grid grid-cols-1 gap-5 sm:grid-cols-2">
             <label className="flex items-start gap-3 rounded-lg border border-[#1E293B] bg-[#0A0D14]/60 p-4">
@@ -1145,6 +1295,664 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
               Clear Cache & Rebuild
             </button>
           </div>
+        </div>
+      )}
+
+      {/* TAB 5: HEALTH AUDIT, DUPLICATES & AUTO-WATCH SCHEDULER */}
+      {tab === 'health' && (
+        <div className="space-y-6">
+          {/* Auto-Watch & Auto-Organize Card */}
+          <section className="rounded-xl border border-[#1E293B] bg-[#111622] p-6 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h2 className="font-display text-base font-semibold text-[#F1F5F9]">
+                  Auto-Watch &amp; Shorts Auto-Organize Scheduler
+                </h2>
+                <p className="text-xs text-[#94A3B8]">
+                  Automatically rescans media libraries on an interval and routes vertical YouTube Shorts into your Gallery/Shorts folder.
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={autoWatchBusy}
+                onClick={async () => {
+                  setAutoWatchBusy(true);
+                  try {
+                    const res = await triggerAutoWatchRun();
+                    setAutoWatch(res.config);
+                    await onRescanAll();
+                    setStatusMessage(`Auto-watch completed: ${res.config.lastSummary}`);
+                  } finally {
+                    setAutoWatchBusy(false);
+                  }
+                }}
+                className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-[#2563EB] px-4 text-xs font-semibold text-white hover:bg-[#1D4ED8] disabled:opacity-50 whitespace-nowrap shrink-0"
+              >
+                <RefreshCw size={13} className={autoWatchBusy ? 'animate-spin' : ''} />
+                Run Now
+              </button>
+            </div>
+
+            {autoWatch && (
+              <div className="grid grid-cols-1 gap-4 sm:grid-cols-3 pt-1">
+                <label className="flex items-center justify-between rounded-lg border border-[#1E293B] bg-[#0A0D14] px-3.5 py-2.5 text-xs text-[#F1F5F9]">
+                  <span>Enable Background Auto-Watch</span>
+                  <input
+                    type="checkbox"
+                    checked={autoWatch.enabled}
+                    onChange={async (e) => {
+                      const next = await saveAutoWatchConfig({ enabled: e.target.checked });
+                      setAutoWatch(next);
+                      setStatusMessage(`Auto-Watch ${next.enabled ? 'enabled' : 'paused'}.`);
+                    }}
+                    className="h-4 w-4 accent-[#2563EB]"
+                  />
+                </label>
+
+                <label className="flex items-center justify-between rounded-lg border border-[#1E293B] bg-[#0A0D14] px-3.5 py-2.5 text-xs text-[#F1F5F9]">
+                  <span>Auto-Move Shorts to Gallery</span>
+                  <input
+                    type="checkbox"
+                    checked={autoWatch.autoOrganizeShorts}
+                    onChange={async (e) => {
+                      const next = await saveAutoWatchConfig({ autoOrganizeShorts: e.target.checked });
+                      setAutoWatch(next);
+                    }}
+                    className="h-4 w-4 accent-[#2563EB]"
+                  />
+                </label>
+
+                <div className="flex items-center justify-between rounded-lg border border-[#1E293B] bg-[#0A0D14] px-3.5 py-2 text-xs text-[#F1F5F9]">
+                  <span className="inline-flex items-center gap-1.5">
+                    <Clock size={13} className="text-[#38BDF8]" />
+                    Interval
+                  </span>
+                  <select
+                    value={autoWatch.intervalMinutes}
+                    onChange={async (e) => {
+                      const next = await saveAutoWatchConfig({ intervalMinutes: Number(e.target.value) });
+                      setAutoWatch(next);
+                    }}
+                    className="rounded border border-[#1E293B] bg-[#111622] px-2 py-1 font-mono-data text-xs text-white"
+                  >
+                    <option value={5}>Every 5m</option>
+                    <option value={15}>Every 15m</option>
+                    <option value={30}>Every 30m</option>
+                    <option value={60}>Every 60m</option>
+                  </select>
+                </div>
+              </div>
+            )}
+
+            {autoWatch?.lastSummary && (
+              <p className="font-mono-data text-[11px] text-[#94A3B8]">
+                Last run:{' '}
+                {autoWatch.lastRunAt ? new Date(autoWatch.lastRunAt).toLocaleString() : 'Never'} ·{' '}
+                {autoWatch.lastSummary}
+              </p>
+            )}
+          </section>
+
+          {/* Health Audit KPI & Cleaner */}
+          <section className="rounded-xl border border-[#1E293B] bg-[#111622] p-6 space-y-5">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h2 className="font-display text-base font-semibold text-[#F1F5F9]">
+                  Library Health, Duplicates &amp; Temp Cleaner
+                </h2>
+                <p className="text-xs text-[#94A3B8]">
+                  Audits configured storage paths for duplicate files, incomplete downloads (`.part`, `.ytdl`, `.tmp`), missing posters/subtitles, and disk capacity.
+                </p>
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={healthLoading}
+                  onClick={loadHealthAndAutoWatch}
+                  className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-[#1E293B] bg-[#0A0D14] px-3.5 text-xs font-medium text-[#F1F5F9] hover:bg-[#161D2D]"
+                >
+                  <RefreshCw size={13} className={healthLoading ? 'animate-spin' : ''} />
+                  Re-Audit Libraries
+                </button>
+                {selectedCleanPaths.length > 0 && (
+                  <button
+                    type="button"
+                    disabled={cleaningFiles}
+                    onClick={async () => {
+                      setCleaningFiles(true);
+                      try {
+                        const res = await cleanHealthFiles(selectedCleanPaths);
+                        setStatusMessage(`Removed ${res.deletedCount} files cleanly.`);
+                        await loadHealthAndAutoWatch();
+                        await onRescanAll();
+                      } finally {
+                        setCleaningFiles(false);
+                      }
+                    }}
+                    className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-red-600 px-3.5 text-xs font-semibold text-white hover:bg-red-500 disabled:opacity-50"
+                  >
+                    <Trash2 size={13} />
+                    Clean Selected ({selectedCleanPaths.length})
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {healthReport && (
+              <>
+                <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+                  <div className="rounded-lg border border-[#1E293B] bg-[#0A0D14] p-3.5">
+                    <p className="text-[11px] text-[#94A3B8]">Files Scanned</p>
+                    <p className="font-mono-data mt-1 text-xl font-bold text-[#F1F5F9]">
+                      {healthReport.totalFiles}
+                    </p>
+                  </div>
+                  <div className="rounded-lg border border-[#1E293B] bg-[#0A0D14] p-3.5">
+                    <p className="text-[11px] text-[#94A3B8]">Duplicate Groups</p>
+                    <p className="font-mono-data mt-1 text-xl font-bold text-amber-300">
+                      {healthReport.duplicateGroups.length} ({formatBytes(healthReport.reclaimableDuplicateBytes)})
+                    </p>
+                  </div>
+                  <div className="rounded-lg border border-[#1E293B] bg-[#0A0D14] p-3.5">
+                    <p className="text-[11px] text-[#94A3B8]">Orphaned / 0-Byte Files</p>
+                    <p className="font-mono-data mt-1 text-xl font-bold text-red-300">
+                      {healthReport.orphanFiles.length}
+                    </p>
+                  </div>
+                  <div className="rounded-lg border border-[#1E293B] bg-[#0A0D14] p-3.5">
+                    <p className="text-[11px] text-[#94A3B8]">Missing Artwork / Subs</p>
+                    <p className="font-mono-data mt-1 text-xl font-bold text-[#38BDF8]">
+                      {healthReport.missingArtworkCount} · {healthReport.missingSubtitlesCount}
+                    </p>
+                  </div>
+                </div>
+
+                {/* Per-Library Disk Usage */}
+                <div className="space-y-2">
+                  <h3 className="text-xs font-semibold uppercase tracking-wide text-[#94A3B8]">
+                    Storage Paths &amp; Free Space
+                  </h3>
+                  <div className="grid grid-cols-1 gap-2 md:grid-cols-2">
+                    {healthReport.libraryStats.map((stat) => (
+                      <div
+                        key={stat.library}
+                        className="flex items-center justify-between gap-3 rounded-lg border border-[#1E293B] bg-[#0A0D14] px-3.5 py-2.5 text-xs"
+                      >
+                        <div className="min-w-0">
+                          <p className="font-medium capitalize text-[#F1F5F9]">{stat.library}</p>
+                          <p className="font-mono-data truncate text-[11px] text-[#64748B]">
+                            {stat.path}
+                          </p>
+                        </div>
+                        <div className="text-right font-mono-data shrink-0">
+                          <p className="text-[#F1F5F9]">
+                            {stat.fileCount} files · {formatBytes(stat.totalBytes)}
+                          </p>
+                          {stat.freeBytes !== null && (
+                            <p className="text-[11px] text-emerald-400">
+                              {formatBytes(stat.freeBytes)} free
+                            </p>
+                          )}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+
+                {/* Orphaned Files */}
+                {healthReport.orphanFiles.length > 0 && (
+                  <div className="space-y-2">
+                    <h3 className="text-xs font-semibold uppercase tracking-wide text-red-300">
+                      Incomplete / Zero-Byte Files ({healthReport.orphanFiles.length})
+                    </h3>
+                    <div className="max-h-56 divide-y divide-[#1E293B] overflow-y-auto rounded-lg border border-[#1E293B] bg-[#0A0D14]">
+                      {healthReport.orphanFiles.map((orf) => {
+                        const checked = selectedCleanPaths.includes(orf.filePath);
+                        return (
+                          <label
+                            key={orf.filePath}
+                            className="flex cursor-pointer items-center justify-between gap-3 px-3.5 py-2 text-xs hover:bg-white/[0.03]"
+                          >
+                            <span className="flex min-w-0 items-center gap-2.5">
+                              <input
+                                type="checkbox"
+                                checked={checked}
+                                onChange={(e) => {
+                                  setSelectedCleanPaths((prev) =>
+                                    e.target.checked
+                                      ? [...prev, orf.filePath]
+                                      : prev.filter((p) => p !== orf.filePath)
+                                  );
+                                }}
+                                className="h-3.5 w-3.5 accent-red-500"
+                              />
+                              <span className="truncate font-mono-data text-[#F1F5F9]">
+                                {orf.filePath.split(/[\\/]/).pop()}
+                              </span>
+                            </span>
+                            <span className="font-mono-data shrink-0 text-[11px] text-[#94A3B8]">
+                              {orf.reason} · {formatBytes(orf.sizeBytes)}
+                            </span>
+                          </label>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
+                {/* Duplicates */}
+                {healthReport.duplicateGroups.length > 0 && (
+                  <div className="space-y-2">
+                    <h3 className="text-xs font-semibold uppercase tracking-wide text-amber-300">
+                      Exact Filename &amp; Size Duplicates ({healthReport.duplicateGroups.length} groups)
+                    </h3>
+                    <div className="max-h-72 space-y-2 overflow-y-auto">
+                      {healthReport.duplicateGroups.map((grp) => (
+                        <div
+                          key={grp.key}
+                          className="rounded-lg border border-[#1E293B] bg-[#0A0D14] p-3 text-xs space-y-1.5"
+                        >
+                          <p className="font-medium text-[#F1F5F9]">
+                            {grp.key} · {formatBytes(grp.sizeBytes)} each
+                          </p>
+                          {grp.files.map((f, idx) => {
+                            const checked = selectedCleanPaths.includes(f.filePath);
+                            return (
+                              <label
+                                key={f.filePath}
+                                className="flex cursor-pointer items-center justify-between gap-2 text-[11px] text-[#94A3B8]"
+                              >
+                                <span className="flex min-w-0 items-center gap-2">
+                                  <input
+                                    type="checkbox"
+                                    checked={checked}
+                                    onChange={(e) => {
+                                      setSelectedCleanPaths((prev) =>
+                                        e.target.checked
+                                          ? [...prev, f.filePath]
+                                          : prev.filter((p) => p !== f.filePath)
+                                      );
+                                    }}
+                                    className="h-3.5 w-3.5 accent-amber-500"
+                                  />
+                                  <span className="truncate font-mono-data">{f.filePath}</span>
+                                </span>
+                                <span className="shrink-0 text-[10px]">
+                                  {idx === 0 ? 'Primary (Keep)' : `Duplicate #${idx}`}
+                                </span>
+                              </label>
+                            );
+                          })}
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </>
+            )}
+          </section>
+
+          {/* Batch Filename Cleaner & TV Season Sorter */}
+          <section className="rounded-xl border border-[#1E293B] bg-[#111622] p-6 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h2 className="font-display text-base font-semibold text-[#F1F5F9]">
+                  Batch Filename Cleaner &amp; TV Season Sorter
+                </h2>
+                <p className="text-xs text-[#94A3B8]">
+                  Dry-run preview to strip release scene tags and tidy TV episodes into Season folders.
+                </p>
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={renameScanning}
+                  onClick={async () => {
+                    setRenameScanning(true);
+                    try {
+                      const items = await fetchRenamePreview();
+                      setRenameItems(items);
+                      setSelectedRenamePaths(items.map((it) => it.currentPath));
+                    } finally {
+                      setRenameScanning(false);
+                    }
+                  }}
+                  className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-[#1E293B] bg-[#0A0D14] px-3.5 text-xs font-medium text-[#F1F5F9] hover:border-[#2563EB] disabled:opacity-50"
+                >
+                  <RefreshCw size={13} className={renameScanning ? 'animate-spin' : ''} />
+                  {renameScanning ? 'Scanning...' : 'Preview Clean Names'}
+                </button>
+                {selectedRenamePaths.length > 0 && (
+                  <button
+                    type="button"
+                    disabled={applyingRenames}
+                    onClick={async () => {
+                      setApplyingRenames(true);
+                      try {
+                        const ops = renameItems
+                          .filter((it) => selectedRenamePaths.includes(it.currentPath))
+                          .map((it) => ({ currentPath: it.currentPath, proposedPath: it.proposedPath }));
+                        const res = await applyBatchRename(ops);
+                        if (res.catalog) onServerCatalogUpdated(res.catalog);
+                        setStatusMessage(`Renamed ${res.renamedCount} media files cleanly.`);
+                        const refreshed = await fetchRenamePreview();
+                        setRenameItems(refreshed);
+                        setSelectedRenamePaths(refreshed.map((it) => it.currentPath));
+                      } finally {
+                        setApplyingRenames(false);
+                      }
+                    }}
+                    className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-[#2563EB] px-3.5 text-xs font-semibold text-white hover:bg-[#1D4ED8] disabled:opacity-50"
+                  >
+                    Apply Selected ({selectedRenamePaths.length})
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {renameItems.length > 0 ? (
+              <div className="max-h-64 divide-y divide-[#1E293B] overflow-y-auto rounded-lg border border-[#1E293B] bg-[#0A0D14]">
+                {renameItems.map((it) => {
+                  const checked = selectedRenamePaths.includes(it.currentPath);
+                  return (
+                    <label
+                      key={it.currentPath}
+                      className="flex cursor-pointer items-center justify-between gap-3 px-3.5 py-2.5 text-xs hover:bg-white/[0.02]"
+                    >
+                      <span className="flex min-w-0 items-center gap-2.5">
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={(e) =>
+                            setSelectedRenamePaths((prev) =>
+                              e.target.checked
+                                ? [...prev, it.currentPath]
+                                : prev.filter((p) => p !== it.currentPath)
+                            )
+                          }
+                          className="h-3.5 w-3.5 accent-[#2563EB]"
+                        />
+                        <span className="min-w-0 space-y-0.5">
+                          <span className="block truncate font-mono-data text-[#94A3B8] line-through">
+                            {it.currentName}
+                          </span>
+                          <span className="block truncate font-mono-data text-emerald-300">
+                            {it.proposedName}
+                          </span>
+                        </span>
+                      </span>
+                      <span className="font-mono-data shrink-0 text-[10px] uppercase text-[#64748B]">
+                        {it.category}
+                      </span>
+                    </label>
+                  );
+                })}
+              </div>
+            ) : (
+              <p className="text-xs text-[#64748B]">
+                Click &ldquo;Preview Clean Names&rdquo; to inspect suggested filename cleanup &amp; Season folder sorting.
+              </p>
+            )}
+          </section>
+
+          {/* Storage Breakdown, Codec Stats & Cache Cleaner */}
+          <section className="rounded-xl border border-[#1E293B] bg-[#111622] p-6 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h2 className="font-display text-base font-semibold text-[#F1F5F9]">
+                  Storage Breakdown, Codec Mix &amp; Cache Cleaner
+                </h2>
+                <p className="text-xs text-[#94A3B8]">
+                  Inspect disk share by library, top largest media files, container/codec counts, and clean stale transcode or preview caches.
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={cacheCleaning}
+                onClick={async () => {
+                  setCacheCleaning(true);
+                  try {
+                    const res = await cleanServerCaches();
+                    setStatusMessage(`Cleaned ${formatBytes(res.reclaimedBytes)} of stale thumbnail/transcode caches.`);
+                    const refreshed = await fetchStorageAnalytics();
+                    setStorageStats(refreshed);
+                  } finally {
+                    setCacheCleaning(false);
+                  }
+                }}
+                className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-[#1E293B] bg-[#0A0D14] px-3.5 text-xs font-medium text-[#38BDF8] hover:border-[#38BDF8] disabled:opacity-50"
+              >
+                <Trash2 size={13} />
+                {cacheCleaning ? 'Cleaning Caches...' : 'Clean Preview & Transcode Caches'}
+              </button>
+            </div>
+
+            {storageStats && (
+              <div className="space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[#CBD5E1]">
+                  <span>
+                    Total Library Footprint:{' '}
+                    <strong className="font-mono-data text-white">{formatBytes(storageStats.totalMediaBytes)}</strong>
+                  </span>
+                  <span className="font-mono-data text-[#94A3B8]">
+                    Reclaimable Cache: {formatBytes(storageStats.cacheBytes)}
+                  </span>
+                </div>
+
+                {/* Stacked Bar */}
+                {storageStats.totalMediaBytes > 0 && (
+                  <div className="flex h-3 w-full overflow-hidden rounded-full bg-[#07090F]">
+                    {storageStats.byLibrary.map((lib, idx) => {
+                      const pct = Math.max(2, (lib.bytes / storageStats.totalMediaBytes) * 100);
+                      const colors = ['#2563EB', '#3B82F6', '#06B6D4', '#EC4899', '#8B5CF6', '#F59E0B', '#10B981'];
+                      return (
+                        <div
+                          key={lib.library}
+                          title={`${lib.library}: ${formatBytes(lib.bytes)} (${lib.fileCount} files)`}
+                          style={{ width: `${pct}%`, backgroundColor: colors[idx % colors.length] }}
+                        />
+                      );
+                    })}
+                  </div>
+                )}
+
+                <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+                  <div className="space-y-2 rounded-lg border border-[#1E293B] bg-[#0A0D14] p-3.5">
+                    <p className="text-[11px] font-semibold uppercase tracking-wide text-[#94A3B8]">
+                      Codec &amp; Container Breakdown
+                    </p>
+                    <div className="flex flex-wrap gap-2">
+                      {storageStats.codecBreakdown.map((c) => (
+                        <span
+                          key={c.codec}
+                          className="rounded-md border border-[#1E293B] bg-[#111622] px-2.5 py-1 font-mono-data text-[11px] text-[#F1F5F9]"
+                        >
+                          {c.codec}: {c.count} ({formatBytes(c.bytes)})
+                        </span>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="space-y-2 rounded-lg border border-[#1E293B] bg-[#0A0D14] p-3.5">
+                    <p className="text-[11px] font-semibold uppercase tracking-wide text-[#94A3B8]">
+                      Largest Files
+                    </p>
+                    <div className="max-h-36 space-y-1.5 overflow-y-auto text-xs">
+                      {storageStats.largestFiles.slice(0, 8).map((f) => (
+                        <div key={f.id} className="flex items-center justify-between gap-2">
+                          <span className="truncate font-mono-data text-[#CBD5E1]">
+                            {f.title} ({f.ext.toUpperCase()})
+                          </span>
+                          <span className="font-mono-data shrink-0 text-[11px] text-[#38BDF8]">
+                            {formatBytes(f.bytes)}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                </div>
+              </div>
+            )}
+          </section>
+
+          {/* TV Missing Episode & Season Gap Detector */}
+          <section className="rounded-xl border border-[#1E293B] bg-[#111622] p-6 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h2 className="font-display text-base font-semibold text-[#F1F5F9]">
+                  TV Missing Episode &amp; Season Gap Detector
+                </h2>
+                <p className="text-xs text-[#94A3B8]">
+                  Scans TV series seasons for missing episode numbers (e.g. gaps between S01E02 and S01E04) and queues them for download.
+                </p>
+              </div>
+              <span className="rounded-full border border-[#1E293B] bg-[#0A0D14] px-3 py-1 font-mono-data text-xs text-amber-300">
+                {missingGaps.length} gaps detected
+              </span>
+            </div>
+
+            {missingGaps.length === 0 ? (
+              <p className="text-xs text-emerald-400">
+                No missing episode numbering gaps found in your TV library.
+              </p>
+            ) : (
+              <div className="max-h-60 divide-y divide-[#1E293B] overflow-y-auto rounded-lg border border-[#1E293B] bg-[#0A0D14]">
+                {missingGaps.map((g, idx) => {
+                  const codes = g.missingEpisodes
+                    .map((n) => `S${String(g.season).padStart(2, '0')}E${String(n).padStart(2, '0')}`)
+                    .join(', ');
+                  return (
+                    <div
+                      key={`${g.showTitle}_${g.season}_${idx}`}
+                      className="flex flex-wrap items-center justify-between gap-3 px-4 py-2.5 text-xs"
+                    >
+                      <div className="min-w-0">
+                        <p className="font-semibold text-[#F1F5F9]">
+                          {g.showTitle} · Season {g.season}
+                        </p>
+                        <p className="font-mono-data text-[11px] text-amber-300">
+                          Missing: {codes}
+                        </p>
+                      </div>
+                      {onSendToGrabber && (
+                        <button
+                          type="button"
+                          onClick={() => onSendToGrabber(`${g.showTitle} ${codes.split(',')[0]}`)}
+                          className="rounded-lg bg-[#2563EB] px-3 py-1.5 text-[11px] font-semibold text-white hover:bg-[#1D4ED8]"
+                        >
+                          Send to Grabber
+                        </button>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </section>
+
+          {/* Auto-Expiry & Retention Rules */}
+          <section className="rounded-xl border border-[#1E293B] bg-[#111622] p-6 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h2 className="font-display text-base font-semibold text-[#F1F5F9]">
+                  Auto-Expiry &amp; Retention Rules
+                </h2>
+                <p className="text-xs text-[#94A3B8]">
+                  Automatically prune aged DVR recordings, downloaded Shorts, or split Radio recordings after N days.
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={retBusy}
+                onClick={async () => {
+                  setRetBusy(true);
+                  try {
+                    const res = await runRetentionRulesNow();
+                    setRetentionRules(res.rules || []);
+                    if (res.catalog) onServerCatalogUpdated(res.catalog as ServerCatalogResponse);
+                    setStatusMessage(`Retention sweep finished (${res.deletedCount} expired files removed).`);
+                  } finally {
+                    setRetBusy(false);
+                  }
+                }}
+                className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-[#1E293B] bg-[#0A0D14] px-3.5 text-xs font-medium text-white hover:border-[#2563EB] disabled:opacity-50"
+              >
+                <RefreshCw size={13} className={retBusy ? 'animate-spin' : ''} />
+                Run Retention Sweep
+              </button>
+            </div>
+
+            <form
+              onSubmit={async (e) => {
+                e.preventDefault();
+                if (!retName.trim()) return;
+                const next = await createRetentionRule({
+                  name: retName.trim(),
+                  target: retTarget,
+                  maxAgeDays: retDays,
+                  watchedOnly: retWatchedOnly,
+                });
+                setRetentionRules(next);
+                setRetName('');
+              }}
+              className="grid grid-cols-1 gap-2 sm:grid-cols-5"
+            >
+              <input
+                type="text"
+                required
+                value={retName}
+                onChange={(e) => setRetName(e.target.value)}
+                placeholder="Rule name (e.g. News DVR 7d)"
+                className="sm:col-span-2 h-9 rounded-lg border border-[#1E293B] bg-[#0A0D14] px-3 text-xs text-white"
+              />
+              <select
+                value={retTarget}
+                onChange={(e) => setRetTarget(e.target.value as RetentionRule['target'])}
+                className="h-9 rounded-lg border border-[#1E293B] bg-[#0A0D14] px-2.5 text-xs text-white"
+              >
+                <option value="dvr">Live TV DVR</option>
+                <option value="shorts">Shorts &amp; Gallery</option>
+                <option value="radio-recordings">Radio Recordings</option>
+              </select>
+              <input
+                type="number"
+                min={1}
+                max={365}
+                value={retDays}
+                onChange={(e) => setRetDays(Math.max(1, Number(e.target.value) || 7))}
+                className="h-9 rounded-lg border border-[#1E293B] bg-[#0A0D14] px-3 font-mono-data text-xs text-white"
+                title="Max age in days"
+              />
+              <button
+                type="submit"
+                className="h-9 rounded-lg bg-[#2563EB] px-3 text-xs font-semibold text-white hover:bg-[#1D4ED8]"
+              >
+                Add Rule
+              </button>
+            </form>
+
+            {retentionRules.length > 0 && (
+              <div className="divide-y divide-[#1E293B] rounded-lg border border-[#1E293B] bg-[#0A0D14]">
+                {retentionRules.map((rule) => (
+                  <div key={rule.id} className="flex items-center justify-between gap-3 px-4 py-2.5 text-xs">
+                    <div>
+                      <p className="font-semibold text-[#F1F5F9]">{rule.name}</p>
+                      <p className="font-mono-data text-[11px] text-[#94A3B8]">
+                        Target: {rule.target} · Delete after {rule.maxAgeDays} days · Deleted {rule.lastDeletedCount ?? 0}
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={async () => setRetentionRules(await deleteRetentionRule(rule.id))}
+                      className="rounded border border-[#1E293B] p-1.5 text-[#94A3B8] hover:text-red-400"
+                    >
+                      <Trash2 size={12} />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </section>
         </div>
       )}
     </div>

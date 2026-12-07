@@ -1,22 +1,34 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  BarChart3,
   Bell,
   BookOpen,
+  Calendar,
   Cast,
+  Dices,
   DownloadCloud,
   Film,
+  FolderHeart,
   FolderOpen,
+  Gamepad2,
   Home,
+  Inbox,
   Layers,
+  LayoutGrid,
   Menu,
+  MonitorSmartphone,
   Music2,
+  Podcast,
+  QrCode,
   Radio,
   RefreshCw,
   Search,
   Settings,
   Shield,
   Smartphone,
+  Sparkles,
   Tv,
+  Upload,
   X,
   Youtube,
 } from 'lucide-react';
@@ -27,41 +39,67 @@ import {
   CatalogResponse,
   LiveTvChannel,
   LiveTvProgram,
+  MediaCollection,
   MediaItem,
+  OmniGridThemePreset,
+  ParentalPolicy,
   PillarId,
   PlaybackProgress,
+  PodcastEpisode,
+  PodcastFeed,
   RadioNowPlaying,
   RadioStation,
   ReadingProgress,
+  RemoteControlCommand,
   ServerCatalogResponse,
   ServerDirectoryConfig,
   TranscodeQuality,
   TranscodingConfig,
+  UiDensityPreset,
+  UserProfile,
   YouTubeChannel,
 } from './types/omnigrid';
 import {
   buildTranscodeUrl,
+  createServerProfile,
   DEFAULT_BRIDGE_SETTINGS,
   DEFAULT_SERVER_CONFIG,
+  deleteCollection,
+  deleteServerProfile,
   deleteServerRadioStation,
   enrichMetadataBatch,
   fetchBridgeGallery,
   fetchCatalog,
+  fetchCollections,
   fetchLyricsText,
+  fetchPodcastFeeds,
+  fetchProfileState,
   fetchRadioNowPlaying,
   fetchServerCatalog,
   fetchServerConfig,
+  fetchServerProfiles,
   fetchServerRadio,
   organizeShortsToGallery,
   refreshAllMetadata,
   restoreServerRadioPresets,
+  saveCollection,
+  saveProfileState,
   saveServerBridgeConfig,
+  saveServerCatalogSnapshot,
   saveServerConfig,
   saveServerRadioStation,
   updateServerRadioStation,
   verifyBridge,
+  verifyServerProfilePin,
 } from './services/bridge';
-import { ingestLocalFiles } from './utils/localMedia';
+import {
+  clearSavedLocalItemsDb,
+  ingestLocalFiles,
+  loadCatalogSnapshotFromDb,
+  loadSavedLocalItemsFromDb,
+  saveCatalogSnapshotToDb,
+  saveLocalItemsToDb,
+} from './utils/localMedia';
 import {
   isShortOrVerticalItem,
   isTvEpisode,
@@ -75,6 +113,12 @@ import {
   updateMediaSessionPosition,
 } from './utils/mediaSession';
 import { useNotifications } from './hooks/useNotifications';
+import { useAudioEngineEq } from './hooks/useAudioEngineEq';
+import { useOfflineMedia } from './hooks/useOfflineMedia';
+import { useTvDpadNavigation } from './hooks/useTvDpadNavigation';
+import { useTvGamepadNav } from './hooks/useTvGamepadNav';
+import { useWatchParty } from './hooks/useWatchParty';
+import { fetchParentalPolicy, sendRemoteHeartbeat } from './services/bridge-mega';
 import { HomeHub } from './components/HomeHub';
 import { CinemaView } from './components/CinemaView';
 import { LiveTvView } from './components/LiveTvView';
@@ -83,16 +127,33 @@ import { RadioView } from './components/RadioView';
 import { LibraryView } from './components/LibraryView';
 import { YouTubeView } from './components/YouTubeView';
 import { ShortsView } from './components/ShortsView';
+import { CollectionsView } from './components/CollectionsView';
+import { PodcastsView, podcastEpisodeToMediaItem } from './components/PodcastsView';
 import { RemoteGrabView } from './components/RemoteGrabView';
 import { AdminDashboardView } from './components/AdminDashboardView';
 import { SettingsView } from './components/SettingsView';
 import { PersistentAudioDock } from './components/PersistentAudioDock';
 import { VideoTheaterModal } from './components/VideoTheaterModal';
+import { VideoMiniPlayer } from './components/VideoMiniPlayer';
 import { MediaDetailModal } from './components/MediaDetailModal';
 import { SpotifyFullPlayerModal } from './components/SpotifyFullPlayerModal';
 import { MetadataEditorModal } from './components/MetadataEditorModal';
+import { ProfileGateModal } from './components/ProfileGateModal';
+import { AudioControlsModal } from './components/AudioControlsModal';
 import { PWAInstallButton } from './components/PWAInstallButton';
 import { OfflineIndicator } from './components/OfflineIndicator';
+import { GlobalSearchModal } from './components/GlobalSearchModal';
+import { UploadModal } from './components/UploadModal';
+import { QrConnectBackupModal } from './components/QrConnectBackupModal';
+import { AnalyticsWrappedModal } from './components/AnalyticsWrappedModal';
+import { GuestShareView } from './components/GuestShareView';
+import { ArtistPageModal } from './components/ArtistPageModal';
+import { RemoteControlModal } from './components/RemoteControlModal';
+import { MultiViewModal } from './components/MultiViewModal';
+import { AmbientScreensaverModal } from './components/AmbientScreensaverModal';
+import { CalendarModal } from './components/CalendarModal';
+import { WatchRouletteModal } from './components/WatchRouletteModal';
+import { RequestsBoardModal } from './components/RequestsBoardModal';
 
 const STORAGE_KEYS = {
   BRIDGE: 'omnigrid_bridge_settings_v3',
@@ -104,6 +165,12 @@ const STORAGE_KEYS = {
   YOUTUBE_CHANNELS: 'omnigrid_yt_channels_v3',
   LIVE_TV_CHANNELS: 'omnigrid_livetv_channels_v3',
   LIVE_TV_PROGRAMS: 'omnigrid_livetv_programs_v3',
+  THEME: 'omnigrid_theme_preset_v1',
+  DENSITY: 'omnigrid_ui_density_v1',
+  BIAS_LIGHTING: 'omnigrid_bias_lighting_v1',
+  HOVER_PREVIEWS: 'omnigrid_hover_previews_v1',
+  SCREENSAVER_MIN: 'omnigrid_screensaver_min_v1',
+  DEVICE_ID: 'omnigrid_remote_device_id_v1',
 };
 
 const PUBLIC_RADIO_PRESETS: RadioStation[] = [
@@ -187,9 +254,11 @@ export default function App() {
   const [isOrganizingShorts, setIsOrganizingShorts] = useState(false);
   const [shortsOrganizeNotice, setShortsOrganizeNotice] = useState<string | null>(null);
   const [isSavingServerConfig, setIsSavingServerConfig] = useState(false);
+  const [isSavingMediaSnapshot, setIsSavingMediaSnapshot] = useState(false);
   const [serverSaveMessage, setServerSaveMessage] = useState<string | null>(null);
 
   const [localItems, setLocalItems] = useState<MediaItem[]>([]);
+  const [localItemsHydrated, setLocalItemsHydrated] = useState(false);
   const [galleryBridgeItems, setGalleryBridgeItems] = useState<MediaItem[]>([]);
   const [customStations, setCustomStations] = useState<RadioStation[]>(() =>
     loadJsonStorage(STORAGE_KEYS.CUSTOM_RADIO, [])
@@ -277,6 +346,167 @@ export default function App() {
   const [radioNowPlaying, setRadioNowPlaying] = useState<RadioNowPlaying | null>(null);
   const [isRefreshingRadio, setIsRefreshingRadio] = useState(false);
 
+  // Profiles, Collections, Podcasts, TV Mode, Mini-Player & Audio DSP states
+  const DEFAULT_PROFILE: UserProfile = {
+    id: 'default',
+    name: 'Primary',
+    avatarColor: '#2563EB',
+    avatarEmoji: '🎬',
+    hasPin: false,
+    kidSafe: false,
+    allowedLibraries: [],
+    createdAt: 0,
+  };
+  const [profiles, setProfiles] = useState<UserProfile[]>([DEFAULT_PROFILE]);
+  const [activeProfile, setActiveProfile] = useState<UserProfile>(DEFAULT_PROFILE);
+  const [showProfileGate, setShowProfileGate] = useState(false);
+  const [collections, setCollections] = useState<MediaCollection[]>([]);
+  const [podcastFeeds, setPodcastFeeds] = useState<PodcastFeed[]>([]);
+  const [tvMode, setTvMode] = useState(false);
+  const [showAudioControls, setShowAudioControls] = useState(false);
+  const [miniPlayerItem, setMiniPlayerItem] = useState<MediaItem | null>(null);
+  const [miniPlayerResumeSec, setMiniPlayerResumeSec] = useState(0);
+  const [showGlobalSearch, setShowGlobalSearch] = useState(false);
+  const [showUploadModal, setShowUploadModal] = useState(false);
+  const [showQrBackup, setShowQrBackup] = useState(false);
+  const [showAnalytics, setShowAnalytics] = useState(false);
+  const [pendingGrabUrl, setPendingGrabUrl] = useState('');
+
+  // Mega-Suite Experience, Theme, Parental Controls & Modal states
+  const [themePreset, setThemePreset] = useState<OmniGridThemePreset>(
+    () => (localStorage.getItem(STORAGE_KEYS.THEME) as OmniGridThemePreset) || 'cyan'
+  );
+  const [uiDensity, setUiDensity] = useState<UiDensityPreset>(
+    () => (localStorage.getItem(STORAGE_KEYS.DENSITY) as UiDensityPreset) || 'balanced'
+  );
+  const [biasLighting, setBiasLighting] = useState<boolean>(
+    () => localStorage.getItem(STORAGE_KEYS.BIAS_LIGHTING) !== 'false'
+  );
+  const [hoverPreviews, setHoverPreviews] = useState<boolean>(
+    () => localStorage.getItem(STORAGE_KEYS.HOVER_PREVIEWS) !== 'false'
+  );
+  const [screensaverMinutes, setScreensaverMinutes] = useState<number>(
+    () => Number(localStorage.getItem(STORAGE_KEYS.SCREENSAVER_MIN) || 0) || 0
+  );
+  const [parentalPolicy, setParentalPolicy] = useState<ParentalPolicy | null>(null);
+  const [artistModalName, setArtistModalName] = useState<string | null>(null);
+  const [showRemoteModal, setShowRemoteModal] = useState(false);
+  const [showMultiViewModal, setShowMultiViewModal] = useState(false);
+  const [showScreensaver, setShowScreensaver] = useState(false);
+  const [showCalendarModal, setShowCalendarModal] = useState(false);
+  const [showRouletteModal, setShowRouletteModal] = useState(false);
+  const [showRequestsModal, setShowRequestsModal] = useState(false);
+  const [localDeviceId] = useState<string>(() => {
+    const existing = localStorage.getItem(STORAGE_KEYS.DEVICE_ID);
+    if (existing) return existing;
+    const next = `og_dev_${Math.random().toString(36).slice(2, 10)}`;
+    localStorage.setItem(STORAGE_KEYS.DEVICE_ID, next);
+    return next;
+  });
+  const radioFailoverTriedRef = useRef<string | null>(null);
+  const shareToken = useMemo(() => {
+    try {
+      return new URLSearchParams(window.location.search).get('share')?.trim() || '';
+    } catch {
+      return '';
+    }
+  }, []);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setShowGlobalSearch((v) => !v);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
+
+  const offlineMedia = useOfflineMedia();
+  const watchParty = useWatchParty(activeProfile.name);
+  const downloadingIdsSet = useMemo(
+    () => new Set(Object.keys(offlineMedia.downloadingIds).filter((k) => offlineMedia.downloadingIds[k])),
+    [offlineMedia.downloadingIds]
+  );
+
+  const activeAudioSrc =
+    audioSession?.mode === 'radio' && audioSession.station
+      ? `/api/radio/stream?url=${encodeURIComponent(audioSession.station.url)}`
+      : audioSession?.item?.streamUrl;
+
+  const pauseAudioForSleep = useCallback(() => {
+    const el = audioRef.current;
+    if (el) el.pause();
+    setIsAudioPlaying(false);
+    updateMediaSessionPlaybackState('paused');
+  }, []);
+
+  const audioDsp = useAudioEngineEq(audioRef, activeAudioSrc, isAudioPlaying, pauseAudioForSleep);
+
+  const handleTvBack = useCallback(() => {
+    if (showAudioControls) return setShowAudioControls(false);
+    if (showProfileGate) return setShowProfileGate(false);
+    if (editingMetadataItem) return setEditingMetadataItem(null);
+    if (showSpotifyPlayer) return setShowSpotifyPlayer(false);
+    if (activeVideo) return setActiveVideo(null);
+    if (detailMediaItem) return setDetailMediaItem(null);
+    if (activePillar !== 'home') setActivePillar('home');
+  }, [
+    showAudioControls,
+    showProfileGate,
+    editingMetadataItem,
+    showSpotifyPlayer,
+    activeVideo,
+    detailMediaItem,
+    activePillar,
+  ]);
+
+  useTvDpadNavigation(tvMode, handleTvBack);
+  useTvGamepadNav(tvMode);
+
+  // Sync Theme Preset & UI Density onto <html> dataset
+  useEffect(() => {
+    document.documentElement.dataset.theme = themePreset;
+    localStorage.setItem(STORAGE_KEYS.THEME, themePreset);
+  }, [themePreset]);
+
+  useEffect(() => {
+    document.documentElement.dataset.density = uiDensity;
+    localStorage.setItem(STORAGE_KEYS.DENSITY, uiDensity);
+  }, [uiDensity]);
+
+  useEffect(() => {
+    localStorage.setItem(STORAGE_KEYS.BIAS_LIGHTING, String(biasLighting));
+  }, [biasLighting]);
+
+  useEffect(() => {
+    localStorage.setItem(STORAGE_KEYS.HOVER_PREVIEWS, String(hoverPreviews));
+  }, [hoverPreviews]);
+
+  useEffect(() => {
+    localStorage.setItem(STORAGE_KEYS.SCREENSAVER_MIN, String(screensaverMinutes));
+  }, [screensaverMinutes]);
+
+  // Ambient Idle Screensaver timer
+  useEffect(() => {
+    if (screensaverMinutes <= 0 || activeVideo) return;
+    let timer = window.setTimeout(() => setShowScreensaver(true), screensaverMinutes * 60_000);
+    const reset = () => {
+      window.clearTimeout(timer);
+      timer = window.setTimeout(() => setShowScreensaver(true), screensaverMinutes * 60_000);
+    };
+    window.addEventListener('mousemove', reset, { passive: true });
+    window.addEventListener('keydown', reset, { passive: true });
+    window.addEventListener('touchstart', reset, { passive: true });
+    return () => {
+      window.clearTimeout(timer);
+      window.removeEventListener('mousemove', reset);
+      window.removeEventListener('keydown', reset);
+      window.removeEventListener('touchstart', reset);
+    };
+  }, [screensaverMinutes, activeVideo]);
+
   // Save settings, progress, custom stations, YouTube & Live TV cache
   useEffect(() => {
     localStorage.setItem(STORAGE_KEYS.BRIDGE, JSON.stringify(bridgeSettings));
@@ -313,6 +543,56 @@ export default function App() {
   useEffect(() => {
     localStorage.setItem(STORAGE_KEYS.LIVE_TV_PROGRAMS, JSON.stringify(liveTvPrograms));
   }, [liveTvPrograms]);
+
+  // Restore saved browser-loaded local media + cached catalogs immediately across restarts
+  useEffect(() => {
+    let active = true;
+    (async () => {
+      try {
+        const [savedLocal, savedSrvCat, savedBridgeCat] = await Promise.all([
+          loadSavedLocalItemsFromDb(),
+          loadCatalogSnapshotFromDb<ServerCatalogResponse>('server_catalog'),
+          loadCatalogSnapshotFromDb<CatalogResponse>('bridge_catalog'),
+        ]);
+        if (!active) return;
+        if (savedLocal.length > 0) {
+          setLocalItems((prev) => {
+            const map = new Map(savedLocal.map((i) => [i.id, i]));
+            prev.forEach((i) => map.set(i.id, i));
+            return Array.from(map.values());
+          });
+        }
+        if (savedSrvCat) {
+          setServerCatalog((prev) => prev || savedSrvCat);
+        }
+        if (savedBridgeCat) {
+          setCatalog((prev) => prev || savedBridgeCat);
+        }
+      } finally {
+        if (active) setLocalItemsHydrated(true);
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!localItemsHydrated) return;
+    saveLocalItemsToDb(localItems).catch(() => {});
+  }, [localItems, localItemsHydrated]);
+
+  useEffect(() => {
+    if (serverCatalog) {
+      saveCatalogSnapshotToDb('server_catalog', serverCatalog).catch(() => {});
+    }
+  }, [serverCatalog]);
+
+  useEffect(() => {
+    if (catalog) {
+      saveCatalogSnapshotToDb('bridge_catalog', catalog).catch(() => {});
+    }
+  }, [catalog]);
 
   const applyEnrichmentToBridge = useCallback(async (cat: CatalogResponse) => {
     const candidates = [...(cat.cinema || []), ...(cat.music || []), ...(cat.books || []), ...(cat.audiobooks || [])];
@@ -417,9 +697,9 @@ export default function App() {
     }
   }, []);
 
-  const syncServerDirectories = useCallback(async () => {
+  const syncServerDirectories = useCallback(async (forceRefresh = false) => {
     try {
-      const cat = await fetchServerCatalog();
+      const cat = await fetchServerCatalog(forceRefresh);
       setServerCatalog(cat);
       const newTotal =
         cat.counts.movies +
@@ -447,10 +727,10 @@ export default function App() {
   }, [addNotification]);
 
   const syncAllCatalogs = useCallback(
-    async (settingsToUse: BridgeSettings) => {
+    async (settingsToUse: BridgeSettings, forceRefresh = true) => {
       setIsSyncing(true);
       try {
-        await syncServerDirectories();
+        await syncServerDirectories(forceRefresh);
         if (settingsToUse.serverUrl.trim() && settingsToUse.token.trim()) {
           await syncBridge(settingsToUse);
         } else {
@@ -514,10 +794,112 @@ export default function App() {
     if (bridgeSettings.liveTvM3uUrl || bridgeSettings.liveTvEpgUrl) {
       syncLiveTvSources(bridgeSettings.liveTvM3uUrl, bridgeSettings.liveTvEpgUrl);
     }
+    // Boot server profiles, collections, podcasts, and SSE live notifications
+    fetchServerProfiles()
+      .then((list) => {
+        if (!cancelled && list.length > 0) {
+          setProfiles(list);
+          const storedId = localStorage.getItem('omnigrid_active_profile_id');
+          const matched = list.find((p) => p.id === storedId) || list[0];
+          setActiveProfile(matched);
+        }
+      })
+      .catch(() => {});
+
+    fetchCollections()
+      .then((cols) => {
+        if (!cancelled) setCollections(cols);
+      })
+      .catch(() => {});
+
+    fetchPodcastFeeds()
+      .then((feeds) => {
+        if (!cancelled) setPodcastFeeds(feeds);
+      })
+      .catch(() => {});
+
+    let sse: EventSource | null = null;
+    try {
+      sse = new EventSource('/api/server/events');
+      sse.addEventListener('library:updated', (evt) => {
+        try {
+          const info = JSON.parse((evt as MessageEvent).data) as { summary?: string };
+          syncServerDirectories();
+          if (info?.summary) {
+            addNotification({
+              title: 'Library Auto-Watch',
+              body: info.summary,
+              kind: 'media',
+              targetPillar: 'home',
+            });
+          }
+        } catch {
+          // Ignore malformed event
+        }
+      });
+      sse.addEventListener('dvr:completed', (evt) => {
+        try {
+          const job = JSON.parse((evt as MessageEvent).data) as { title?: string };
+          syncServerDirectories();
+          addNotification({
+            title: 'DVR Recording Finished',
+            body: `${job?.title || 'Live TV recording'} is ready in your library.`,
+            kind: 'livetv',
+            targetPillar: 'livetv',
+          });
+        } catch {
+          // Ignore
+        }
+      });
+    } catch {
+      // SSE optional if unavailable
+    }
+
+    return () => {
+      cancelled = true;
+      sse?.close();
+    };
+  }, []);
+
+  // Load & persist active profile watch state
+  const profileLoadedRef = useRef<string | null>(null);
+  useEffect(() => {
+    let cancelled = false;
+    localStorage.setItem('omnigrid_active_profile_id', activeProfile.id);
+    fetchProfileState(activeProfile.id)
+      .then((st) => {
+        if (cancelled) return;
+        profileLoadedRef.current = activeProfile.id;
+        if (Object.keys(st.progressMap || {}).length > 0 || activeProfile.id !== 'default') {
+          setProgressMap(st.progressMap || {});
+        }
+        if (Object.keys(st.readingProgressMap || {}).length > 0 || activeProfile.id !== 'default') {
+          setReadingProgressMap(st.readingProgressMap || {});
+        }
+      })
+      .catch(() => {
+        profileLoadedRef.current = activeProfile.id;
+      });
+    fetchParentalPolicy(activeProfile.id)
+      .then((pol) => {
+        if (!cancelled) setParentalPolicy(pol);
+      })
+      .catch(() => {});
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [activeProfile.id, showProfileGate]);
+
+  useEffect(() => {
+    if (profileLoadedRef.current !== activeProfile.id) return;
+    const timer = window.setTimeout(() => {
+      saveProfileState(activeProfile.id, {
+        progressMap,
+        readingProgressMap,
+      }).catch(() => {});
+    }, 1500);
+    return () => window.clearTimeout(timer);
+  }, [activeProfile.id, progressMap, readingProgressMap]);
 
   const handleRefreshAllMetadata = useCallback(async () => {
     setIsRefreshingMetadata(true);
@@ -569,6 +951,32 @@ export default function App() {
     }
   };
 
+  const handleSaveExistingMedia = useCallback(async () => {
+    setIsSavingMediaSnapshot(true);
+    setServerSaveMessage(null);
+    try {
+      const [srvRes, localSavedCount] = await Promise.all([
+        saveServerCatalogSnapshot(),
+        saveLocalItemsToDb(localItems),
+      ]);
+      if (serverCatalog) {
+        await saveCatalogSnapshotToDb('server_catalog', serverCatalog);
+      }
+      if (catalog) {
+        await saveCatalogSnapshotToDb('bridge_catalog', catalog);
+      }
+      setServerSaveMessage(
+        `Saved ${srvRes.totalItems} server media items and ${localSavedCount} browser media files for instant restore on restart.`
+      );
+    } catch (err) {
+      setServerSaveMessage(
+        err instanceof Error ? err.message : 'Failed to save existing media snapshot.'
+      );
+    } finally {
+      setIsSavingMediaSnapshot(false);
+    }
+  }, [catalog, localItems, serverCatalog]);
+
   const handleSaveAndTestSettings = async (next: BridgeSettings) => {
     setBridgeSettings(next);
     await syncBridge(next);
@@ -585,6 +993,50 @@ export default function App() {
     bridgeSettings.youtubeFolderName?.trim() ||
     connectedServer?.libraries?.youtube ||
     'YouTube';
+
+  const isLibraryAllowed = useCallback(
+    (libKey: string) => {
+      if (parentalPolicy?.blockedLibraries?.includes(libKey)) return false;
+      if (!activeProfile.kidSafe || activeProfile.allowedLibraries.length === 0) return true;
+      return activeProfile.allowedLibraries.includes(libKey);
+    },
+    [activeProfile, parentalPolicy]
+  );
+
+  const isItemAllowedByParental = useCallback(
+    (item: MediaItem) => {
+      if (!parentalPolicy) return true;
+      const blockedGenres = new Set(
+        (parentalPolicy.blockedGenres || []).map((g) => g.trim().toLowerCase()).filter(Boolean)
+      );
+      if (
+        blockedGenres.size > 0 &&
+        (item.genres || []).some((g) => blockedGenres.has(g.trim().toLowerCase()))
+      ) {
+        return false;
+      }
+      if (parentalPolicy.maxAgeRating && parentalPolicy.maxAgeRating !== 'ALL') {
+        const order: Record<string, number> = {
+          G: 1,
+          'TV-G': 1,
+          'TV-Y': 1,
+          PG: 2,
+          'TV-PG': 2,
+          'PG-13': 3,
+          'TV-14': 3,
+          R: 4,
+          'NC-17': 5,
+          'TV-MA': 5,
+        };
+        const cap = order[parentalPolicy.maxAgeRating] ?? 99;
+        const raw = (item.rating || '').toUpperCase().trim();
+        const itemRank = order[raw];
+        if (itemRank !== undefined && itemRank > cap) return false;
+      }
+      return true;
+    },
+    [parentalPolicy]
+  );
 
   const dedupeById = useCallback(
     (lists: MediaItem[][]): MediaItem[] => {
@@ -627,55 +1079,88 @@ export default function App() {
     [bridgeMetadataMap]
   );
 
-  // Merge Server Directories + MediaGrabber catalog + Browser local files
+  // Merge Server Directories + MediaGrabber catalog + Browser local files (applying profile kid-safe & parental filters)
   const cinemaItems = useMemo(
     () =>
       dedupeById([
-        serverCatalog?.movies || [],
-        serverCatalog?.tvShows || [],
-        serverCatalog?.youtube || [],
+        isLibraryAllowed('movies') ? serverCatalog?.movies || [] : [],
+        isLibraryAllowed('tv') ? serverCatalog?.tvShows || [] : [],
+        isLibraryAllowed('youtube') ? serverCatalog?.youtube || [] : [],
         catalog?.cinema || [],
         localItems.filter((i) => i.kind === 'cinema'),
-      ]),
-    [serverCatalog, catalog, localItems, dedupeById]
+      ]).filter(isItemAllowedByParental),
+    [serverCatalog, catalog, localItems, dedupeById, isLibraryAllowed, isItemAllowedByParental]
   );
   const musicItems = useMemo(
     () =>
       dedupeById([
-        serverCatalog?.music || [],
-        catalog?.music || [],
+        isLibraryAllowed('music') ? serverCatalog?.music || [] : [],
+        isLibraryAllowed('music') ? catalog?.music || [] : [],
         localItems.filter((i) => i.kind === 'music'),
-      ]),
-    [serverCatalog, catalog, localItems, dedupeById]
+      ]).filter(isItemAllowedByParental),
+    [serverCatalog, catalog, localItems, dedupeById, isLibraryAllowed, isItemAllowedByParental]
   );
   const audiobookItems = useMemo(
     () =>
       dedupeById([
-        serverCatalog?.audiobooks || [],
-        catalog?.audiobooks || [],
+        isLibraryAllowed('books') ? serverCatalog?.audiobooks || [] : [],
+        isLibraryAllowed('books') ? catalog?.audiobooks || [] : [],
         localItems.filter((i) => i.kind === 'audiobook'),
-      ]),
-    [serverCatalog, catalog, localItems, dedupeById]
+      ]).filter(isItemAllowedByParental),
+    [serverCatalog, catalog, localItems, dedupeById, isLibraryAllowed, isItemAllowedByParental]
   );
   const bookItems = useMemo(
     () =>
       dedupeById([
-        serverCatalog?.comics || [],
-        serverCatalog?.books || [],
-        catalog?.books || [],
+        isLibraryAllowed('comics') ? serverCatalog?.comics || [] : [],
+        isLibraryAllowed('books') ? serverCatalog?.books || [] : [],
+        isLibraryAllowed('books') ? catalog?.books || [] : [],
         localItems.filter((i) => i.kind === 'book'),
-      ]),
-    [serverCatalog, catalog, localItems, dedupeById]
+      ]).filter(isItemAllowedByParental),
+    [serverCatalog, catalog, localItems, dedupeById, isLibraryAllowed, isItemAllowedByParental]
   );
 
   const shortsAndGalleryItems = useMemo(
     () =>
       dedupeById([
-        serverCatalog?.gallery || [],
-        galleryBridgeItems,
+        isLibraryAllowed('gallery') ? serverCatalog?.gallery || [] : [],
+        isLibraryAllowed('gallery') ? galleryBridgeItems : [],
         cinemaItems.filter((i) => isShortOrVerticalItem(i)),
-      ]),
-    [serverCatalog, galleryBridgeItems, cinemaItems, dedupeById]
+      ]).filter(isItemAllowedByParental),
+    [serverCatalog, galleryBridgeItems, cinemaItems, dedupeById, isLibraryAllowed, isItemAllowedByParental]
+  );
+
+  const allCollectionMediaItems = useMemo(
+    () =>
+      dedupeById([cinemaItems, shortsAndGalleryItems, musicItems, bookItems, audiobookItems]),
+    [cinemaItems, shortsAndGalleryItems, musicItems, bookItems, audiobookItems, dedupeById]
+  );
+
+  const handleToggleOfflineMedia = useCallback(
+    async (item: MediaItem) => {
+      if (offlineMedia.isOfflinePinned(item.id)) {
+        await offlineMedia.unpinMediaOffline(item.id);
+      } else {
+        await offlineMedia.pinMediaOffline(item);
+      }
+    },
+    [offlineMedia]
+  );
+
+  const handleAddToCollection = useCallback(
+    async (collectionId: string, itemId: string) => {
+      const target = collections.find((c) => c.id === collectionId);
+      if (!target) return;
+      const nextIds = target.itemIds.includes(itemId)
+        ? target.itemIds
+        : [...target.itemIds, itemId];
+      const updated = await saveCollection({
+        ...target,
+        itemIds: nextIds,
+      });
+      setCollections(updated);
+    },
+    [collections]
   );
 
   const youtubeSourceShortsCount = useMemo(
@@ -966,6 +1451,7 @@ export default function App() {
           }
         };
         el.play().catch(() => {});
+        audioDsp.triggerVolumeFadeIn(audioVolume, audioMuted);
       }
 
       updateMediaSessionMetadata({
@@ -987,7 +1473,7 @@ export default function App() {
         }
       }
     },
-    [audiobookRate, bridgeSettings, lyricsCache, progressMap]
+    [audiobookRate, audioDsp, audioMuted, audioVolume, bridgeSettings, lyricsCache, progressMap, transcodingConfig?.enabled]
   );
 
   const handleFetchLyricsForTrack = useCallback(
@@ -1006,6 +1492,7 @@ export default function App() {
   );
 
   const startRadioStation = useCallback((station: RadioStation) => {
+    radioFailoverTriedRef.current = null;
     setRadioNowPlaying(null);
     setAudioSession({
       mode: 'radio',
@@ -1028,6 +1515,40 @@ export default function App() {
       artworkUrl: station.favicon,
     });
   }, []);
+
+  // Background Audio-Only Mode for Videos (concerts, podcasts, YouTube essays)
+  const handleListenAudioOnly = useCallback(
+    (item: MediaItem, currentSec: number) => {
+      setActiveVideo(null);
+      setMiniPlayerItem(null);
+      setRadioNowPlaying(null);
+      setAudioSession({
+        mode: 'music',
+        item,
+        queue: [item],
+        queueIndex: 0,
+      });
+      const el = audioRef.current;
+      if (el) {
+        el.src = item.streamUrl;
+        el.onloadedmetadata = () => {
+          setAudioDuration(el.duration || 0);
+          if (currentSec > 1 && currentSec < (el.duration || Infinity)) {
+            el.currentTime = currentSec;
+          }
+        };
+        el.play().catch(() => {});
+        audioDsp.triggerVolumeFadeIn(audioVolume, audioMuted);
+      }
+      updateMediaSessionMetadata({
+        title: item.title,
+        artist: item.artist || 'Audio-Only Video Stream',
+        album: item.album || 'OmniGrid Background Audio',
+        artworkUrl: item.artworkUrl,
+      });
+    },
+    [audioDsp, audioMuted, audioVolume]
+  );
 
   const pollRadioMetadata = useCallback(
     async (station: RadioStation, forceRefresh = false) => {
@@ -1123,6 +1644,38 @@ export default function App() {
     el.currentTime = Math.max(0, Math.min(el.duration || Infinity, el.currentTime + deltaSec));
   }, []);
 
+  const handleReorderQueue = useCallback((nextQueue: MediaItem[]) => {
+    setAudioSession((prev) => {
+      if (!prev) return prev;
+      const curId = prev.item?.id;
+      const nextIdx = curId ? Math.max(0, nextQueue.findIndex((i) => i.id === curId)) : 0;
+      return { ...prev, queue: nextQueue, queueIndex: nextIdx };
+    });
+  }, []);
+
+  const handlePlaySimilar = useCallback(
+    (seed: MediaItem) => {
+      const seedGenres = new Set((seed.genres || []).map((g) => g.toLowerCase()));
+      const seedArtist = (seed.artist || '').toLowerCase();
+      const similar = musicItems
+        .filter((m) => m.id !== seed.id)
+        .map((m) => {
+          let score = 0;
+          if (seedArtist && (m.artist || '').toLowerCase() === seedArtist) score += 3;
+          for (const g of m.genres || []) {
+            if (seedGenres.has(g.toLowerCase())) score += 2;
+          }
+          if (seed.year && m.year && String(seed.year) === String(m.year)) score += 1;
+          return { m, score };
+        })
+        .sort((a, b) => b.score - a.score)
+        .slice(0, 24)
+        .map((x) => x.m);
+      startTrack(seed, [seed, ...similar]);
+    },
+    [musicItems, startTrack]
+  );
+
   // Wire OS lockscreen / CarPlay MediaSession action handlers
   useEffect(() => {
     bindMediaSessionHandlers({
@@ -1152,6 +1705,116 @@ export default function App() {
     el.playbackRate = audiobookRate;
   }, [audiobookRate, audioSession?.mode]);
 
+  // Phone-to-TV Remote Control heartbeat & incoming SSE command handler
+  useEffect(() => {
+    const pushBeat = () => {
+      sendRemoteHeartbeat({
+        deviceId: localDeviceId,
+        name: `${activeProfile.name} (${navigator.platform || 'Browser'})`,
+        platform: navigator.platform || 'Web Browser',
+        activePillar,
+        nowPlayingTitle:
+          activeVideo?.title || audioSession?.station?.name || audioSession?.item?.title || undefined,
+        nowPlayingKind: activeVideo ? 'video' : audioSession?.mode || undefined,
+        positionSec: Math.round(audioCurrentTime),
+        paused: !(activeVideo || isAudioPlaying),
+        volume: audioMuted ? 0 : audioVolume,
+      });
+    };
+    pushBeat();
+    const hbTimer = window.setInterval(pushBeat, 10000);
+    return () => window.clearInterval(hbTimer);
+  }, [
+    localDeviceId,
+    activeProfile.name,
+    activePillar,
+    activeVideo?.id,
+    activeVideo?.title,
+    audioSession?.mode,
+    audioSession?.item?.title,
+    audioSession?.station?.name,
+    isAudioPlaying,
+    audioVolume,
+    audioMuted,
+  ]);
+
+  useEffect(() => {
+    let remoteSse: EventSource | null = null;
+    try {
+      remoteSse = new EventSource(
+        `/api/server/remote/events?deviceId=${encodeURIComponent(localDeviceId)}`
+      );
+      remoteSse.addEventListener('command', (evt) => {
+        try {
+          const cmd = JSON.parse((evt as MessageEvent).data) as RemoteControlCommand;
+          const el = audioRef.current;
+          switch (cmd.action) {
+            case 'play':
+              el?.play().catch(() => {});
+              break;
+            case 'pause':
+              el?.pause();
+              break;
+            case 'toggle':
+              toggleAudioPlay();
+              break;
+            case 'seek':
+              if (typeof cmd.value === 'number') handleSkipDelta(cmd.value);
+              break;
+            case 'volume':
+              if (typeof cmd.value === 'number') {
+                setAudioVolume(Math.max(0, Math.min(1, cmd.value)));
+                if (cmd.value > 0) setAudioMuted(false);
+              }
+              break;
+            case 'mute':
+              setAudioMuted((m) => !m);
+              break;
+            case 'next':
+              handleNextTrack();
+              break;
+            case 'prev':
+              handlePrevTrack();
+              break;
+            case 'load_item':
+              if (cmd.mediaId) {
+                const target = allCollectionMediaItems.find((i) => i.id === cmd.mediaId);
+                if (target) {
+                  if (target.kind === 'cinema') {
+                    setActiveVideo(target);
+                  } else if (target.kind === 'music') {
+                    setActivePillar('music');
+                    startTrack(target, musicItems);
+                  } else if (target.kind === 'audiobook') {
+                    setActivePillar('books');
+                    startTrack(target, audiobookItems);
+                  }
+                }
+              }
+              break;
+          }
+        } catch {
+          // ignore malformed remote command
+        }
+      });
+    } catch {
+      // ignore SSE error
+    }
+    return () => {
+      remoteSse?.close();
+    };
+  }, [
+    localDeviceId,
+    toggleAudioPlay,
+    handleSkipDelta,
+    handleNextTrack,
+    handlePrevTrack,
+    allCollectionMediaItems,
+    musicItems,
+    audiobookItems,
+    startTrack,
+  ]);
+
   const {
     movies: movieItems,
     tvShows: tvShowItems,
@@ -1174,8 +1837,10 @@ export default function App() {
     { id: 'youtube', label: 'YouTube', icon: <Youtube size={18} />, accent: '#EF4444' },
     { id: 'shorts', label: 'Shorts & Gallery', icon: <Smartphone size={18} />, accent: '#EC4899' },
     { id: 'music', label: 'Music', icon: <Music2 size={18} />, accent: '#06B6D4' },
+    { id: 'podcasts', label: 'Podcasts', icon: <Podcast size={18} />, accent: '#06B6D4' },
     { id: 'comics', label: 'Comics', icon: <Layers size={18} />, accent: '#A855F7' },
     { id: 'books', label: 'Books & Audio', icon: <BookOpen size={18} />, accent: '#8B5CF6' },
+    { id: 'collections', label: 'Collections & Offline', icon: <FolderHeart size={18} />, accent: '#EC4899' },
     { id: 'radio', label: 'Live Radio', icon: <Radio size={18} />, accent: '#F59E0B' },
     { id: 'grab', label: 'Remote Grab', icon: <DownloadCloud size={18} />, accent: '#2563EB' },
     { id: 'admin', label: 'Admin Dashboard', icon: <Shield size={18} />, accent: '#10B981' },
@@ -1229,6 +1894,10 @@ export default function App() {
     liveTvChannels,
   ]);
 
+  if (shareToken) {
+    return <GuestShareView token={shareToken} />;
+  }
+
   return (
     <div
       className="flex min-h-screen bg-[#0A0D14] text-[#F1F5F9]"
@@ -1280,6 +1949,12 @@ export default function App() {
           }
         }}
         onEnded={() => {
+          if (audioDsp.sleepEndOfTrack) {
+            audioDsp.cancelSleepTimer();
+            setIsAudioPlaying(false);
+            updateMediaSessionPlaybackState('paused');
+            return;
+          }
           if (audioSession?.mode === 'music') {
             if (repeatMode === 'one' && audioRef.current) {
               audioRef.current.currentTime = 0;
@@ -1295,6 +1970,17 @@ export default function App() {
         onError={() => {
           const el = audioRef.current;
           const item = audioSession?.item;
+          if (
+            el &&
+            audioSession?.mode === 'radio' &&
+            audioSession.station?.backupUrl &&
+            radioFailoverTriedRef.current !== audioSession.station.id
+          ) {
+            radioFailoverTriedRef.current = audioSession.station.id;
+            el.src = `/api/radio/stream?url=${encodeURIComponent(audioSession.station.backupUrl)}`;
+            el.play().catch(() => {});
+            return;
+          }
           if (
             el &&
             item &&
@@ -1392,6 +2078,87 @@ export default function App() {
           })}
         </nav>
 
+        {/* Mega-Suite Quick Launch Strip */}
+        <div className="border-t border-[#1E293B] px-3 py-2.5">
+          <p className="mb-1.5 px-1 font-mono-data text-[10px] uppercase tracking-wider text-[#64748B]">
+            Quick Utilities
+          </p>
+          <div className="grid grid-cols-3 gap-1.5">
+            <button
+              type="button"
+              onClick={() => {
+                setShowRemoteModal(true);
+                setMobileNavOpen(false);
+              }}
+              title="Phone-to-TV Remote Control"
+              className="flex flex-col items-center gap-1 rounded-lg border border-[#1E293B] bg-[#111622] py-1.5 text-[10px] text-[#CBD5E1] hover:border-[#38BDF8] hover:text-white"
+            >
+              <MonitorSmartphone size={13} className="text-[#38BDF8]" />
+              Remote
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setShowMultiViewModal(true);
+                setMobileNavOpen(false);
+              }}
+              title="Multi-View 4-Screen Grid"
+              className="flex flex-col items-center gap-1 rounded-lg border border-[#1E293B] bg-[#111622] py-1.5 text-[10px] text-[#CBD5E1] hover:border-[#38BDF8] hover:text-white"
+            >
+              <LayoutGrid size={13} className="text-[#2563EB]" />
+              Multi-View
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setShowCalendarModal(true);
+                setMobileNavOpen(false);
+              }}
+              title="DVR, Grabber & Release Calendar"
+              className="flex flex-col items-center gap-1 rounded-lg border border-[#1E293B] bg-[#111622] py-1.5 text-[10px] text-[#CBD5E1] hover:border-[#38BDF8] hover:text-white"
+            >
+              <Calendar size={13} className="text-[#F59E0B]" />
+              Calendar
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setShowRouletteModal(true);
+                setMobileNavOpen(false);
+              }}
+              title="What Should We Watch? Roulette"
+              className="flex flex-col items-center gap-1 rounded-lg border border-[#1E293B] bg-[#111622] py-1.5 text-[10px] text-[#CBD5E1] hover:border-[#38BDF8] hover:text-white"
+            >
+              <Dices size={13} className="text-[#EC4899]" />
+              Roulette
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setShowRequestsModal(true);
+                setMobileNavOpen(false);
+              }}
+              title="Household Media Requests"
+              className="flex flex-col items-center gap-1 rounded-lg border border-[#1E293B] bg-[#111622] py-1.5 text-[10px] text-[#CBD5E1] hover:border-[#38BDF8] hover:text-white"
+            >
+              <Inbox size={13} className="text-[#10B981]" />
+              Requests
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setShowScreensaver(true);
+                setMobileNavOpen(false);
+              }}
+              title="Ambient TV Photo Frame Screensaver"
+              className="flex flex-col items-center gap-1 rounded-lg border border-[#1E293B] bg-[#111622] py-1.5 text-[10px] text-[#CBD5E1] hover:border-[#38BDF8] hover:text-white"
+            >
+              <Sparkles size={13} className="text-[#8B5CF6]" />
+              Frame
+            </button>
+          </div>
+        </div>
+
         {/* Bottom Connection & Library Summary */}
         <div className="border-t border-[#1E293B] p-4">
           <button
@@ -1434,18 +2201,28 @@ export default function App() {
               <Menu size={18} />
             </button>
 
-            <div className="relative w-full max-w-md">
-              <Search
-                size={15}
-                className="pointer-events-none absolute top-1/2 left-3.5 -translate-y-1/2 text-[#94A3B8]"
-              />
-              <input
-                type="search"
-                value={globalQuery}
-                onChange={(e) => setGlobalQuery(e.target.value)}
-                placeholder="Search cinema, Live TV, YouTube, music, books..."
-                className="h-9 w-full rounded-full border border-[#1E293B] bg-[#111622]/90 pr-4 pl-10 text-sm text-[#F1F5F9] placeholder:text-[#94A3B8]/60 transition-colors focus:border-[#2563EB]"
-              />
+            <div className="relative flex w-full max-w-md items-center gap-2">
+              <div className="relative flex-1">
+                <Search
+                  size={15}
+                  className="pointer-events-none absolute top-1/2 left-3.5 -translate-y-1/2 text-[#94A3B8]"
+                />
+                <input
+                  type="search"
+                  value={globalQuery}
+                  onChange={(e) => setGlobalQuery(e.target.value)}
+                  placeholder="Search cinema, Live TV, YouTube, music, books..."
+                  className="h-9 w-full rounded-full border border-[#1E293B] bg-[#111622]/90 pr-4 pl-10 text-sm text-[#F1F5F9] placeholder:text-[#94A3B8]/60 transition-colors focus:border-[#2563EB]"
+                />
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowGlobalSearch(true)}
+                title="Command Palette Search (Cmd/Ctrl + K)"
+                className="hidden sm:inline-flex h-9 items-center gap-1 rounded-full border border-[#1E293B] bg-[#111622] px-3 font-mono-data text-[11px] text-[#94A3B8] hover:border-[#2563EB] hover:text-white whitespace-nowrap shrink-0"
+              >
+                ⌘K
+              </button>
 
               {globalQuery.trim().length > 0 && (
                 <div className="absolute top-11 right-0 left-0 z-50 max-h-80 overflow-y-auto rounded-xl border border-[#1E293B] bg-[#0B0F18] p-2 shadow-2xl">
@@ -1549,6 +2326,36 @@ export default function App() {
           <div className="flex items-center gap-2 shrink-0">
             <PWAInstallButton compact />
 
+            <button
+              type="button"
+              onClick={() => setTvMode((t) => !t)}
+              title="Toggle TV / Remote D-Pad Mode"
+              aria-label="Toggle TV D-Pad Mode"
+              className={`hidden sm:inline-flex h-9 items-center gap-1.5 rounded-full border px-3 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                tvMode
+                  ? 'border-[#38BDF8] bg-[#38BDF8]/15 text-[#38BDF8]'
+                  : 'border-[#1E293B] bg-[#111622] text-[#CBD5E1] hover:text-white'
+              }`}
+            >
+              <Gamepad2 size={14} />
+              <span>{tvMode ? 'TV Mode On' : 'TV Mode'}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setShowProfileGate(true)}
+              aria-label={`Active Profile: ${activeProfile.name}`}
+              className="inline-flex h-9 items-center gap-2 rounded-full border border-[#1E293B] bg-[#111622] pr-3 pl-1.5 text-xs font-medium text-[#F1F5F9] hover:border-[#2563EB] whitespace-nowrap shrink-0"
+            >
+              <span
+                className="flex h-6 w-6 items-center justify-center rounded-full text-xs"
+                style={{ backgroundColor: activeProfile.avatarColor }}
+              >
+                {activeProfile.avatarEmoji || activeProfile.name.charAt(0).toUpperCase()}
+              </span>
+              <span className="hidden md:inline">{activeProfile.name}</span>
+            </button>
+
             {/* Notifications Bell & Inbox Popover */}
             <div className="relative">
               <button
@@ -1620,6 +2427,36 @@ export default function App() {
                 </div>
               )}
             </div>
+
+            <button
+              type="button"
+              onClick={() => setShowUploadModal(true)}
+              title="Upload Media to Server"
+              aria-label="Upload Media to Server"
+              className="flex h-9 w-9 items-center justify-center rounded-full border border-[#1E293B] bg-[#111622] text-[#CBD5E1] hover:border-[#2563EB] hover:text-white shrink-0"
+            >
+              <Upload size={15} />
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setShowAnalytics(true)}
+              title="Activity & Wrapped Stats"
+              aria-label="Activity & Wrapped Stats"
+              className="hidden sm:flex h-9 w-9 items-center justify-center rounded-full border border-[#1E293B] bg-[#111622] text-[#CBD5E1] hover:border-violet-400 hover:text-white shrink-0"
+            >
+              <BarChart3 size={15} />
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setShowQrBackup(true)}
+              title="QR Connect & Backup"
+              aria-label="QR Connect & Backup"
+              className="hidden sm:flex h-9 w-9 items-center justify-center rounded-full border border-[#1E293B] bg-[#111622] text-[#CBD5E1] hover:border-[#38BDF8] hover:text-white shrink-0"
+            >
+              <QrCode size={15} />
+            </button>
 
             <button
               type="button"
@@ -1703,6 +2540,7 @@ export default function App() {
               items={activePillar === 'movies' ? movieItems : tvShowItems}
               progressMap={progressMap}
               isRefreshingMetadata={isRefreshingMetadata}
+              hoverPreviews={hoverPreviews}
               onSelectVideo={(item) => setDetailMediaItem(item)}
               onQuickPlay={(item) => {
                 setPendingVideoQuality(undefined);
@@ -1735,6 +2573,8 @@ export default function App() {
               onToggleReminder={toggleReminder}
               onUpdateBridgeSettings={setBridgeSettings}
               onGoToSettings={() => setActivePillar('settings')}
+              onOpenMultiView={() => setShowMultiViewModal(true)}
+              onOpenCalendar={() => setShowCalendarModal(true)}
             />
           )}
 
@@ -1826,6 +2666,71 @@ export default function App() {
               onFetchLyrics={handleFetchLyricsForTrack}
               onOpenLocalFiles={() => fileInputRef.current?.click()}
               onRefreshMetadata={handleRefreshAllMetadata}
+              onOpenArtist={(name) => setArtistModalName(name)}
+            />
+          )}
+
+          {activePillar === 'podcasts' && (
+            <PodcastsView
+              feeds={podcastFeeds}
+              activeAudioId={audioSession?.item?.id}
+              isPlaying={isAudioPlaying}
+              bridgeSettings={bridgeSettings}
+              silenceSkip={audioDsp.eqSettings.silenceSkip}
+              onToggleSilenceSkip={audioDsp.toggleSilenceSkip}
+              onFeedsChange={setPodcastFeeds}
+              onPlayEpisode={(feed: PodcastFeed, episode: PodcastEpisode, startSec?: number) => {
+                const queue = feed.episodes.map((e) => podcastEpisodeToMediaItem(feed, e));
+                const target = podcastEpisodeToMediaItem(feed, episode);
+                startTrack(target, queue);
+                if (typeof startSec === 'number' && startSec > 0) {
+                  window.setTimeout(() => {
+                    if (audioRef.current) audioRef.current.currentTime = startSec;
+                  }, 350);
+                }
+              }}
+              onTogglePlay={toggleAudioPlay}
+            />
+          )}
+
+          {activePillar === 'collections' && (
+            <CollectionsView
+              collections={collections}
+              allItems={allCollectionMediaItems}
+              progressMap={progressMap}
+              offlineItems={offlineMedia.cachedItems}
+              totalOfflineBytes={offlineMedia.totalCachedBytes}
+              onSaveCollection={async (payload) => {
+                const next = await saveCollection(payload);
+                setCollections(next);
+              }}
+              onDeleteCollection={async (id) => {
+                const next = await deleteCollection(id);
+                setCollections(next);
+              }}
+              onPlayMediaItem={(item) => {
+                if (item.kind === 'cinema') {
+                  setPendingVideoQuality(undefined);
+                  setActiveVideo(item);
+                } else if (item.kind === 'music') {
+                  setActivePillar('music');
+                  startTrack(item, musicItems);
+                } else if (item.kind === 'audiobook') {
+                  setActivePillar('books');
+                  startTrack(item, audiobookItems);
+                } else {
+                  setActivePillar('books');
+                  setExternalOpenBook(item);
+                }
+              }}
+              onUnpinOffline={offlineMedia.unpinMediaOffline}
+              onClearOffline={offlineMedia.clearAllOfflineMedia}
+              onSendToGrabber={(queryOrTitle) => {
+                setPendingGrabUrl(queryOrTitle);
+                setActivePillar('grab');
+              }}
+              onOpenRoulette={() => setShowRouletteModal(true)}
+              onOpenRequests={() => setShowRequestsModal(true)}
             />
           )}
 
@@ -1839,6 +2744,14 @@ export default function App() {
               isSyncingBridge={isSyncingRadio}
               pollIntervalSec={bridgeSettings.radioPollIntervalSec}
               hiddenCount={effectiveHiddenIds.length}
+              sleepRemainingSec={audioDsp.sleepRemainingSec}
+              onSetSleepMinutes={audioDsp.setSleepTimerMinutes}
+              onCancelSleep={audioDsp.cancelSleepTimer}
+              onOpenArtist={(name) => setArtistModalName(name)}
+              onSendToGrabber={(q) => {
+                setPendingGrabUrl(q);
+                setActivePillar('grab');
+              }}
               onPlayStation={startRadioStation}
               onTogglePlay={toggleAudioPlay}
               onRefreshNowPlaying={() => {
@@ -1870,6 +2783,9 @@ export default function App() {
               onOpenLocalFiles={() => fileInputRef.current?.click()}
               externalOpenBook={externalOpenBook}
               onClearExternalOpenBook={() => setExternalOpenBook(null)}
+              isOfflinePinned={offlineMedia.isOfflinePinned}
+              offlineDownloadingIds={downloadingIdsSet}
+              onToggleOffline={handleToggleOfflineMedia}
             />
           )}
 
@@ -1877,6 +2793,8 @@ export default function App() {
             <RemoteGrabView
               bridgeSettings={bridgeSettings}
               connectedServer={connectedServer}
+              initialUrl={pendingGrabUrl}
+              onClearInitialUrl={() => setPendingGrabUrl('')}
               onGoToSettings={() => setActivePillar('settings')}
               onRefreshCatalog={() => syncBridge(bridgeSettings)}
             />
@@ -1887,6 +2805,10 @@ export default function App() {
               onServerCatalogUpdated={(updatedCatalog) => setServerCatalog(updatedCatalog)}
               onRescanAll={() => syncAllCatalogs(bridgeSettings)}
               onTranscodingSaved={(tc) => setTranscodingConfig(tc)}
+              onSendToGrabber={(q) => {
+                setPendingGrabUrl(q);
+                setActivePillar('grab');
+              }}
             />
           )}
 
@@ -1903,6 +2825,7 @@ export default function App() {
               connectionError={connectionError}
               isConnecting={isSyncing}
               isSavingServerConfig={isSavingServerConfig}
+              isSavingMediaSnapshot={isSavingMediaSnapshot}
               serverSaveMessage={serverSaveMessage}
               isSyncingLiveTv={isSyncingLiveTv}
               localItemCount={localItems.length}
@@ -1919,11 +2842,34 @@ export default function App() {
                   targetPillar: 'settings',
                 })
               }
+              onOpenQrBackup={() => setShowQrBackup(true)}
               onSaveServerConfig={handleSaveServerConfig}
+              onSaveMediaSnapshot={handleSaveExistingMedia}
               onSaveAndTest={handleSaveAndTestSettings}
               onSaveSourcesAndLiveTv={handleSaveSourcesAndLiveTv}
               onOpenLocalFiles={() => fileInputRef.current?.click()}
-              onClearLocalFiles={() => setLocalItems([])}
+              onClearLocalFiles={() => {
+                setLocalItems([]);
+                clearSavedLocalItemsDb().catch(() => {});
+              }}
+              activeProfileId={activeProfile.id}
+              themePreset={themePreset}
+              uiDensity={uiDensity}
+              tvMode={tvMode}
+              biasLighting={biasLighting}
+              hoverPreviews={hoverPreviews}
+              screensaverMinutes={screensaverMinutes}
+              onThemePresetChange={setThemePreset}
+              onUiDensityChange={setUiDensity}
+              onToggleTvMode={setTvMode}
+              onToggleBiasLighting={setBiasLighting}
+              onToggleHoverPreviews={setHoverPreviews}
+              onScreensaverMinutesChange={setScreensaverMinutes}
+              onWatchHistoryImported={() => {
+                fetchProfileState(activeProfile.id)
+                  .then((st) => setProgressMap(st.progressMap || {}))
+                  .catch(() => {});
+              }}
             />
           )}
         </main>
@@ -1935,10 +2881,18 @@ export default function App() {
         allItems={[...cinemaItems, ...shortsAndGalleryItems, ...bookItems, ...audiobookItems]}
         progressMap={progressMap}
         transcodingConfig={transcodingConfig}
+        collections={collections}
+        onAddToCollection={handleAddToCollection}
+        isOfflinePinned={detailMediaItem ? offlineMedia.isOfflinePinned(detailMediaItem.id) : false}
+        isOfflineDownloading={
+          detailMediaItem ? Boolean(offlineMedia.downloadingIds[detailMediaItem.id]) : false
+        }
+        onToggleOffline={handleToggleOfflineMedia}
         onClose={() => setDetailMediaItem(null)}
         onPlayVideo={(item, quality) => {
           setPendingVideoQuality(quality);
           setDetailMediaItem(null);
+          setMiniPlayerItem(null);
           setActiveVideo(item);
         }}
         onOpenBookOrAudio={(item) => {
@@ -1997,8 +2951,37 @@ export default function App() {
         progressMap={progressMap}
         transcodingConfig={transcodingConfig}
         initialQuality={pendingVideoQuality}
+        activeProfileId={activeProfile.id}
+        biasLighting={biasLighting}
+        watchPartyRoom={watchParty.room}
+        watchPartyChat={watchParty.chatMessages}
+        watchPartyReactions={watchParty.reactions}
+        watchPartyError={watchParty.partyError}
+        isWatchPartyRemoteRef={watchParty.isRemoteUpdateRef}
+        onStartWatchParty={(item, posSec, paused) =>
+          watchParty.startRoom(item.id, item.title, posSec, paused)
+        }
+        onJoinWatchParty={async (code) => {
+          const joined = await watchParty.joinRoom(code);
+          if (joined?.mediaId && (!activeVideo || activeVideo.id !== joined.mediaId)) {
+            const match = cinemaItems.find((c) => c.id === joined.mediaId);
+            if (match) setActiveVideo(match);
+          }
+          return joined;
+        }}
+        onLeaveWatchParty={watchParty.leaveRoom}
+        onSyncWatchParty={watchParty.publishSync}
+        onSendWatchPartyChat={watchParty.sendChat}
+        onSendWatchPartyReaction={watchParty.sendReaction}
+        onListenAudioOnly={handleListenAudioOnly}
+        onMinimizeToMiniPlayer={(item, currentSec) => {
+          setActiveVideo(null);
+          setMiniPlayerResumeSec(currentSec);
+          setMiniPlayerItem(item);
+        }}
         onSelectVideo={(next) => {
           if (!next) setPendingVideoQuality(undefined);
+          setMiniPlayerItem(null);
           setActiveVideo(next);
         }}
         onSaveProgress={handleSaveProgress}
@@ -2011,6 +2994,94 @@ export default function App() {
           }));
           syncServerDirectories();
         }}
+      />
+
+      {/* Floating Draggable Video Mini-Player */}
+      <VideoMiniPlayer
+        item={miniPlayerItem}
+        resumeTimeSec={miniPlayerResumeSec}
+        onExpand={(currentSec) => {
+          if (!miniPlayerItem) return;
+          handleSaveProgress({
+            itemId: miniPlayerItem.id,
+            kind: 'cinema',
+            title: miniPlayerItem.title,
+            subtitle: miniPlayerItem.relativePath,
+            artworkUrl: miniPlayerItem.artworkUrl,
+            positionSec: currentSec,
+            durationSec: progressMap[miniPlayerItem.id]?.durationSec || 0,
+            updatedAt: Date.now(),
+          });
+          setActiveVideo(miniPlayerItem);
+          setMiniPlayerItem(null);
+        }}
+        onClose={() => setMiniPlayerItem(null)}
+        onProgressTick={(currentSec, durationSec) => {
+          if (!miniPlayerItem || durationSec <= 0) return;
+          handleSaveProgress({
+            itemId: miniPlayerItem.id,
+            kind: 'cinema',
+            title: miniPlayerItem.title,
+            subtitle: miniPlayerItem.relativePath,
+            artworkUrl: miniPlayerItem.artworkUrl,
+            positionSec: currentSec,
+            durationSec,
+            updatedAt: Date.now(),
+          });
+        }}
+      />
+
+      {/* Profile Switcher & Creator Gate */}
+      <ProfileGateModal
+        isOpen={showProfileGate}
+        profiles={profiles}
+        activeProfile={activeProfile}
+        onClose={() => setShowProfileGate(false)}
+        onSelectProfile={async (profile, pin) => {
+          if (profile.hasPin) {
+            const valid = await verifyServerProfilePin(profile.id, pin || '');
+            if (!valid) return { ok: false, error: 'Incorrect PIN.' };
+          }
+          setActiveProfile(profile);
+          setShowProfileGate(false);
+          return { ok: true };
+        }}
+        onCreateProfile={async (payload) => {
+          const created = await createServerProfile(payload);
+          setProfiles((prev) => [...prev, created]);
+          setActiveProfile(created);
+          setShowProfileGate(false);
+        }}
+        onDeleteProfile={async (profileId) => {
+          await deleteServerProfile(profileId);
+          setProfiles((prev) => prev.filter((p) => p.id !== profileId));
+          if (activeProfile.id === profileId) {
+            setActiveProfile(DEFAULT_PROFILE);
+          }
+        }}
+      />
+
+      {/* Audio 10-Band EQ, Presets, Crossfade & Sleep Timer Modal */}
+      <AudioControlsModal
+        isOpen={showAudioControls}
+        eqSettings={audioDsp.eqSettings}
+        sleepRemainingSec={audioDsp.sleepRemainingSec}
+        sleepEndOfTrack={audioDsp.sleepEndOfTrack}
+        silenceBoosting={audioDsp.silenceBoosting}
+        onClose={() => setShowAudioControls(false)}
+        onToggleEq={audioDsp.toggleEqEnabled}
+        onToggleLoudness={audioDsp.toggleLoudnessNormalize}
+        onToggleVocalReducer={audioDsp.toggleVocalReducer}
+        onToggleSilenceSkip={audioDsp.toggleSilenceSkip}
+        onApplyPreset={audioDsp.applyEqPreset}
+        onBandChange={audioDsp.setBandGain}
+        onCrossfadeChange={audioDsp.setCrossfadeSec}
+        onSetSleepMinutes={audioDsp.setSleepTimerMinutes}
+        onToggleSleepEndOfTrack={() => {
+          audioDsp.cancelSleepTimer();
+          audioDsp.setSleepEndOfTrack((prev) => !prev);
+        }}
+        onCancelSleep={audioDsp.cancelSleepTimer}
       />
 
       {/* Spotify-Style Full-Screen Music Player */}
@@ -2026,6 +3097,16 @@ export default function App() {
         repeatMode={repeatMode}
         lyricsText={activeLyricsText}
         isFetchingLyrics={isFetchingLyrics}
+        analyserRef={audioDsp.analyserRef}
+        activeProfileId={activeProfile.id}
+        audiobookRate={audiobookRate}
+        onChangeAudiobookRate={setAudiobookRate}
+        eqActive={audioDsp.eqSettings.enabled}
+        vocalReducer={audioDsp.eqSettings.vocalReducer}
+        onToggleVocalReducer={audioDsp.toggleVocalReducer}
+        biasLighting={biasLighting}
+        sleepRemainingSec={audioDsp.sleepRemainingSec}
+        onOpenAudioControls={() => setShowAudioControls(true)}
         onClose={() => setShowSpotifyPlayer(false)}
         onTogglePlay={toggleAudioPlay}
         onNext={handleNextTrack}
@@ -2041,7 +3122,13 @@ export default function App() {
           setRepeatMode((m) => (m === 'off' ? 'all' : m === 'all' ? 'one' : 'off'))
         }
         onSelectQueueTrack={(track, queue) => startTrack(track, queue)}
+        onReorderQueue={handleReorderQueue}
+        onPlaySimilar={handlePlaySimilar}
         onGoToAlbum={handleOpenAlbumFromTrack}
+        onOpenArtist={(name) => {
+          setShowSpotifyPlayer(false);
+          setArtistModalName(name);
+        }}
         onFetchLyrics={handleFetchLyricsForTrack}
       />
 
@@ -2057,6 +3144,9 @@ export default function App() {
         shuffle={shuffle}
         repeatMode={repeatMode}
         playbackRate={audiobookRate}
+        eqActive={audioDsp.eqSettings.enabled}
+        sleepRemainingSec={audioDsp.sleepRemainingSec}
+        onOpenAudioControls={() => setShowAudioControls(true)}
         onTogglePlay={toggleAudioPlay}
         onNext={handleNextTrack}
         onPrev={handlePrevTrack}
@@ -2079,6 +3169,7 @@ export default function App() {
         }}
         onOpenFullPlayer={() => setShowSpotifyPlayer(true)}
         onGoToAlbum={handleOpenAlbumFromTrack}
+        onOpenArtist={(name) => setArtistModalName(name)}
         onClose={() => {
           const el = audioRef.current;
           if (el) {
@@ -2133,6 +3224,148 @@ export default function App() {
           <span>More</span>
         </button>
       </nav>
+
+      <GlobalSearchModal
+        isOpen={showGlobalSearch}
+        onClose={() => setShowGlobalSearch(false)}
+        cinemaItems={cinemaItems}
+        shortsItems={shortsAndGalleryItems}
+        musicItems={musicItems}
+        bookItems={bookItems}
+        audiobookItems={audiobookItems}
+        liveTvChannels={liveTvChannels}
+        radioStations={radioStations}
+        collections={collections}
+        podcastFeeds={podcastFeeds}
+        onPlayCinema={(item) => setDetailMediaItem(item)}
+        onPlayMusic={(item) => {
+          setActivePillar('music');
+          startTrack(item, musicItems);
+        }}
+        onOpenBook={(item) => {
+          if (item.kind === 'audiobook' || item.extension.toLowerCase() === '.m4b') {
+            setActivePillar('books');
+            startTrack(item, audiobookItems);
+          } else {
+            const isComic =
+              item.sourceLibrary === 'comics' ||
+              item.extension.toLowerCase() === '.cbz' ||
+              item.extension.toLowerCase() === '.cbr';
+            setActivePillar(isComic ? 'comics' : 'books');
+            setExternalOpenBook(item);
+          }
+        }}
+        onPlayLiveChannel={(ch) => {
+          setPendingLiveTvChannelId(ch.id);
+          setActivePillar('livetv');
+        }}
+        onPlayRadio={(st) => {
+          setActivePillar('radio');
+          startRadioStation(st);
+        }}
+        onPlayPodcast={(ep, feed) => {
+          setActivePillar('podcasts');
+          const q = feed.episodes.map((e) => podcastEpisodeToMediaItem(feed, e));
+          startTrack(podcastEpisodeToMediaItem(feed, ep), q);
+        }}
+        onOpenCollections={() => setActivePillar('collections')}
+      />
+
+      <UploadModal
+        isOpen={showUploadModal}
+        onClose={() => setShowUploadModal(false)}
+        onUploaded={(updatedCatalog) => {
+          if (updatedCatalog) setServerCatalog(updatedCatalog);
+          else syncServerDirectories();
+        }}
+      />
+
+      <QrConnectBackupModal
+        isOpen={showQrBackup}
+        onClose={() => setShowQrBackup(false)}
+      />
+
+      <AnalyticsWrappedModal
+        isOpen={showAnalytics}
+        profileId={activeProfile.id}
+        profileName={activeProfile.name}
+        onClose={() => setShowAnalytics(false)}
+      />
+
+      <ArtistPageModal
+        artistName={artistModalName}
+        allItems={allCollectionMediaItems}
+        onClose={() => setArtistModalName(null)}
+        onPlayTrack={(track, queue) => {
+          setArtistModalName(null);
+          setActivePillar('music');
+          startTrack(track, queue);
+        }}
+        onPlayVideo={(item) => {
+          setArtistModalName(null);
+          setActiveVideo(item);
+        }}
+        onOpenAlbum={(album, artist) => {
+          setArtistModalName(null);
+          setRequestedMusicAlbum({ album, artist });
+          setActivePillar('music');
+        }}
+        onOpenArtist={(nextArtist) => setArtistModalName(nextArtist)}
+      />
+
+      <RemoteControlModal
+        isOpen={showRemoteModal}
+        localDeviceId={localDeviceId}
+        allItems={allCollectionMediaItems}
+        onClose={() => setShowRemoteModal(false)}
+      />
+
+      <MultiViewModal
+        isOpen={showMultiViewModal}
+        channels={liveTvChannels}
+        videos={cinemaItems}
+        onClose={() => setShowMultiViewModal(false)}
+      />
+
+      <AmbientScreensaverModal
+        isOpen={showScreensaver}
+        items={[...shortsAndGalleryItems, ...cinemaItems]}
+        nowPlayingTitle={
+          radioNowPlaying?.trackTitle ||
+          audioSession?.item?.title ||
+          audioSession?.station?.name ||
+          undefined
+        }
+        onClose={() => setShowScreensaver(false)}
+      />
+
+      <CalendarModal
+        isOpen={showCalendarModal}
+        onClose={() => setShowCalendarModal(false)}
+      />
+
+      <WatchRouletteModal
+        isOpen={showRouletteModal}
+        items={cinemaItems}
+        progressMap={progressMap}
+        onClose={() => setShowRouletteModal(false)}
+        onPlay={(item) => {
+          setShowRouletteModal(false);
+          setPendingVideoQuality(undefined);
+          setActiveVideo(item);
+        }}
+      />
+
+      <RequestsBoardModal
+        isOpen={showRequestsModal}
+        activeProfileName={activeProfile.name}
+        onClose={() => setShowRequestsModal(false)}
+        onSendToGrabber={(q) => {
+          setShowRequestsModal(false);
+          setPendingGrabUrl(q);
+          setActivePillar('grab');
+        }}
+      />
 
       <OfflineIndicator />
     </div>

@@ -1,0 +1,373 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  BookOpen,
+  Film,
+  Headphones,
+  Layers,
+  Music2,
+  Podcast,
+  Radio,
+  Search,
+  Tv,
+  X,
+} from 'lucide-react';
+import {
+  LiveTvChannel,
+  MediaCollection,
+  MediaItem,
+  PodcastEpisode,
+  PodcastFeed,
+  RadioStation,
+} from '../types/omnigrid';
+
+interface SearchResultEntry {
+  id: string;
+  kindLabel: string;
+  title: string;
+  subtitle: string;
+  icon: React.ReactNode;
+  onSelect: () => void;
+}
+
+interface GlobalSearchModalProps {
+  isOpen: boolean;
+  onClose: () => void;
+  cinemaItems: MediaItem[];
+  shortsItems: MediaItem[];
+  musicItems: MediaItem[];
+  bookItems: MediaItem[];
+  audiobookItems: MediaItem[];
+  liveTvChannels: LiveTvChannel[];
+  radioStations: RadioStation[];
+  collections: MediaCollection[];
+  podcastFeeds: PodcastFeed[];
+  onPlayCinema: (item: MediaItem) => void;
+  onPlayMusic: (item: MediaItem) => void;
+  onOpenBook: (item: MediaItem) => void;
+  onPlayLiveChannel: (ch: LiveTvChannel) => void;
+  onPlayRadio: (st: RadioStation) => void;
+  onPlayPodcast: (ep: PodcastEpisode, feed: PodcastFeed) => void;
+  onOpenCollections: () => void;
+}
+
+export const GlobalSearchModal: React.FC<GlobalSearchModalProps> = ({
+  isOpen,
+  onClose,
+  cinemaItems,
+  shortsItems,
+  musicItems,
+  bookItems,
+  audiobookItems,
+  liveTvChannels,
+  radioStations,
+  collections,
+  podcastFeeds,
+  onPlayCinema,
+  onPlayMusic,
+  onOpenBook,
+  onPlayLiveChannel,
+  onPlayRadio,
+  onPlayPodcast,
+  onOpenCollections,
+}) => {
+  const [query, setQuery] = useState('');
+  const [selectedIndex, setSelectedIndex] = useState(0);
+  const inputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    if (isOpen) {
+      setQuery('');
+      setSelectedIndex(0);
+      setTimeout(() => inputRef.current?.focus(), 20);
+    }
+  }, [isOpen]);
+
+  const results = useMemo<SearchResultEntry[]>(() => {
+    const q = query.trim().toLowerCase();
+    const out: SearchResultEntry[] = [];
+    const pushIfMatch = (entry: SearchResultEntry, haystack: string) => {
+      if (!q || haystack.toLowerCase().includes(q)) out.push(entry);
+    };
+
+    for (const item of cinemaItems) {
+      if (out.length >= 40) break;
+      pushIfMatch(
+        {
+          id: `cin_${item.id}`,
+          kindLabel: item.sourceLibrary === 'youtube' ? 'YouTube' : item.sourceLibrary === 'tv' ? 'TV' : 'Movie',
+          title: item.title,
+          subtitle: [item.year, item.genres?.slice(0, 2).join(', ')].filter(Boolean).join(' · ') || item.filename,
+          icon: <Film size={15} className="text-blue-400" />,
+          onSelect: () => {
+            onPlayCinema(item);
+            onClose();
+          },
+        },
+        `${item.title} ${(item.genres || []).join(' ')} ${item.year || ''} ${item.filename}`
+      );
+    }
+
+    for (const item of musicItems) {
+      if (out.length >= 60) break;
+      pushIfMatch(
+        {
+          id: `mus_${item.id}`,
+          kindLabel: 'Music',
+          title: item.title,
+          subtitle: [item.artist, item.album].filter(Boolean).join(' · ') || 'Audio Track',
+          icon: <Music2 size={15} className="text-cyan-400" />,
+          onSelect: () => {
+            onPlayMusic(item);
+            onClose();
+          },
+        },
+        `${item.title} ${item.artist || ''} ${item.album || ''}`
+      );
+    }
+
+    for (const item of bookItems) {
+      if (out.length >= 75) break;
+      pushIfMatch(
+        {
+          id: `bk_${item.id}`,
+          kindLabel: item.extension.toUpperCase().replace('.', ''),
+          title: item.title,
+          subtitle: item.artist || item.filename,
+          icon: <BookOpen size={15} className="text-amber-400" />,
+          onSelect: () => {
+            onOpenBook(item);
+            onClose();
+          },
+        },
+        `${item.title} ${item.artist || ''} ${item.filename}`
+      );
+    }
+
+    for (const item of audiobookItems) {
+      if (out.length >= 85) break;
+      pushIfMatch(
+        {
+          id: `ab_${item.id}`,
+          kindLabel: 'Audiobook',
+          title: item.title,
+          subtitle: item.artist || item.album || 'Audiobook',
+          icon: <Headphones size={15} className="text-violet-400" />,
+          onSelect: () => {
+            onPlayMusic(item);
+            onClose();
+          },
+        },
+        `${item.title} ${item.artist || ''}`
+      );
+    }
+
+    for (const ch of liveTvChannels) {
+      if (out.length >= 95) break;
+      pushIfMatch(
+        {
+          id: `tv_${ch.id}`,
+          kindLabel: 'Live TV',
+          title: ch.name,
+          subtitle: ch.group || 'Live Broadcast',
+          icon: <Tv size={15} className="text-emerald-400" />,
+          onSelect: () => {
+            onPlayLiveChannel(ch);
+            onClose();
+          },
+        },
+        `${ch.name} ${ch.group || ''}`
+      );
+    }
+
+    for (const st of radioStations) {
+      if (out.length >= 105) break;
+      pushIfMatch(
+        {
+          id: `rad_${st.id}`,
+          kindLabel: 'Radio',
+          title: st.name,
+          subtitle: st.tags || st.country || 'Live Stream',
+          icon: <Radio size={15} className="text-rose-400" />,
+          onSelect: () => {
+            onPlayRadio(st);
+            onClose();
+          },
+        },
+        `${st.name} ${st.tags || ''}`
+      );
+    }
+
+    for (const feed of podcastFeeds) {
+      for (const ep of feed.episodes.slice(0, 6)) {
+        if (out.length >= 115) break;
+        pushIfMatch(
+          {
+            id: `pod_${feed.id}_${ep.id}`,
+            kindLabel: 'Podcast',
+            title: ep.title,
+            subtitle: feed.title,
+            icon: <Podcast size={15} className="text-pink-400" />,
+            onSelect: () => {
+              onPlayPodcast(ep, feed);
+              onClose();
+            },
+          },
+          `${ep.title} ${feed.title}`
+        );
+      }
+    }
+
+    for (const col of collections) {
+      if (out.length >= 120) break;
+      pushIfMatch(
+        {
+          id: `col_${col.id}`,
+          kindLabel: 'Collection',
+          title: col.name,
+          subtitle: col.description || `${col.itemIds.length} items`,
+          icon: <Layers size={15} className="text-indigo-400" />,
+          onSelect: () => {
+            onOpenCollections();
+            onClose();
+          },
+        },
+        `${col.name} ${col.description || ''}`
+      );
+    }
+
+    for (const s of shortsItems.slice(0, 20)) {
+      if (out.length >= 125) break;
+      pushIfMatch(
+        {
+          id: `sht_${s.id}`,
+          kindLabel: 'Gallery',
+          title: s.title,
+          subtitle: s.filename,
+          icon: <Film size={15} className="text-fuchsia-400" />,
+          onSelect: () => {
+            onPlayCinema(s);
+            onClose();
+          },
+        },
+        `${s.title} ${s.filename}`
+      );
+    }
+
+    return out.slice(0, 24);
+  }, [
+    query,
+    cinemaItems,
+    musicItems,
+    bookItems,
+    audiobookItems,
+    liveTvChannels,
+    radioStations,
+    podcastFeeds,
+    collections,
+    shortsItems,
+    onPlayCinema,
+    onPlayMusic,
+    onOpenBook,
+    onPlayLiveChannel,
+    onPlayRadio,
+    onPlayPodcast,
+    onOpenCollections,
+    onClose,
+  ]);
+
+  useEffect(() => {
+    setSelectedIndex(0);
+  }, [query]);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        onClose();
+      } else if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        setSelectedIndex((i) => Math.min(Math.max(0, results.length - 1), i + 1));
+      } else if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        setSelectedIndex((i) => Math.max(0, i - 1));
+      } else if (e.key === 'Enter' && results[selectedIndex]) {
+        e.preventDefault();
+        results[selectedIndex].onSelect();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [isOpen, results, selectedIndex, onClose]);
+
+  if (!isOpen) return null;
+
+  return (
+    <div
+      className="fixed inset-0 z-50 flex items-start justify-center bg-black/75 px-4 pt-16 backdrop-blur-md"
+      onClick={onClose}
+      role="dialog"
+      aria-modal="true"
+      aria-label="Global OmniGrid Search"
+    >
+      <div
+        className="w-full max-w-2xl overflow-hidden rounded-2xl border border-[#1E293B] bg-[#0B0F17] shadow-2xl"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="flex items-center gap-3 border-b border-[#1E293B] px-4 py-3.5">
+          <Search size={18} className="text-[#64748B]" />
+          <input
+            ref={inputRef}
+            type="text"
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            placeholder="Jump to movie, show, song, podcast, book, channel, or collection..."
+            className="flex-1 bg-transparent text-sm text-[#F1F5F9] placeholder-[#64748B] focus:outline-none"
+          />
+          <kbd className="rounded border border-[#1E293B] bg-[#121824] px-1.5 py-0.5 text-[10px] font-mono text-[#94A3B8]">
+            ESC
+          </kbd>
+          <button
+            type="button"
+            onClick={onClose}
+            className="rounded-md p-1 text-[#94A3B8] hover:bg-[#1E293B] hover:text-[#F1F5F9]"
+          >
+            <X size={16} />
+          </button>
+        </div>
+
+        <div className="max-h-[60vh] overflow-y-auto p-2">
+          {results.length === 0 ? (
+            <p className="py-10 text-center text-sm text-[#64748B]">
+              No matching media, channels, or collections found.
+            </p>
+          ) : (
+            results.map((r, idx) => (
+              <button
+                key={r.id}
+                type="button"
+                onClick={r.onSelect}
+                onMouseEnter={() => setSelectedIndex(idx)}
+                className={`flex w-full items-center justify-between gap-3 rounded-xl px-3.5 py-2.5 text-left transition-colors ${
+                  idx === selectedIndex ? 'bg-[#2563EB]/20 text-white' : 'hover:bg-[#121824]'
+                }`}
+              >
+                <div className="flex min-w-0 items-center gap-3">
+                  <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-[#121824]">
+                    {r.icon}
+                  </div>
+                  <div className="min-w-0">
+                    <p className="truncate text-sm font-medium text-[#F1F5F9]">{r.title}</p>
+                    <p className="truncate text-xs text-[#64748B]">{r.subtitle}</p>
+                  </div>
+                </div>
+                <span className="shrink-0 rounded-md border border-[#1E293B] bg-[#121824] px-2 py-0.5 text-[10px] font-medium text-[#94A3B8]">
+                  {r.kindLabel}
+                </span>
+              </button>
+            ))
+          )}
+        </div>
+      </div>
+    </div>
+  );
+};

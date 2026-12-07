@@ -10,28 +10,43 @@ import {
   Film,
   Folder,
   FolderOpen,
+  Gamepad2,
   HardDrive,
   Headphones,
+  History,
   Layers,
   Music2,
+  Palette,
   Plus,
+  QrCode,
   RefreshCw,
+  Save,
   Server,
   Smartphone,
+  Sparkles,
   Terminal,
   Trash2,
   Tv,
+  Upload,
+  Webhook,
   X,
   Youtube,
 } from 'lucide-react';
 import {
   BridgeSettings,
   BridgeVerifyResponse,
+  HistoryImportResult,
+  OmniGridThemePreset,
+  ScrobbleConfig,
   ServerBrowseResponse,
   ServerCatalogResponse,
   ServerDirectoryConfig,
+  UiDensityPreset,
+  WebhookConfig,
 } from '../types/omnigrid';
 import { browseServerDirectory } from '../services/bridge';
+import { fetchWebhookConfig, saveWebhookConfig, testWebhookConfig } from '../services/bridge-pro';
+import { fetchScrobbleConfig, importWatchHistory, saveScrobbleConfig } from '../services/bridge-mega';
 import { PWAInstallButton } from './PWAInstallButton';
 
 interface SettingsViewProps {
@@ -46,6 +61,7 @@ interface SettingsViewProps {
   connectionError: string | null;
   isConnecting: boolean;
   isSavingServerConfig: boolean;
+  isSavingMediaSnapshot?: boolean;
   serverSaveMessage: string | null;
   isSyncingLiveTv: boolean;
   localItemCount: number;
@@ -55,11 +71,27 @@ interface SettingsViewProps {
   notificationPermission?: NotificationPermission | 'unsupported';
   onToggleNotifications?: (enable: boolean) => void;
   onTestNotification?: () => void;
+  onOpenQrBackup?: () => void;
   onSaveServerConfig: (next: Partial<ServerDirectoryConfig>) => Promise<void>;
+  onSaveMediaSnapshot?: () => Promise<void>;
   onSaveAndTest: (next: BridgeSettings) => Promise<void>;
   onSaveSourcesAndLiveTv: (next: BridgeSettings) => Promise<void>;
   onOpenLocalFiles: () => void;
   onClearLocalFiles: () => void;
+  activeProfileId?: string;
+  themePreset?: OmniGridThemePreset;
+  uiDensity?: UiDensityPreset;
+  tvMode?: boolean;
+  biasLighting?: boolean;
+  hoverPreviews?: boolean;
+  screensaverMinutes?: number;
+  onThemePresetChange?: (preset: OmniGridThemePreset) => void;
+  onUiDensityChange?: (density: UiDensityPreset) => void;
+  onToggleTvMode?: (enabled: boolean) => void;
+  onToggleBiasLighting?: (enabled: boolean) => void;
+  onToggleHoverPreviews?: (enabled: boolean) => void;
+  onScreensaverMinutesChange?: (minutes: number) => void;
+  onWatchHistoryImported?: () => void;
 }
 
 type DirectoryFieldKey =
@@ -206,6 +238,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   connectionError,
   isConnecting,
   isSavingServerConfig,
+  isSavingMediaSnapshot = false,
   serverSaveMessage,
   isSyncingLiveTv,
   localItemCount,
@@ -215,11 +248,27 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   notificationPermission = 'default',
   onToggleNotifications,
   onTestNotification,
+  onOpenQrBackup,
   onSaveServerConfig,
+  onSaveMediaSnapshot,
   onSaveAndTest,
   onSaveSourcesAndLiveTv,
   onOpenLocalFiles,
   onClearLocalFiles,
+  activeProfileId = 'default',
+  themePreset = 'cyan',
+  uiDensity = 'balanced',
+  tvMode = false,
+  biasLighting = true,
+  hoverPreviews = true,
+  screensaverMinutes = 0,
+  onThemePresetChange,
+  onUiDensityChange,
+  onToggleTvMode,
+  onToggleBiasLighting,
+  onToggleHoverPreviews,
+  onScreensaverMinutesChange,
+  onWatchHistoryImported,
 }) => {
   const [draft, setDraft] = useState<BridgeSettings>(settings);
   const [serverDraft, setServerDraft] = useState<ServerDirectoryConfig>(serverConfig);
@@ -521,20 +570,33 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
         <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[#1E293B] pt-4">
           <p className="font-mono-data text-xs text-[#94A3B8]">
-            YouTube folder also auto-syncs into YouTube Channels & Home Recently Added.
+            Scanned server libraries &amp; browser-loaded media are saved automatically across restarts.
           </p>
-          <button
-            type="submit"
-            disabled={isSavingServerConfig || !serverConfigLoaded}
-            className="inline-flex items-center gap-2 rounded-lg bg-[#2563EB] px-5 py-2.5 text-sm font-medium text-white hover:bg-[#1D4ED8] disabled:opacity-50 whitespace-nowrap shrink-0"
-          >
-            <RefreshCw size={15} className={isSavingServerConfig ? 'animate-spin' : ''} />
-            {!serverConfigLoaded
-              ? 'Loading Config...'
-              : isSavingServerConfig
-                ? 'Saving & Scanning...'
-                : 'Save & Scan Server Folders'}
-          </button>
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            {onSaveMediaSnapshot && (
+              <button
+                type="button"
+                disabled={isSavingMediaSnapshot}
+                onClick={onSaveMediaSnapshot}
+                className="inline-flex items-center gap-2 rounded-lg border border-[#1E293B] bg-[#0A0D14] px-4 py-2.5 text-sm font-medium text-[#38BDF8] hover:border-[#38BDF8] disabled:opacity-50 whitespace-nowrap shrink-0"
+              >
+                <Save size={15} />
+                {isSavingMediaSnapshot ? 'Saving Media...' : 'Save Existing Media'}
+              </button>
+            )}
+            <button
+              type="submit"
+              disabled={isSavingServerConfig || !serverConfigLoaded}
+              className="inline-flex items-center gap-2 rounded-lg bg-[#2563EB] px-5 py-2.5 text-sm font-medium text-white hover:bg-[#1D4ED8] disabled:opacity-50 whitespace-nowrap shrink-0"
+            >
+              <RefreshCw size={15} className={isSavingServerConfig ? 'animate-spin' : ''} />
+              {!serverConfigLoaded
+                ? 'Loading Config...'
+                : isSavingServerConfig
+                  ? 'Saving & Scanning...'
+                  : 'Save & Scan Server Folders'}
+            </button>
+          </div>
         </div>
       </form>
 
@@ -880,8 +942,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             Browser-Loaded Media Files
           </h2>
           <p className="text-xs text-[#94A3B8]">
-            Quickly load `.mp4`, `.mkv`, `.flac`, `.mp3`, `.lrc`, `.epub`, `.cbz`, `.pdf`, or `.m4b`
-            files directly in your browser. Loaded:{' '}
+            Load `.mp4`, `.mkv`, `.flac`, `.mp3`, `.lrc`, `.vtt`, `.epub`, `.cbz`, `.pdf`, or `.m4b`
+            files directly in your browser—saved persistently across restarts. Saved:{' '}
             <span className="font-mono-data text-[#F1F5F9]">{localItemCount}</span> items.
           </p>
         </div>
@@ -905,6 +967,142 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           </button>
         </div>
       </section>
+
+      {/* 7. Webhooks & Mobile QR Pair / Config Backup */}
+      <SettingsWebhooksAndQrCard onOpenQrBackup={onOpenQrBackup} />
+
+      {/* 8. Theme, Accent Studio & Theater Experience */}
+      <section className="space-y-4 rounded-xl border border-[#1E293B] bg-[#111622] p-6">
+        <div className="flex items-center gap-3 border-b border-[#1E293B] pb-4">
+          <div className="flex h-10 w-10 items-center justify-center rounded-lg bg-[#8B5CF6]/15 text-[#8B5CF6]">
+            <Palette size={20} />
+          </div>
+          <div>
+            <h2 className="font-display text-base font-semibold text-[#F1F5F9]">
+              Theme, Accent Studio &amp; Experience Controls
+            </h2>
+            <p className="text-xs text-[#94A3B8]">
+              Customize Obsidian/OLED surface palette, card density, Cinema ambient bias lighting, hover preview clips, and 10-foot TV / gamepad mode.
+            </p>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+          <div>
+            <p className="mb-2 text-xs font-medium text-[#94A3B8]">Color Theme Preset</p>
+            <div className="flex flex-wrap gap-2">
+              {(
+                [
+                  { id: 'cyan', label: 'Obsidian Cyan', swatch: '#06B6D4' },
+                  { id: 'oled', label: 'Pitch OLED Black', swatch: '#000000' },
+                  { id: 'gold', label: 'Warm Cinema Amber', swatch: '#F59E0B' },
+                  { id: 'emerald', label: 'Emerald Studio', swatch: '#10B981' },
+                  { id: 'crimson', label: 'Theater Crimson', swatch: '#EF4444' },
+                ] as const
+              ).map((preset) => (
+                <button
+                  key={preset.id}
+                  type="button"
+                  onClick={() => onThemePresetChange?.(preset.id)}
+                  className={`inline-flex items-center gap-2 rounded-lg border px-3 py-1.5 text-xs font-medium ${
+                    themePreset === preset.id
+                      ? 'border-[#38BDF8] bg-[#2563EB]/20 text-white'
+                      : 'border-[#1E293B] bg-[#0A0D14] text-[#94A3B8] hover:text-white'
+                  }`}
+                >
+                  <span
+                    className="h-3 w-3 rounded-full border border-white/30"
+                    style={{ backgroundColor: preset.swatch }}
+                  />
+                  {preset.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div>
+            <p className="mb-2 text-xs font-medium text-[#94A3B8]">Grid Card Density</p>
+            <div className="flex flex-wrap gap-2">
+              {(['compact', 'balanced', 'cozy'] as const).map((d) => (
+                <button
+                  key={d}
+                  type="button"
+                  onClick={() => onUiDensityChange?.(d)}
+                  className={`rounded-lg border px-3.5 py-1.5 text-xs font-medium capitalize ${
+                    uiDensity === d
+                      ? 'border-[#38BDF8] bg-[#2563EB]/20 text-white'
+                      : 'border-[#1E293B] bg-[#0A0D14] text-[#94A3B8] hover:text-white'
+                  }`}
+                >
+                  {d}
+                </button>
+              ))}
+            </div>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4 pt-1">
+          <label className="flex items-center justify-between gap-2 rounded-lg border border-[#1E293B] bg-[#0A0D14] px-3.5 py-2.5 text-xs text-[#F1F5F9]">
+            <span className="inline-flex items-center gap-1.5">
+              <Sparkles size={13} className="text-[#38BDF8]" />
+              Ambient Bias Lighting
+            </span>
+            <input
+              type="checkbox"
+              checked={biasLighting}
+              onChange={(e) => onToggleBiasLighting?.(e.target.checked)}
+              className="h-4 w-4 accent-[#2563EB]"
+            />
+          </label>
+
+          <label className="flex items-center justify-between gap-2 rounded-lg border border-[#1E293B] bg-[#0A0D14] px-3.5 py-2.5 text-xs text-[#F1F5F9]">
+            <span className="inline-flex items-center gap-1.5">
+              <Film size={13} className="text-[#EC4899]" />
+              Hover Motion Clips
+            </span>
+            <input
+              type="checkbox"
+              checked={hoverPreviews}
+              onChange={(e) => onToggleHoverPreviews?.(e.target.checked)}
+              className="h-4 w-4 accent-[#2563EB]"
+            />
+          </label>
+
+          <label className="flex items-center justify-between gap-2 rounded-lg border border-[#1E293B] bg-[#0A0D14] px-3.5 py-2.5 text-xs text-[#F1F5F9]">
+            <span className="inline-flex items-center gap-1.5">
+              <Gamepad2 size={13} className="text-[#10B981]" />
+              10-Foot TV D-Pad Mode
+            </span>
+            <input
+              type="checkbox"
+              checked={tvMode}
+              onChange={(e) => onToggleTvMode?.(e.target.checked)}
+              className="h-4 w-4 accent-[#2563EB]"
+            />
+          </label>
+
+          <div className="flex items-center justify-between gap-2 rounded-lg border border-[#1E293B] bg-[#0A0D14] px-3.5 py-2 text-xs text-[#F1F5F9]">
+            <span>Idle Screensaver</span>
+            <select
+              value={screensaverMinutes}
+              onChange={(e) => onScreensaverMinutesChange?.(Number(e.target.value))}
+              className="rounded border border-[#1E293B] bg-[#111622] px-2 py-1 font-mono-data text-xs text-white"
+            >
+              <option value={0}>Manual only</option>
+              <option value={2}>After 2m</option>
+              <option value={5}>After 5m</option>
+              <option value={10}>After 10m</option>
+              <option value={20}>After 20m</option>
+            </select>
+          </div>
+        </div>
+      </section>
+
+      {/* 9. Watch History Import (Letterboxd / Trakt) & Scrobbling */}
+      <SettingsHistoryAndScrobbleCard
+        activeProfileId={activeProfileId}
+        onImported={onWatchHistoryImported}
+      />
 
       {/* Interactive Server Folder Browser Modal */}
       {browsingTarget && (
@@ -1031,5 +1229,252 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         </div>
       )}
     </div>
+  );
+};
+
+const SettingsWebhooksAndQrCard: React.FC<{ onOpenQrBackup?: () => void }> = ({ onOpenQrBackup }) => {
+  const [webhook, setWebhook] = useState<WebhookConfig | null>(null);
+  const [statusMsg, setStatusMsg] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+
+  useEffect(() => {
+    fetchWebhookConfig().then(setWebhook).catch(() => {});
+  }, []);
+
+  return (
+    <section className="space-y-4 rounded-xl border border-[#1E293B] bg-[#111622] p-6">
+      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#1E293B] pb-4">
+        <div className="flex items-center gap-3">
+          <div className="flex h-10 w-10 items-center justify-center rounded-lg bg-[#38BDF8]/15 text-[#38BDF8]">
+            <Webhook size={20} />
+          </div>
+          <div>
+            <h2 className="font-display text-base font-semibold text-[#F1F5F9]">
+              Webhook Alerts &amp; Device Pairing
+            </h2>
+            <p className="text-xs text-[#94A3B8]">
+              Send Discord / Slack / custom webhook notifications for DVR &amp; grab completions, or export server backup JSON.
+            </p>
+          </div>
+        </div>
+        {onOpenQrBackup && (
+          <button
+            type="button"
+            onClick={onOpenQrBackup}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-[#1E293B] bg-[#0A0D14] px-3.5 py-2 text-xs font-medium text-[#38BDF8] hover:border-[#38BDF8]"
+          >
+            <QrCode size={14} /> Open QR Connect &amp; Backup
+          </button>
+        )}
+      </div>
+
+      {webhook && (
+        <div className="space-y-3">
+          <div className="flex flex-wrap items-center gap-3">
+            <label className="flex items-center gap-2 text-xs font-medium text-[#F1F5F9]">
+              <input
+                type="checkbox"
+                checked={webhook.enabled}
+                onChange={(e) => setWebhook({ ...webhook, enabled: e.target.checked })}
+                className="h-4 w-4 accent-[#2563EB]"
+              />
+              Enable Webhook
+            </label>
+            <input
+              type="url"
+              value={webhook.url}
+              onChange={(e) => setWebhook({ ...webhook, url: e.target.value })}
+              placeholder="https://discord.com/api/webhooks/..."
+              className="h-9 min-w-[240px] flex-1 rounded-lg border border-[#1E293B] bg-[#0A0D14] px-3 font-mono-data text-xs text-[#F1F5F9]"
+            />
+            <button
+              type="button"
+              disabled={saving}
+              onClick={async () => {
+                setSaving(true);
+                setStatusMsg(null);
+                try {
+                  const saved = await saveWebhookConfig(webhook);
+                  setWebhook(saved);
+                  setStatusMsg('Webhook configuration saved.');
+                } catch (err) {
+                  setStatusMsg(err instanceof Error ? err.message : 'Failed to save webhook.');
+                } finally {
+                  setSaving(false);
+                }
+              }}
+              className="h-9 rounded-lg bg-[#2563EB] px-4 text-xs font-semibold text-white hover:bg-[#1D4ED8] disabled:opacity-50"
+            >
+              Save Webhook
+            </button>
+            <button
+              type="button"
+              onClick={async () => {
+                setStatusMsg(null);
+                try {
+                  const res = await testWebhookConfig();
+                  setWebhook(res);
+                  setStatusMsg(res.lastError ? `Webhook error: ${res.lastError}` : 'Test webhook dispatched.');
+                } catch (err) {
+                  setStatusMsg(err instanceof Error ? err.message : 'Test failed.');
+                }
+              }}
+              className="h-9 rounded-lg border border-[#1E293B] bg-[#0A0D14] px-3 text-xs font-medium text-[#CBD5E1] hover:border-[#38BDF8]"
+            >
+              Test Dispatch
+            </button>
+          </div>
+          {statusMsg && <p className="text-xs text-cyan-300">{statusMsg}</p>}
+        </div>
+      )}
+    </section>
+  );
+};
+
+const SettingsHistoryAndScrobbleCard: React.FC<{
+  activeProfileId: string;
+  onImported?: () => void;
+}> = ({ activeProfileId, onImported }) => {
+  const [scrobble, setScrobble] = useState<ScrobbleConfig | null>(null);
+  const [importText, setImportText] = useState('');
+  const [importing, setImporting] = useState(false);
+  const [importResult, setImportResult] = useState<HistoryImportResult | null>(null);
+  const [statusMsg, setStatusMsg] = useState<string | null>(null);
+
+  useEffect(() => {
+    fetchScrobbleConfig().then(setScrobble).catch(() => {});
+  }, []);
+
+  const handleImport = async (raw: string) => {
+    if (!raw.trim()) return;
+    setImporting(true);
+    setStatusMsg(null);
+    try {
+      const res = await importWatchHistory(raw, activeProfileId);
+      setImportResult(res);
+      setStatusMsg(
+        `Imported ${res.matchedCount} matched items (${res.totalParsed} rows scanned; ${res.watchlistAddedCount} added to watchlist).`
+      );
+      onImported?.();
+    } catch (err) {
+      setStatusMsg(err instanceof Error ? err.message : 'Watch history import failed.');
+    } finally {
+      setImporting(false);
+    }
+  };
+
+  return (
+    <section className="space-y-4 rounded-xl border border-[#1E293B] bg-[#111622] p-6">
+      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#1E293B] pb-4">
+        <div className="flex items-center gap-3">
+          <div className="flex h-10 w-10 items-center justify-center rounded-lg bg-[#F59E0B]/15 text-[#F59E0B]">
+            <History size={20} />
+          </div>
+          <div>
+            <h2 className="font-display text-base font-semibold text-[#F1F5F9]">
+              Watch History Import (Letterboxd CSV / Trakt JSON) &amp; Scrobbling
+            </h2>
+            <p className="text-xs text-[#94A3B8]">
+              Upload or paste your Letterboxd `watched.csv`/`diary.csv` or Trakt history export to mark matching movies &amp; shows watched on this profile.
+            </p>
+          </div>
+        </div>
+        <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-[#1E293B] bg-[#0A0D14] px-3.5 py-2 text-xs font-medium text-[#38BDF8] hover:border-[#38BDF8]">
+          <Upload size={14} />
+          Upload CSV / JSON
+          <input
+            type="file"
+            accept=".csv,.json,.txt"
+            className="hidden"
+            onChange={(e) => {
+              const f = e.target.files?.[0];
+              if (!f) return;
+              const reader = new FileReader();
+              reader.onload = () => {
+                if (typeof reader.result === 'string') {
+                  setImportText(reader.result);
+                  void handleImport(reader.result);
+                }
+              };
+              reader.readAsText(f);
+              e.target.value = '';
+            }}
+          />
+        </label>
+      </div>
+
+      <div className="space-y-3">
+        <textarea
+          rows={3}
+          value={importText}
+          onChange={(e) => setImportText(e.target.value)}
+          placeholder='Paste Letterboxd CSV ("Date,Name,Year,...") or Trakt JSON export here...'
+          className="w-full rounded-lg border border-[#1E293B] bg-[#0A0D14] p-3 font-mono-data text-xs text-white placeholder:text-[#64748B]"
+        />
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <button
+            type="button"
+            disabled={importing || !importText.trim()}
+            onClick={() => handleImport(importText)}
+            className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-[#2563EB] px-4 text-xs font-semibold text-white hover:bg-[#1D4ED8] disabled:opacity-50"
+          >
+            {importing ? 'Importing...' : 'Match & Import Watch History'}
+          </button>
+
+          {scrobble && (
+            <div className="flex flex-wrap items-center gap-2.5 text-xs">
+              <label className="flex items-center gap-1.5 text-[#F1F5F9]">
+                <input
+                  type="checkbox"
+                  checked={scrobble.enabled}
+                  onChange={async (e) => {
+                    const next = await saveScrobbleConfig({ enabled: e.target.checked });
+                    setScrobble(next);
+                  }}
+                  className="accent-[#2563EB]"
+                />
+                Auto-Mark Complete at
+              </label>
+              <input
+                type="number"
+                min={50}
+                max={99}
+                value={scrobble.autoMarkCompleteAtPercent}
+                onChange={(e) =>
+                  setScrobble({ ...scrobble, autoMarkCompleteAtPercent: Number(e.target.value) || 90 })
+                }
+                className="h-8 w-16 rounded border border-[#1E293B] bg-[#0A0D14] px-2 font-mono-data text-xs text-white"
+              />
+              <span className="text-[#94A3B8]">%</span>
+              <input
+                type="text"
+                value={scrobble.traktUsername}
+                onChange={(e) => setScrobble({ ...scrobble, traktUsername: e.target.value })}
+                placeholder="Trakt handle"
+                className="h-8 w-32 rounded border border-[#1E293B] bg-[#0A0D14] px-2 text-xs text-white"
+              />
+              <button
+                type="button"
+                onClick={async () => {
+                  const next = await saveScrobbleConfig(scrobble);
+                  setScrobble(next);
+                  setStatusMsg('Scrobble settings saved.');
+                }}
+                className="h-8 rounded border border-[#1E293B] bg-[#0A0D14] px-2.5 text-xs text-[#38BDF8] hover:border-[#38BDF8]"
+              >
+                Save
+              </button>
+            </div>
+          )}
+        </div>
+
+        {statusMsg && <p className="text-xs text-emerald-300">{statusMsg}</p>}
+        {importResult && importResult.matchedTitles.length > 0 && (
+          <p className="text-[11px] text-[#94A3B8]">
+            Matched sample: {importResult.matchedTitles.slice(0, 6).join(', ')}
+          </p>
+        )}
+      </div>
+    </section>
   );
 };

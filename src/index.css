@@ -17,10 +17,50 @@
   }
 
   html {
-    background-color: #0A0D14;
-    color: #F1F5F9;
+    background-color: var(--og-bg);
+    color: var(--og-text);
     font-family: "DM Sans", -apple-system, BlinkMacSystemFont, sans-serif;
     color-scheme: dark;
+  }
+
+  html[data-theme="oled"] {
+    --og-bg: #000000;
+    --og-sidebar: #000000;
+    --og-surface: #07080D;
+    --og-surface-elevated: #0E111A;
+    --og-border: #171D2B;
+  }
+
+  html[data-theme="gold"] {
+    --og-bg: #0B0907;
+    --og-sidebar: #080604;
+    --og-surface: #14100C;
+    --og-surface-elevated: #1D1710;
+    --og-accent-cinema: #F59E0B;
+  }
+
+  html[data-theme="emerald"] {
+    --og-bg: #060D0B;
+    --og-sidebar: #040907;
+    --og-surface: #0C1612;
+    --og-surface-elevated: #12211B;
+    --og-accent-cinema: #10B981;
+  }
+
+  html[data-theme="crimson"] {
+    --og-bg: #0D0709;
+    --og-sidebar: #080405;
+    --og-surface: #170C10;
+    --og-surface-elevated: #221118;
+    --og-accent-cinema: #EF4444;
+  }
+
+  html[data-density="compact"] main {
+    font-size: 0.94rem;
+  }
+
+  html[data-density="cozy"] main {
+    font-size: 1.04rem;
   }
 
   h1, h2, h3, h4, .font-display {
@@ -85,3 +125,21 @@
 .pt-safe {
   padding-top: env(safe-area-inset-top, 0px);
 }
+
+/* 10-Foot TV / Remote D-Pad Mode */
+html.tv-mode {
+  font-size: 17px;
+}
+
+html.tv-mode button:focus,
+html.tv-mode a:focus,
+html.tv-mode select:focus,
+html.tv-mode input:focus {
+  outline: 3px solid #38BDF8 !important;
+  outline-offset: 3px !important;
+  box-shadow: 0 0 0 6px rgba(56, 189, 248, 0.22) !important;
+  transform: scale(1.02);
+  transition: transform 140ms ease, box-shadow 140ms ease;
+  z-index: 20;
+}
+
