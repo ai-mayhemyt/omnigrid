@@ -34,6 +34,7 @@ import {
 } from 'lucide-react';
 import {
   ActiveAudioSession,
+  AutoWatchConfig,
   BridgeSettings,
   BridgeVerifyResponse,
   CatalogResponse,
@@ -53,6 +54,7 @@ import {
   RemoteControlCommand,
   ServerCatalogResponse,
   ServerDirectoryConfig,
+  ShortsCreatorFeed,
   TranscodeQuality,
   TranscodingConfig,
   UiDensityPreset,
@@ -68,6 +70,7 @@ import {
   deleteServerProfile,
   deleteServerRadioStation,
   enrichMetadataBatch,
+  fetchAutoWatchConfig,
   fetchBridgeGallery,
   fetchCatalog,
   fetchCollections,
@@ -79,6 +82,7 @@ import {
   fetchServerConfig,
   fetchServerProfiles,
   fetchServerRadio,
+  fetchShortsCreatorFeed,
   organizeShortsToGallery,
   refreshAllMetadata,
   restoreServerRadioPresets,
@@ -101,6 +105,7 @@ import {
   saveLocalItemsToDb,
 } from './utils/localMedia';
 import {
+  getCleanMediaTitle,
   isShortOrVerticalItem,
   isTvEpisode,
   isYouTubeItem,
@@ -172,6 +177,7 @@ const STORAGE_KEYS = {
   HOVER_PREVIEWS: 'omnigrid_hover_previews_v1',
   SCREENSAVER_MIN: 'omnigrid_screensaver_min_v1',
   DEVICE_ID: 'omnigrid_remote_device_id_v1',
+  SHORTS_FEEDS: 'omnigrid_shorts_feeds_v1',
 };
 
 const PUBLIC_RADIO_PRESETS: RadioStation[] = [
@@ -281,6 +287,13 @@ export default function App() {
   const [youtubeChannels, setYoutubeChannels] = useState<YouTubeChannel[]>(() =>
     loadJsonStorage(STORAGE_KEYS.YOUTUBE_CHANNELS, [])
   );
+  const [shortsCreatorFeeds, setShortsCreatorFeeds] = useState<ShortsCreatorFeed[]>(() =>
+    loadJsonStorage(STORAGE_KEYS.SHORTS_FEEDS, [])
+  );
+  const [requestedYouTubeChannelQuery, setRequestedYouTubeChannelQuery] = useState<string | null>(
+    null
+  );
+  const [autoWatchConfig, setAutoWatchConfig] = useState<AutoWatchConfig | null>(null);
   const [liveTvChannels, setLiveTvChannels] = useState<LiveTvChannel[]>(() =>
     loadJsonStorage(STORAGE_KEYS.LIVE_TV_CHANNELS, [])
   );
@@ -536,6 +549,10 @@ export default function App() {
   useEffect(() => {
     localStorage.setItem(STORAGE_KEYS.YOUTUBE_CHANNELS, JSON.stringify(youtubeChannels));
   }, [youtubeChannels]);
+
+  useEffect(() => {
+    localStorage.setItem(STORAGE_KEYS.SHORTS_FEEDS, JSON.stringify(shortsCreatorFeeds));
+  }, [shortsCreatorFeeds]);
 
   useEffect(() => {
     localStorage.setItem(STORAGE_KEYS.LIVE_TV_CHANNELS, JSON.stringify(liveTvChannels));
@@ -819,6 +836,12 @@ export default function App() {
       })
       .catch(() => {});
 
+    fetchAutoWatchConfig()
+      .then((cfg) => {
+        if (!cancelled) setAutoWatchConfig(cfg);
+      })
+      .catch(() => {});
+
     let sse: EventSource | null = null;
     try {
       sse = new EventSource('/api/server/events');
@@ -861,6 +884,23 @@ export default function App() {
       sse?.close();
     };
   }, []);
+
+  // Periodic automatic library + Live TV + bridge rescan every 15-20 minutes (respecting autoWatchConfig)
+  const syncAllRef = useRef(syncAllCatalogs);
+  const bridgeSettingsRef = useRef(bridgeSettings);
+  useEffect(() => {
+    syncAllRef.current = syncAllCatalogs;
+    bridgeSettingsRef.current = bridgeSettings;
+  }, [syncAllCatalogs, bridgeSettings]);
+
+  useEffect(() => {
+    if (autoWatchConfig && !autoWatchConfig.enabled) return;
+    const mins = Math.max(5, Math.min(60, autoWatchConfig?.intervalMinutes ?? 15));
+    const timer = window.setInterval(() => {
+      void syncAllRef.current(bridgeSettingsRef.current, true);
+    }, mins * 60_000);
+    return () => window.clearInterval(timer);
+  }, [autoWatchConfig?.enabled, autoWatchConfig?.intervalMinutes]);
 
   // Load & persist active profile watch state
   const profileLoadedRef = useRef<string | null>(null);
@@ -1864,12 +1904,16 @@ export default function App() {
       };
     }
     const media = [...cinemaItems, ...musicItems, ...bookItems, ...audiobookItems]
-      .filter(
-        (i) =>
+      .filter((i) => {
+        const clean = getCleanMediaTitle(i).toLowerCase();
+        return (
+          clean.includes(q) ||
           i.title.toLowerCase().includes(q) ||
+          (i.seriesName || '').toLowerCase().includes(q) ||
           (i.artist || '').toLowerCase().includes(q) ||
           (i.album || '').toLowerCase().includes(q)
-      )
+        );
+      })
       .slice(0, 6);
     const stations = radioStations
       .filter((s) => s.name.toLowerCase().includes(q) || (s.tags || '').toLowerCase().includes(q))
@@ -2191,8 +2235,8 @@ export default function App() {
       {/* Main Content Shell */}
       <div className="flex min-w-0 flex-1 flex-col">
         {/* Floating Translucent Streaming Top Bar */}
-        <header className="sticky top-0 z-30 flex flex-wrap items-center justify-between gap-2.5 border-b border-[#1E293B]/80 bg-[#0A0D14]/85 px-4 py-2.5 backdrop-blur-xl lg:px-6">
-          <div className="flex min-w-[180px] flex-1 items-center gap-2.5">
+        <header className="sticky top-0 z-30 flex items-center justify-between gap-2 border-b border-[#1E293B]/80 bg-[#0A0D14]/90 px-3 py-2.5 backdrop-blur-xl sm:px-4 lg:px-6">
+          <div className="flex min-w-0 flex-1 items-center gap-2">
             <button
               type="button"
               onClick={() => setMobileNavOpen(true)}
@@ -2202,7 +2246,7 @@ export default function App() {
               <Menu size={18} />
             </button>
 
-            <div className="relative flex min-w-0 w-full max-w-md items-center gap-2">
+            <div className="relative flex min-w-0 flex-1 max-w-md items-center gap-2">
               <div className="relative min-w-0 flex-1">
                 <Search
                   size={15}
@@ -2212,7 +2256,7 @@ export default function App() {
                   type="search"
                   value={globalQuery}
                   onChange={(e) => setGlobalQuery(e.target.value)}
-                  placeholder="Search cinema, Live TV, YouTube, music, books..."
+                  placeholder="Search cinema, Live TV, YouTube, music..."
                   className="h-9 w-full min-w-0 rounded-full border border-[#1E293B] bg-[#111622]/90 pr-3 pl-9 text-sm text-[#F1F5F9] placeholder:text-[#94A3B8]/60 transition-colors focus:border-[#2563EB]"
                 />
               </div>
@@ -2259,6 +2303,7 @@ export default function App() {
                           type="button"
                           onClick={() => {
                             setGlobalQuery('');
+                            setRequestedYouTubeChannelQuery(ch.channelId);
                             setActivePillar('youtube');
                           }}
                           className="flex w-full items-center justify-between gap-3 rounded-lg px-3 py-2 text-left text-xs hover:bg-[#161D2D]"
@@ -2291,10 +2336,10 @@ export default function App() {
                           className="flex w-full items-center justify-between gap-3 rounded-lg px-3 py-2 text-left text-xs hover:bg-[#161D2D]"
                         >
                           <span className="truncate font-medium text-[#F1F5F9]">
-                            {item.title}
+                            {getCleanMediaTitle(item)}
                           </span>
                           <span className="font-mono-data shrink-0 uppercase text-[#94A3B8]">
-                            {item.kind}
+                            {item.sourceLibrary === 'tv' ? 'TV' : item.kind}
                           </span>
                         </button>
                       ))}
@@ -2324,7 +2369,7 @@ export default function App() {
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center justify-end gap-1.5 sm:gap-2 max-w-full">
+          <div className="flex shrink-0 items-center justify-end gap-1.5">
             <PWAInstallButton compact />
 
             <button
@@ -2332,7 +2377,7 @@ export default function App() {
               onClick={() => setTvMode((t) => !t)}
               title="Toggle TV / Remote D-Pad Mode"
               aria-label="Toggle TV D-Pad Mode"
-              className={`hidden sm:inline-flex h-9 items-center gap-1.5 rounded-full border px-2.5 xl:px-3 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+              className={`hidden sm:inline-flex h-9 items-center gap-1.5 rounded-full border px-2.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
                 tvMode
                   ? 'border-[#38BDF8] bg-[#38BDF8]/15 text-[#38BDF8]'
                   : 'border-[#1E293B] bg-[#111622] text-[#CBD5E1] hover:text-white'
@@ -2623,6 +2668,8 @@ export default function App() {
               onOpenLocalVideos={() => fileInputRef.current?.click()}
               onPlayDownloadedVideo={(item) => setDetailMediaItem(item)}
               onRefreshCatalog={() => syncAllCatalogs(bridgeSettings)}
+              requestedChannelQuery={requestedYouTubeChannelQuery}
+              onClearRequestedChannel={() => setRequestedYouTubeChannelQuery(null)}
             />
           )}
 
@@ -2635,9 +2682,45 @@ export default function App() {
                   connectedServer?.libraries?.gallery
               )}
               youtubeShortsCount={youtubeSourceShortsCount}
+              creatorFeeds={shortsCreatorFeeds}
+              youtubeChannels={youtubeChannels}
               isRefreshing={isSyncing}
               isOrganizing={isOrganizingShorts}
               organizeNotice={shortsOrganizeNotice}
+              onAddCreatorFeed={(feed) =>
+                setShortsCreatorFeeds((prev) => [feed, ...prev.filter((f) => f.id !== feed.id)])
+              }
+              onRemoveCreatorFeed={(id) =>
+                setShortsCreatorFeeds((prev) => prev.filter((f) => f.id !== id))
+              }
+              onRefreshCreatorFeed={async (feed) => {
+                try {
+                  const platformArg =
+                    feed.platform === 'youtube' ||
+                    feed.platform === 'tiktok' ||
+                    feed.platform === 'instagram'
+                      ? feed.platform
+                      : undefined;
+                  const updated = await fetchShortsCreatorFeed(
+                    feed.url || feed.handle,
+                    true,
+                    platformArg
+                  );
+                  setShortsCreatorFeeds((prev) =>
+                    prev.map((f) => (f.id === updated.id || f.id === feed.id ? updated : f))
+                  );
+                } catch {
+                  // Keep cached feed if refresh fails
+                }
+              }}
+              onOpenYouTubeChannel={(query) => {
+                setRequestedYouTubeChannelQuery(query);
+                setActivePillar('youtube');
+              }}
+              onQueueRemoteGrab={(url) => {
+                setPendingGrabUrl(url);
+                setActivePillar('grab');
+              }}
               onOpenDetail={(item) => setDetailMediaItem(item)}
               onEditMetadata={(item) => setEditingMetadataItem(item)}
               onOpenTheater={(item) => {
@@ -2876,6 +2959,8 @@ export default function App() {
                   .then((st) => setProgressMap(st.progressMap || {}))
                   .catch(() => {});
               }}
+              onAutoWatchUpdated={(cfg) => setAutoWatchConfig(cfg)}
+              onRescanNow={() => syncAllCatalogs(bridgeSettings, true)}
             />
           )}
         </main>
@@ -3011,8 +3096,8 @@ export default function App() {
           handleSaveProgress({
             itemId: miniPlayerItem.id,
             kind: 'cinema',
-            title: miniPlayerItem.title,
-            subtitle: miniPlayerItem.relativePath,
+            title: getCleanMediaTitle(miniPlayerItem),
+            subtitle: miniPlayerItem.seriesName || miniPlayerItem.artist || '',
             artworkUrl: miniPlayerItem.artworkUrl,
             positionSec: currentSec,
             durationSec: progressMap[miniPlayerItem.id]?.durationSec || 0,
@@ -3027,8 +3112,8 @@ export default function App() {
           handleSaveProgress({
             itemId: miniPlayerItem.id,
             kind: 'cinema',
-            title: miniPlayerItem.title,
-            subtitle: miniPlayerItem.relativePath,
+            title: getCleanMediaTitle(miniPlayerItem),
+            subtitle: miniPlayerItem.seriesName || miniPlayerItem.artist || '',
             artworkUrl: miniPlayerItem.artworkUrl,
             positionSec: currentSec,
             durationSec,

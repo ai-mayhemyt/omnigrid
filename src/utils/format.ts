@@ -365,4 +365,353 @@ export function isShortOrSocialVideoUrl(rawUrl: string): boolean {
   );
 }
 
+const SCENE_TAG_REGEX =
+  /\b(2160p|1080p|720p|480p|360p|4k|8k|uhd|fhd|hd|bluray|blu-ray|bdrip|brrip|web-dl|webdl|webrip|web|hdrip|dvdrip|remux|proper|repack|internal|extended|unrated|directors\.?cut|theatrical|x264|x265|h\.?264|h\.?265|hevc|av1|xvid|divx|10bit|8bit|hdr10\+|hdr10|hdr|dovi|dv|atmos|truehd|dts-hd|dts|ddp5\.?1|dd5\.?1|ddp|eac3|ac3|aac|flac|opus|mp3|amzn|nf|netflix|dsnp|hulu|atvp|max|hmax|pcok|pmtp|yts|yify|rarbg|sparks|geckos|fgt|ntb|flux|cakes|evo|tigole|qxr|psa|pahe)\b/gi;
+
+export function cleanSceneTitle(raw: string): string {
+  const input = String(raw || '').trim();
+  if (!input) return '';
+  let text = stripExtension(input)
+    .replace(/\[[A-Za-z0-9_-]{11}\]/g, ' ') // YT IDs
+    .replace(/\[(?:1080p|720p|480p|2160p|4k|x264|x265|hevc|av1|web|bluray|aac|opus|h264|h265)[^\]]*\]/gi, ' ')
+    .replace(/\((?:1080p|720p|480p|2160p|4k|x264|x265|hevc|web|bluray)[^)]*\)/gi, ' ')
+    .replace(/[._]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  // Trim everything from the first obvious technical tag onward if there's meaningful text before it
+  const firstTagMatch = text.match(SCENE_TAG_REGEX);
+  if (firstTagMatch && firstTagMatch.index !== undefined && firstTagMatch.index >= 3) {
+    text = text.slice(0, firstTagMatch.index).trim();
+  }
+  text = text
+    .replace(SCENE_TAG_REGEX, ' ')
+    .replace(/-\s*[A-Za-z0-9]{2,12}$/g, '') // trailing release group
+    .replace(/[\s\-–|]+$/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  return text || stripExtension(input).replace(/[._]+/g, ' ').trim();
+}
+
+export interface ParsedTvEpisodeInfo {
+  seriesName: string;
+  seasonNumber?: number;
+  episodeNumber?: number;
+  episodeCode?: string;
+  episodeTitle: string;
+}
+
+export function parseTvEpisodeInfo(
+  itemOrPath:
+    | {
+        filename?: string;
+        relativePath?: string;
+        title?: string;
+        seriesName?: string;
+        seasonNumber?: number;
+        episodeNumber?: number;
+        episodeTitle?: string;
+      }
+    | string,
+  fallbackTitle?: string
+): ParsedTvEpisodeInfo {
+  const isString = typeof itemOrPath === 'string';
+  const relPath = (isString ? itemOrPath : itemOrPath.relativePath || itemOrPath.filename || '').replace(/\\/g, '/');
+  const rawTitle = isString
+    ? fallbackTitle || relPath.split('/').pop() || ''
+    : itemOrPath.title || itemOrPath.filename || '';
+  const filename = isString
+    ? relPath.split('/').pop() || ''
+    : itemOrPath.filename || relPath.split('/').pop() || '';
+
+  const parts = relPath.split('/').filter(Boolean);
+  let inferredSeries = !isString && itemOrPath.seriesName ? itemOrPath.seriesName : '';
+
+  if (!inferredSeries && parts.length >= 3) {
+    const parent = parts[parts.length - 2];
+    if (/^(season|s\d+|specials|extras)/i.test(parent)) {
+      inferredSeries = parts[parts.length - 3];
+    } else {
+      inferredSeries = parent;
+    }
+  } else if (!inferredSeries && parts.length === 2 && !/^(season|s\d+|specials)/i.test(parts[0])) {
+    inferredSeries = parts[0];
+  }
+
+  const hay = `${stripExtension(filename)} ${rawTitle}`;
+  const sxeMatch =
+    hay.match(/\bS(\d{1,2})[\s._-]*E(\d{1,3})\b/i) ||
+    hay.match(/\b(\d{1,2})x(\d{2,3})\b/i);
+
+  let seasonNumber = !isString ? itemOrPath.seasonNumber : undefined;
+  let episodeNumber = !isString ? itemOrPath.episodeNumber : undefined;
+
+  if (sxeMatch) {
+    if (seasonNumber === undefined) seasonNumber = parseInt(sxeMatch[1], 10);
+    if (episodeNumber === undefined) episodeNumber = parseInt(sxeMatch[2], 10);
+  } else {
+    // Try folder "Season 02" + filename "Episode 04" or "04 - Title"
+    const folderSeasonMatch = relPath.match(/\/(?:season|s)\s*0*(\d{1,2})\//i);
+    if (seasonNumber === undefined && folderSeasonMatch?.[1]) {
+      seasonNumber = parseInt(folderSeasonMatch[1], 10);
+    }
+    const epOnlyMatch =
+      stripExtension(filename).match(/\b(?:episode|ep|e)\s*0*(\d{1,3})\b/i) ||
+      stripExtension(filename).match(/^0*(\d{1,3})[\s._-]+/);
+    if (episodeNumber === undefined && epOnlyMatch?.[1]) {
+      episodeNumber = parseInt(epOnlyMatch[1], 10);
+    }
+  }
+
+  if (!inferredSeries) {
+    const baseClean = cleanSceneTitle(filename || rawTitle);
+    const beforeEp = baseClean.split(/\b(?:s\d{1,2}e\d{1,3}|\d{1,2}x\d{2,3})\b/i)[0]?.trim();
+    inferredSeries = beforeEp || baseClean;
+  }
+
+  inferredSeries = cleanSceneTitle(inferredSeries)
+    .replace(/\(\s*(?:19|20)\d{2}\s*\)/g, '')
+    .replace(/\s+/g, ' ')
+    .trim() || 'TV Series';
+
+  let episodeTitle = !isString && itemOrPath.episodeTitle ? itemOrPath.episodeTitle.trim() : '';
+  if (!episodeTitle) {
+    const cleanedBase = cleanSceneTitle(rawTitle || filename);
+    if (sxeMatch) {
+      const idx = cleanedBase.search(/\b(?:s\d{1,2}[\s._-]*e\d{1,3}|\d{1,2}x\d{2,3})\b/i);
+      if (idx >= 0) {
+        episodeTitle = cleanedBase
+          .slice(idx)
+          .replace(/^(?:s\d{1,2}[\s._-]*e\d{1,3}|\d{1,2}x\d{2,3})[\s\-–:]*/i, '')
+          .trim();
+      }
+    }
+    if (!episodeTitle) {
+      episodeTitle = cleanedBase;
+      const seriesLower = inferredSeries.toLowerCase();
+      if (episodeTitle.toLowerCase().startsWith(seriesLower)) {
+        episodeTitle = episodeTitle.slice(seriesLower.length).replace(/^[\s\-–:]+/, '').trim();
+      }
+    }
+  }
+
+  const episodeCode =
+    typeof seasonNumber === 'number' && typeof episodeNumber === 'number'
+      ? `S${String(seasonNumber).padStart(2, '0')}E${String(episodeNumber).padStart(2, '0')}`
+      : typeof episodeNumber === 'number'
+        ? `E${String(episodeNumber).padStart(2, '0')}`
+        : undefined;
+
+  if (!episodeTitle && episodeCode) {
+    episodeTitle = `Episode ${episodeNumber ?? ''}`.trim();
+  }
+
+  return {
+    seriesName: inferredSeries,
+    seasonNumber,
+    episodeNumber,
+    episodeCode,
+    episodeTitle: episodeTitle || inferredSeries,
+  };
+}
+
+export function getTvSeriesName(item: MediaItem): string {
+  return parseTvEpisodeInfo(item).seriesName;
+}
+
+export function getCleanMediaTitle(item: MediaItem): string {
+  if (item.kind === 'music' || item.kind === 'audiobook' || item.kind === 'book') {
+    const raw = (item.title || '').trim();
+    if (raw && raw !== stripExtension(item.filename)) return raw;
+    return cleanSceneTitle(raw || item.filename) || raw || item.filename;
+  }
+  if (item.sourceLibrary === 'tv' || (item.kind === 'cinema' && item.sourceLibrary !== 'movies' && item.sourceLibrary !== 'youtube' && item.sourceLibrary !== 'gallery' && isTvEpisode(item))) {
+    const info = parseTvEpisodeInfo(item);
+    if (info.episodeCode && info.episodeTitle && info.episodeTitle.toLowerCase() !== info.seriesName.toLowerCase()) {
+      return `${info.episodeCode} · ${info.episodeTitle}`;
+    }
+    if (info.episodeCode) return `${info.seriesName} · ${info.episodeCode}`;
+    return info.episodeTitle || info.seriesName;
+  }
+  // Movies / YouTube / Gallery Shorts
+  const base = (item.title || '').trim() || item.filename;
+  // Keep explicit YouTube / clean titles intact unless they still look like raw release filenames
+  const looksLikeRawFile =
+    /\.(mp4|mkv|avi|mov|webm|m4v)$/i.test(base) ||
+    /\b(1080p|720p|2160p|x264|x265|hevc|web-dl|webrip|bluray|remux|ddp5|aac)\b/i.test(base) ||
+    /\[[A-Za-z0-9_-]{11}\]/.test(base) ||
+    (base.includes('.') && !base.includes(' ') && base.split('.').length >= 3);
+  if (looksLikeRawFile) {
+    return cleanSceneTitle(base) || base;
+  }
+  return base.replace(/\[[A-Za-z0-9_-]{11}\]/g, '').trim() || base;
+}
+
+export interface TvSeasonGroup {
+  seasonNumber: number;
+  label: string;
+  episodes: MediaItem[];
+}
+
+export interface TvSeriesGroup {
+  key: string;
+  seriesName: string;
+  artworkUrl?: string;
+  backdropUrl?: string;
+  logoUrl?: string;
+  year?: string | number;
+  rating?: string;
+  genres?: string[];
+  description?: string;
+  seasons: TvSeasonGroup[];
+  episodes: MediaItem[];
+}
+
+export function groupTvShowsBySeries(items: MediaItem[]): TvSeriesGroup[] {
+  const map = new Map<string, TvSeriesGroup>();
+  for (const item of items) {
+    const info = parseTvEpisodeInfo(item);
+    const key = info.seriesName.toLowerCase();
+    let group = map.get(key);
+    if (!group) {
+      group = {
+        key,
+        seriesName: info.seriesName,
+        artworkUrl: item.artworkUrl,
+        backdropUrl: item.backdropUrl || item.thumbUrl,
+        logoUrl: item.logoUrl,
+        year: item.year,
+        rating: item.rating,
+        genres: item.genres,
+        description: item.description,
+        seasons: [],
+        episodes: [],
+      };
+      map.set(key, group);
+    } else {
+      if (!group.artworkUrl && item.artworkUrl) group.artworkUrl = item.artworkUrl;
+      if (!group.backdropUrl && (item.backdropUrl || item.thumbUrl)) {
+        group.backdropUrl = item.backdropUrl || item.thumbUrl;
+      }
+      if (!group.logoUrl && item.logoUrl) group.logoUrl = item.logoUrl;
+      if (!group.year && item.year) group.year = item.year;
+      if (!group.rating && item.rating) group.rating = item.rating;
+      if (!group.genres?.length && item.genres?.length) group.genres = item.genres;
+      if (!group.description && item.description) group.description = item.description;
+    }
+    group.episodes.push(item);
+  }
+
+  for (const group of map.values()) {
+    const seasonMap = new Map<number, MediaItem[]>();
+    for (const ep of group.episodes) {
+      const sNum = parseTvEpisodeInfo(ep).seasonNumber ?? 1;
+      const list = seasonMap.get(sNum) || [];
+      list.push(ep);
+      seasonMap.set(sNum, list);
+    }
+
+    const compareEps = (a: MediaItem, b: MediaItem) => {
+      const pa = parseTvEpisodeInfo(a);
+      const pb = parseTvEpisodeInfo(b);
+      const sa = pa.seasonNumber ?? 1;
+      const sb = pb.seasonNumber ?? 1;
+      if (sa !== sb) return sa - sb;
+      const ea = pa.episodeNumber ?? 9999;
+      const eb = pb.episodeNumber ?? 9999;
+      if (ea !== eb) return ea - eb;
+      return a.filename.localeCompare(b.filename, undefined, { numeric: true });
+    };
+
+    group.episodes.sort(compareEps);
+    group.seasons = Array.from(seasonMap.entries())
+      .sort(([a], [b]) => a - b)
+      .map(([seasonNumber, episodes]) => ({
+        seasonNumber,
+        label: seasonNumber === 0 ? 'Specials' : `Season ${seasonNumber}`,
+        episodes: episodes.sort(compareEps),
+      }));
+  }
+
+  return Array.from(map.values()).sort((a, b) =>
+    a.seriesName.localeCompare(b.seriesName, undefined, { numeric: true, sensitivity: 'base' })
+  );
+}
+
+export interface ShortsCreatorInfo {
+  name: string;
+  handle: string;
+  platform: 'youtube' | 'tiktok' | 'instagram' | 'gallery';
+  channelId?: string;
+  channelUrl?: string;
+  youtubeQuery?: string;
+}
+
+export function extractShortsCreatorInfo(item: MediaItem): ShortsCreatorInfo {
+  const urlLower = (item.creatorUrl || '').toLowerCase();
+  const pathLower = (item.relativePath || item.filename || '').replace(/\\/g, '/').toLowerCase();
+  const parts = (item.relativePath || '').replace(/\\/g, '/').split('/').filter(Boolean);
+
+  // Determine platform
+  let platform: ShortsCreatorInfo['platform'] = 'gallery';
+  if (
+    item.creatorPlatform === 'youtube' ||
+    urlLower.includes('youtube.com') ||
+    urlLower.includes('youtu.be') ||
+    item.sourceLibrary === 'youtube' ||
+    YT_ID_PATTERN.test(item.filename) ||
+    pathLower.includes('/youtube/')
+  ) {
+    platform = 'youtube';
+  } else if (
+    item.creatorPlatform === 'tiktok' ||
+    urlLower.includes('tiktok.com') ||
+    pathLower.includes('tiktok')
+  ) {
+    platform = 'tiktok';
+  } else if (
+    item.creatorPlatform === 'instagram' ||
+    urlLower.includes('instagram.com') ||
+    pathLower.includes('reels')
+  ) {
+    platform = 'instagram';
+  }
+
+  // Determine creator display name from explicit fields or folder hierarchy
+  let folderCreator = '';
+  if (parts.length >= 2) {
+    const parent = parts[parts.length - 2];
+    const skipNames = new Set(['shorts', 'gallery', 'youtube', 'tiktok', 'reels', 'videos', 'camera', 'downloads', 'clips']);
+    if (!skipNames.has(parent.toLowerCase())) {
+      folderCreator = parent;
+    } else if (parts.length >= 3 && !skipNames.has(parts[parts.length - 3].toLowerCase())) {
+      folderCreator = parts[parts.length - 3];
+    }
+  }
+
+  const rawName = (item.artist || folderCreator || (platform === 'youtube' ? 'YouTube Creator' : 'Local Creator')).trim();
+  const rawHandle = (item.creatorHandle || '').trim();
+  const handle = rawHandle
+    ? rawHandle.startsWith('@')
+      ? rawHandle
+      : `@${rawHandle}`
+    : `@${rawName.replace(/^@/, '').replace(/\s+/g, '')}`;
+
+  const youtubeQuery =
+    platform === 'youtube'
+      ? item.creatorChannelId || item.creatorUrl || (rawHandle ? handle : rawName)
+      : undefined;
+
+  return {
+    name: rawName.replace(/^@/, ''),
+    handle,
+    platform,
+    channelId: item.creatorChannelId,
+    channelUrl: item.creatorUrl,
+    youtubeQuery,
+  };
+}
+
+
 

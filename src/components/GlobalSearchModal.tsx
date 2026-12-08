@@ -19,6 +19,7 @@ import {
   PodcastFeed,
   RadioStation,
 } from '../types/omnigrid';
+import { getCleanMediaTitle, getTvSeriesName, isTvEpisode } from '../utils/format';
 
 interface SearchResultEntry {
   id: string;
@@ -91,19 +92,22 @@ export const GlobalSearchModal: React.FC<GlobalSearchModalProps> = ({
 
     for (const item of cinemaItems) {
       if (out.length >= 40) break;
+      const cleanTitle = getCleanMediaTitle(item);
+      const isTv = item.sourceLibrary === 'tv' || (item.sourceLibrary !== 'movies' && item.sourceLibrary !== 'youtube' && isTvEpisode(item));
+      const tvSeries = isTv ? getTvSeriesName(item) : '';
       pushIfMatch(
         {
           id: `cin_${item.id}`,
-          kindLabel: item.sourceLibrary === 'youtube' ? 'YouTube' : item.sourceLibrary === 'tv' ? 'TV' : 'Movie',
-          title: item.title,
-          subtitle: [item.year, item.genres?.slice(0, 2).join(', ')].filter(Boolean).join(' · ') || item.filename,
+          kindLabel: item.sourceLibrary === 'youtube' ? 'YouTube' : isTv ? 'TV' : 'Movie',
+          title: tvSeries && !cleanTitle.toLowerCase().includes(tvSeries.toLowerCase()) ? `${tvSeries} · ${cleanTitle}` : cleanTitle,
+          subtitle: [item.year, item.genres?.slice(0, 2).join(', ')].filter(Boolean).join(' · ') || (item.artist || ''),
           icon: <Film size={15} className="text-blue-400" />,
           onSelect: () => {
             onPlayCinema(item);
             onClose();
           },
         },
-        `${item.title} ${(item.genres || []).join(' ')} ${item.year || ''} ${item.filename}`
+        `${cleanTitle} ${tvSeries} ${item.title} ${(item.genres || []).join(' ')} ${item.year || ''} ${item.filename}`
       );
     }
 
@@ -237,19 +241,20 @@ export const GlobalSearchModal: React.FC<GlobalSearchModalProps> = ({
 
     for (const s of shortsItems.slice(0, 20)) {
       if (out.length >= 125) break;
+      const cleanTitle = getCleanMediaTitle(s);
       pushIfMatch(
         {
           id: `sht_${s.id}`,
-          kindLabel: 'Gallery',
-          title: s.title,
-          subtitle: s.filename,
+          kindLabel: s.mediaType === 'image' ? 'Photo' : 'Short',
+          title: cleanTitle,
+          subtitle: s.creatorHandle || s.artist || 'Gallery',
           icon: <Film size={15} className="text-fuchsia-400" />,
           onSelect: () => {
             onPlayCinema(s);
             onClose();
           },
         },
-        `${s.title} ${s.filename}`
+        `${cleanTitle} ${s.title} ${s.creatorHandle || ''} ${s.artist || ''} ${s.filename}`
       );
     }
 

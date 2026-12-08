@@ -777,6 +777,280 @@ async function startServer() {
     }
   });
 
+  // Shorts & Creator Feed Resolver (YouTube Shorts tab + RSS + TikTok handle fallback)
+  app.get('/api/shorts/feed', async (req: Request, res: Response) => {
+    const rawQuery = String(req.query.q || '').trim();
+    const forceRefresh = String(req.query.refresh || '') === '1';
+    if (!rawQuery) {
+      res.status(400).json({ error: 'Creator @handle or channel URL (q) is required.' });
+      return;
+    }
+
+    const ytHeaders = {
+      'User-Agent':
+        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+      'Accept-Language': 'en-US,en;q=0.9',
+      Cookie: 'CONSENT=YES+cb.20210328-17-p0.en+FX+678',
+    };
+
+    const qLower = rawQuery.toLowerCase();
+    // TikTok creator profile handling
+    if (qLower.includes('tiktok.com') || String(req.query.platform || '').toLowerCase() === 'tiktok') {
+      const handleMatch = rawQuery.match(/@([A-Za-z0-9_.-]+)/);
+      const handle = handleMatch ? `@${handleMatch[1]}` : rawQuery.startsWith('@') ? rawQuery : `@${rawQuery.replace(/^@/, '')}`;
+      const profileUrl = `https://www.tiktok.com/${handle}`;
+      let title = handle.replace(/^@/, '');
+      let avatarUrl = '';
+      let description = `TikTok creator feed for ${handle}`;
+      try {
+        const ttRes = await fetch(profileUrl, {
+          headers: { 'User-Agent': ytHeaders['User-Agent'], 'Accept-Language': 'en-US,en;q=0.9' },
+          signal: AbortSignal.timeout(5000),
+        });
+        if (ttRes.ok) {
+          const html = await ttRes.text();
+          const ogTitle = html.match(/<meta[^>]+property="og:title"[^>]+content="([^"]+)"/i)?.[1];
+          const ogImg = html.match(/<meta[^>]+property="og:image"[^>]+content="([^"]+)"/i)?.[1];
+          const ogDesc = html.match(/<meta[^>]+property="og:description"[^>]+content="([^"]+)"/i)?.[1];
+          if (ogTitle) title = decodeXmlEntities(ogTitle.replace(/\(@[^)]+\).*$/, '').trim()) || title;
+          if (ogImg) avatarUrl = ogImg;
+          if (ogDesc) description = decodeXmlEntities(ogDesc);
+        }
+      } catch {
+        // Fallback to clean handle profile
+      }
+      res.json({
+        id: `shorts_tt_${handle.toLowerCase()}`,
+        platform: 'tiktok',
+        handle,
+        title,
+        url: profileUrl,
+        avatarUrl: avatarUrl || undefined,
+        description,
+        shorts: [],
+        updatedAt: new Date().toISOString(),
+      });
+      return;
+    }
+
+    try {
+      const baseChannelUrl = normalizeYouTubeChannelUrl(rawQuery);
+      const shortsTabUrl = `${baseChannelUrl.replace(/\/+$/, '')}/shorts`;
+      const cacheKey = `shorts_feed::${shortsTabUrl.toLowerCase()}`;
+      const cached = ytChannelCache.get(cacheKey);
+      if (!forceRefresh && cached && cached.expiresAt > Date.now()) {
+        res.json(cached.payload);
+        return;
+      }
+
+      const pageRes = await fetch(shortsTabUrl, { headers: ytHeaders, signal: AbortSignal.timeout(8000) });
+      if (!pageRes.ok) {
+        res.status(pageRes.status).json({ error: `Could not reach creator Shorts tab (${pageRes.status})` });
+        return;
+      }
+      const html = await pageRes.text();
+      const initialData =
+        extractJsonBlock(html, 'var ytInitialData = ') ||
+        extractJsonBlock(html, 'window["ytInitialData"] = ');
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const data = initialData as any;
+      const meta = data?.metadata?.channelMetadataRenderer;
+      const c4 = data?.header?.c4TabbedHeaderRenderer;
+      const pageHeader = data?.header?.pageHeaderRenderer?.content?.pageHeaderViewModel;
+
+      let channelId: string = meta?.externalId || c4?.channelId || '';
+      if (!channelId) {
+        const canonicalMatch = html.match(/https:\/\/www\.youtube\.com\/channel\/(UC[A-Za-z0-9_-]+)/);
+        if (canonicalMatch?.[1]) channelId = canonicalMatch[1];
+      }
+      if (!channelId) {
+        res.status(404).json({ error: 'Could not resolve a channel from that @handle or URL.' });
+        return;
+      }
+
+      const title: string =
+        meta?.title ||
+        c4?.title ||
+        pageHeader?.title?.dynamicTextViewModel?.text?.content ||
+        rawQuery;
+      const description: string =
+        meta?.description ||
+        pageHeader?.description?.descriptionPreviewViewModel?.description?.content ||
+        '';
+      let handle = '';
+      let subscriberText = '';
+      const vanityUrl: string = meta?.vanityChannelUrl || '';
+      if (vanityUrl.includes('@')) handle = vanityUrl.slice(vanityUrl.indexOf('@'));
+      else if (rawQuery.startsWith('@')) handle = rawQuery;
+      const metaRows = pageHeader?.metadata?.contentMetadataViewModel?.metadataRows;
+      if (Array.isArray(metaRows)) {
+        for (const row of metaRows) {
+          for (const part of row?.metadataParts || []) {
+            const text: string = part?.text?.content || '';
+            if (!text) continue;
+            if (text.startsWith('@') && !handle) handle = text;
+            else if (/subscriber/i.test(text) && !subscriberText) subscriberText = text;
+          }
+        }
+      }
+      if (!subscriberText && c4?.subscriberCountText?.simpleText) {
+        subscriberText = c4.subscriberCountText.simpleText;
+      }
+
+      const avatarSources =
+        pageHeader?.image?.decoratedAvatarViewModel?.avatar?.avatarViewModel?.image?.sources ||
+        c4?.avatar?.thumbnails ||
+        meta?.avatar?.thumbnails ||
+        [];
+      const avatarUrl: string =
+        Array.isArray(avatarSources) && avatarSources.length > 0
+          ? avatarSources[avatarSources.length - 1]?.url || avatarSources[0]?.url || ''
+          : '';
+      const bannerSources =
+        pageHeader?.banner?.imageBannerViewModel?.image?.sources ||
+        c4?.banner?.thumbnails ||
+        [];
+      let bannerUrl: string =
+        Array.isArray(bannerSources) && bannerSources.length > 0
+          ? bannerSources[bannerSources.length - 1]?.url || bannerSources[0]?.url || ''
+          : '';
+      if (bannerUrl && bannerUrl.startsWith('//')) bannerUrl = `https:${bannerUrl}`;
+
+      const shorts: Array<{
+        videoId: string;
+        title: string;
+        publishedAt?: string;
+        thumbnailUrl: string;
+        url: string;
+        viewsText?: string;
+        platform: string;
+      }> = [];
+      const seenVid = new Set<string>();
+
+      const collectShortsFromNode = (node: unknown) => {
+        if (!node || typeof node !== 'object') return;
+        if (Array.isArray(node)) {
+          for (const el of node) collectShortsFromNode(el);
+          return;
+        }
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        const obj = node as Record<string, any>;
+        if (obj.shortsLockupViewModel) {
+          const vm = obj.shortsLockupViewModel;
+          const vidId =
+            vm?.onTap?.innertubeCommand?.reelWatchEndpoint?.videoId ||
+            vm?.entityId?.replace(/^shorts-shelf-item-/, '') ||
+            '';
+          const shortTitle =
+            vm?.overlayMetadata?.primaryText?.content ||
+            vm?.accessibilityText?.split(',')[0] ||
+            'YouTube Short';
+          const viewsText = vm?.overlayMetadata?.secondaryText?.content || undefined;
+          const thumbList = vm?.thumbnail?.sources || [];
+          const thumb =
+            (Array.isArray(thumbList) && thumbList[thumbList.length - 1]?.url) ||
+            (vidId ? `https://i.ytimg.com/vi/${vidId}/oar2.jpg` : '');
+          if (vidId && !seenVid.has(vidId)) {
+            seenVid.add(vidId);
+            shorts.push({
+              videoId: vidId,
+              title: shortTitle,
+              thumbnailUrl: thumb,
+              url: `https://www.youtube.com/shorts/${vidId}`,
+              viewsText,
+              platform: 'youtube',
+            });
+          }
+        } else if (obj.reelItemRenderer) {
+          const r = obj.reelItemRenderer;
+          const vidId = r?.videoId || r?.navigationEndpoint?.reelWatchEndpoint?.videoId || '';
+          const shortTitle = r?.headline?.simpleText || 'YouTube Short';
+          const viewsText = r?.viewCountText?.simpleText || undefined;
+          const thumbs = r?.thumbnail?.thumbnails || [];
+          const thumb =
+            (Array.isArray(thumbs) && thumbs[thumbs.length - 1]?.url) ||
+            (vidId ? `https://i.ytimg.com/vi/${vidId}/oar2.jpg` : '');
+          if (vidId && !seenVid.has(vidId)) {
+            seenVid.add(vidId);
+            shorts.push({
+              videoId: vidId,
+              title: shortTitle,
+              thumbnailUrl: thumb,
+              url: `https://www.youtube.com/shorts/${vidId}`,
+              viewsText,
+              platform: 'youtube',
+            });
+          }
+        }
+        for (const val of Object.values(obj)) {
+          if (val && typeof val === 'object') collectShortsFromNode(val);
+        }
+      };
+
+      if (data?.contents) {
+        collectShortsFromNode(data.contents);
+      }
+
+      // Fallback/supplement via YouTube Atom RSS feed if Shorts tab layout yielded < 3 items
+      if (shorts.length < 3) {
+        try {
+          const rssRes = await fetch(
+            `https://www.youtube.com/feeds/videos.xml?channel_id=${encodeURIComponent(channelId)}`,
+            { headers: { 'User-Agent': 'OmniGrid/3.0' }, signal: AbortSignal.timeout(4500) }
+          );
+          if (rssRes.ok) {
+            const xml = await rssRes.text();
+            for (const m of xml.matchAll(/<entry>([\s\S]*?)<\/entry>/g)) {
+              const entry = m[1];
+              const videoId = entry.match(/<yt:videoId>([^<]+)<\/yt:videoId>/)?.[1]?.trim() || '';
+              if (!videoId || seenVid.has(videoId)) continue;
+              const vidTitle = decodeXmlEntities(entry.match(/<title>([^<]*)<\/title>/)?.[1]?.trim() || 'Short');
+              const publishedAt = entry.match(/<published>([^<]+)<\/published>/)?.[1]?.trim() || '';
+              const isLinkShort = entry.includes('/shorts/');
+              if (!isLinkShort && !/#short/i.test(vidTitle) && shorts.length > 0) continue;
+              seenVid.add(videoId);
+              shorts.push({
+                videoId,
+                title: vidTitle,
+                publishedAt,
+                thumbnailUrl: `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`,
+                url: `https://www.youtube.com/shorts/${videoId}`,
+                platform: 'youtube',
+              });
+            }
+          }
+        } catch {
+          // Ignore RSS fallback error
+        }
+      }
+
+      const payload = {
+        id: `shorts_yt_${channelId}`,
+        platform: 'youtube',
+        channelId,
+        handle: handle || `@${title.replace(/\s+/g, '')}`,
+        title,
+        url: `https://www.youtube.com/channel/${channelId}/shorts`,
+        avatarUrl: avatarUrl || undefined,
+        bannerUrl: bannerUrl || undefined,
+        subscriberText: subscriberText || undefined,
+        description: description || undefined,
+        shorts: shorts.slice(0, 30),
+        updatedAt: new Date().toISOString(),
+      };
+
+      ytChannelCache.set(cacheKey, {
+        expiresAt: Date.now() + 5 * 60 * 1000,
+        payload,
+      });
+      res.json(payload);
+    } catch (err) {
+      res.status(502).json({
+        error: err instanceof Error ? err.message : 'Unable to fetch creator Shorts feed.',
+      });
+    }
+  });
+
   // Live TV: M3U / M3U8 IPTV Tuner Parser (Jellyfin-style channel list)
   function parseM3uText(rawText: string) {
     const lines = rawText.split(/\r?\n/).map((l) => l.trim());
@@ -1199,6 +1473,12 @@ async function startServer() {
   interface MetadataRecord {
     cacheKey: string;
     title: string;
+    seriesName?: string;
+    tmdbId?: number;
+    tvmazeId?: number;
+    episodeStillUrl?: string;
+    episodeTitle?: string;
+    episodeOverview?: string;
     year?: string | number;
     artist?: string;
     album?: string;
@@ -1235,6 +1515,10 @@ async function startServer() {
     libraryKey: string;
     kind: 'cinema' | 'music' | 'book' | 'audiobook';
     title: string;
+    seriesName?: string;
+    seasonNumber?: number;
+    episodeNumber?: number;
+    episodeTitle?: string;
     artist?: string;
     albumArtist?: string;
     album?: string;
@@ -1250,9 +1534,11 @@ async function startServer() {
     genres?: string[];
     rating?: string;
     artworkPath?: string;
+    thumbPath?: string;
     backdropPath?: string;
     logoPath?: string;
     posterUrl?: string;
+    episodeStillUrl?: string;
     backdropUrl?: string;
     logoUrl?: string;
     manualPoster?: boolean;
@@ -1264,6 +1550,10 @@ async function startServer() {
     isShort?: boolean;
     aspectRatio?: number;
     mediaType?: 'video' | 'image';
+    creatorHandle?: string;
+    creatorChannelId?: string;
+    creatorUrl?: string;
+    creatorPlatform?: string;
   }
 
   const DEFAULT_TRANSCODING_CONFIG: TranscodingConfig = {
@@ -1458,6 +1748,12 @@ async function startServer() {
   const LYRICS_CACHE_PATH = path.join(DATA_DIR, 'lyrics-cache.json');
   const SERVER_CATALOG_CACHE_PATH = path.join(DATA_DIR, 'server-catalog-cache.json');
   const SERVER_INDEX_CACHE_PATH = path.join(DATA_DIR, 'server-index-cache.json');
+  const THUMBS_DIR = path.join(DATA_DIR, 'thumbs');
+  try {
+    fs.mkdirSync(THUMBS_DIR, { recursive: true });
+  } catch {
+    // Non-fatal if thumbs dir created later
+  }
 
   function migrateLegacyDataFiles(): void {
     const legacyConfigCandidates = [
@@ -1874,17 +2170,37 @@ async function startServer() {
     return (config.plugins || []).find((p) => p.id === id && p.enabled);
   }
 
-  function parseTitleAndYear(rawBaseName: string): { cleanTitle: string; year?: string } {
-    const noBracketIds = rawBaseName
-      .replace(/\[[A-Za-z0-9_-]{11}\]/g, '')
-      .replace(/\b(1080p|720p|480p|2160p|4k|bluray|bdrip|webrip|web-dl|hdrip|x264|x265|hevc|aac|dts|ac3|h\.264|h\.265)\b/gi, ' ')
+  const SERVER_SCENE_TAG_REGEX =
+    /\b(2160p|1080p|720p|480p|360p|4k|8k|uhd|fhd|hd|bluray|blu-ray|bdrip|brrip|web-dl|webdl|webrip|web|hdrip|dvdrip|remux|proper|repack|internal|extended|unrated|directors\.?cut|theatrical|x264|x265|h\.?264|h\.?265|hevc|av1|xvid|divx|10bit|8bit|hdr10\+|hdr10|hdr|dovi|dv|atmos|truehd|dts-hd|dts|ddp5\.?1|dd5\.?1|ddp|eac3|ac3|aac|flac|opus|mp3|amzn|nf|netflix|dsnp|hulu|atvp|max|hmax|pcok|pmtp|yts|yify|rarbg|sparks|geckos|fgt|ntb|flux|cakes|evo|tigole|qxr|psa|pahe)\b/gi;
+
+  function cleanCinemaFilename(raw: string): string {
+    const input = String(raw || '').trim();
+    if (!input) return '';
+    let text = input
+      .replace(/\[[A-Za-z0-9_-]{11}\]/g, ' ')
+      .replace(/\[(?:1080p|720p|480p|2160p|4k|x264|x265|hevc|av1|web|bluray|aac|opus|h264|h265)[^\]]*\]/gi, ' ')
+      .replace(/\((?:1080p|720p|480p|2160p|4k|x264|x265|hevc|web|bluray)[^)]*\)/gi, ' ')
       .replace(/[._]+/g, ' ')
       .replace(/\s+/g, ' ')
       .trim();
+    const firstTag = text.match(SERVER_SCENE_TAG_REGEX);
+    if (firstTag && firstTag.index !== undefined && firstTag.index >= 3) {
+      text = text.slice(0, firstTag.index).trim();
+    }
+    text = text
+      .replace(SERVER_SCENE_TAG_REGEX, ' ')
+      .replace(/-\s*[A-Za-z0-9]{2,12}$/g, '')
+      .replace(/[\s\-–|]+$/g, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+    return text || input.replace(/[._]+/g, ' ').trim();
+  }
 
-    const yearMatch = noBracketIds.match(/\((\d{4})\)|\b((?:19|20)\d{2})\b/);
+  function parseTitleAndYear(rawBaseName: string): { cleanTitle: string; year?: string } {
+    const cleaned = cleanCinemaFilename(rawBaseName);
+    const yearMatch = cleaned.match(/\((\d{4})\)|\b((?:19|20)\d{2})\b/);
     const year = yearMatch?.[1] || yearMatch?.[2];
-    const cleanTitle = noBracketIds
+    const cleanTitle = cleaned
       .replace(/\(\d{4}\)/g, '')
       .replace(/\b(?:19|20)\d{2}\b/, '')
       .replace(/\s*-\s*$/, '')
@@ -1899,17 +2215,89 @@ async function startServer() {
 
   function extractSeriesName(relativePath: string, title: string): string {
     const parts = relativePath.replace(/\\/g, '/').split('/').filter(Boolean);
+    let candidate = '';
     if (parts.length >= 3) {
       const parent = parts[parts.length - 2];
-      if (/^(season|s\d+|specials)/i.test(parent)) {
-        return parts[parts.length - 3].replace(/\(\d{4}\)/g, '').trim();
+      if (/^(season|s\d+|specials|extras)/i.test(parent)) {
+        candidate = parts[parts.length - 3];
+      } else {
+        candidate = parent;
       }
-      return parent.replace(/\(\d{4}\)/g, '').trim();
+    } else if (parts.length === 2 && !/^(season|s\d+|specials)/i.test(parts[0])) {
+      candidate = parts[0];
+    } else {
+      candidate = title.replace(/\b(s\d{1,2}[\s._-]*e\d{1,3}|\d{1,2}x\d{2,3}).*$/i, '').trim();
     }
-    if (parts.length === 2 && !/^(season|s\d+)/i.test(parts[0])) {
-      return parts[0].replace(/\(\d{4}\)/g, '').trim();
+    return cleanCinemaFilename(candidate)
+      .replace(/\(\s*(?:19|20)\d{2}\s*\)/g, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+  }
+
+  function parseTvEpisodeServer(relativePath: string, baseName: string): {
+    seriesName: string;
+    seasonNumber?: number;
+    episodeNumber?: number;
+    episodeTitle: string;
+    cleanDisplayTitle: string;
+  } {
+    const seriesName = extractSeriesName(relativePath, baseName) || 'TV Series';
+    const hay = baseName.replace(/[._]+/g, ' ');
+    const sxe =
+      hay.match(/\bS(\d{1,2})[\s._-]*E(\d{1,3})\b/i) ||
+      hay.match(/\b(\d{1,2})x(\d{2,3})\b/i);
+
+    let seasonNumber: number | undefined;
+    let episodeNumber: number | undefined;
+    if (sxe) {
+      seasonNumber = parseInt(sxe[1], 10);
+      episodeNumber = parseInt(sxe[2], 10);
+    } else {
+      const folderSeason = relativePath.replace(/\\/g, '/').match(/\/(?:season|s)\s*0*(\d{1,2})\//i);
+      if (folderSeason?.[1]) seasonNumber = parseInt(folderSeason[1], 10);
+      const epOnly = baseName.match(/\b(?:episode|ep|e)\s*0*(\d{1,3})\b/i) || baseName.match(/^0*(\d{1,3})[\s._-]+/);
+      if (epOnly?.[1]) episodeNumber = parseInt(epOnly[1], 10);
     }
-    return title.replace(/\b(s\d{1,2}e\d{1,3}|\d{1,2}x\d{2}).*$/i, '').trim();
+
+    const cleanedBase = cleanCinemaFilename(baseName);
+    let episodeTitle = '';
+    if (sxe) {
+      const idx = cleanedBase.search(/\b(?:s\d{1,2}[\s._-]*e\d{1,3}|\d{1,2}x\d{2,3})\b/i);
+      if (idx >= 0) {
+        episodeTitle = cleanedBase
+          .slice(idx)
+          .replace(/^(?:s\d{1,2}[\s._-]*e\d{1,3}|\d{1,2}x\d{2,3})[\s\-–:]*/i, '')
+          .trim();
+      }
+    }
+    if (!episodeTitle) {
+      episodeTitle = cleanedBase;
+      if (episodeTitle.toLowerCase().startsWith(seriesName.toLowerCase())) {
+        episodeTitle = episodeTitle.slice(seriesName.length).replace(/^[\s\-–:]+/, '').trim();
+      }
+    }
+    const code =
+      seasonNumber !== undefined && episodeNumber !== undefined
+        ? `S${String(seasonNumber).padStart(2, '0')}E${String(episodeNumber).padStart(2, '0')}`
+        : episodeNumber !== undefined
+          ? `E${String(episodeNumber).padStart(2, '0')}`
+          : '';
+    if (!episodeTitle && code) {
+      episodeTitle = `Episode ${episodeNumber ?? ''}`.trim();
+    }
+    const cleanDisplayTitle =
+      code && episodeTitle && episodeTitle.toLowerCase() !== seriesName.toLowerCase()
+        ? `${code} · ${episodeTitle}`
+        : code
+          ? `${seriesName} · ${code}`
+          : episodeTitle || seriesName;
+    return {
+      seriesName,
+      seasonNumber,
+      episodeNumber,
+      episodeTitle: episodeTitle || seriesName,
+      cleanDisplayTitle,
+    };
   }
 
   function normalizeArtistTrackString(raw: string): { artist?: string; trackTitle: string } {
@@ -1947,6 +2335,11 @@ async function startServer() {
     }
     const { cleanTitle, year } = parseTitleAndYear(params.title);
     return `${params.libraryKey || params.kind}::${cleanTitle.toLowerCase()}::${year || params.year || ''}`;
+  }
+
+  function makeTvEpisodeCacheKey(seriesName: string, season?: number, episode?: number): string | null {
+    if (!seriesName || season === undefined || episode === undefined) return null;
+    return `tv_ep::${seriesName.toLowerCase()}::s${season}e${episode}`;
   }
 
   async function lookupFanartTv(
@@ -2207,7 +2600,9 @@ async function startServer() {
 
                 const record: MetadataRecord = {
                   cacheKey: params.cacheKey,
-                  title: params.title,
+                  title: hit.name || seriesName,
+                  seriesName: hit.name || seriesName,
+                  tmdbId: hit.id,
                   overview: hit.overview || undefined,
                   tagline,
                   runtimeMin,
@@ -2272,10 +2667,12 @@ async function startServer() {
                 }
               }
 
-              if (poster || show.summary) {
+              if (poster || show.summary || show.name) {
                 const record: MetadataRecord = {
                   cacheKey: params.cacheKey,
-                  title: params.title,
+                  title: show.name || seriesName,
+                  seriesName: show.name || seriesName,
+                  tvmazeId: show.id,
                   overview: show.summary
                     ? show.summary.replace(/<[^>]+>/g, '').trim()
                     : undefined,
@@ -2618,6 +3015,87 @@ async function startServer() {
     }
   }
 
+  async function resolveTvEpisodeStill(
+    seriesName: string,
+    seriesCacheKey: string,
+    seasonNumber: number,
+    episodeNumber: number,
+    config: ServerDirectoryConfig
+  ): Promise<MetadataRecord | null> {
+    const epKey = makeTvEpisodeCacheKey(seriesName, seasonNumber, episodeNumber);
+    if (!epKey) return null;
+    const existing = metadataCache.get(epKey);
+    if (existing) return existing;
+
+    const showMeta = metadataCache.get(seriesCacheKey);
+    const tmdbPlugin = isPluginEnabled(config, 'tmdb-movies');
+    if (tmdbPlugin?.apiKey && showMeta?.tmdbId) {
+      try {
+        const epRes = await fetch(
+          `https://api.themoviedb.org/3/tv/${showMeta.tmdbId}/season/${seasonNumber}/episode/${episodeNumber}?api_key=${encodeURIComponent(tmdbPlugin.apiKey)}`,
+          { signal: AbortSignal.timeout(4500) }
+        );
+        if (epRes.ok) {
+          const ep = (await epRes.json()) as {
+            name?: string;
+            overview?: string;
+            still_path?: string;
+            runtime?: number;
+          };
+          const rec: MetadataRecord = {
+            cacheKey: epKey,
+            title: ep.name || `Episode ${episodeNumber}`,
+            episodeTitle: ep.name || undefined,
+            episodeOverview: ep.overview || undefined,
+            episodeStillUrl: ep.still_path ? `https://image.tmdb.org/t/p/w780${ep.still_path}` : undefined,
+            runtimeMin: ep.runtime || undefined,
+            provider: 'TMDB Episode',
+            updatedAt: Date.now(),
+          };
+          metadataCache.set(epKey, rec);
+          scheduleSaveMetadataCache();
+          return rec;
+        }
+      } catch {
+        // Fallback to TVMaze
+      }
+    }
+
+    const tvmazePlugin = isPluginEnabled(config, 'tvmaze-shows');
+    if (tvmazePlugin && showMeta?.tvmazeId) {
+      try {
+        const epRes = await fetch(
+          `https://api.tvmaze.com/shows/${showMeta.tvmazeId}/episodebynumber?season=${seasonNumber}&number=${episodeNumber}`,
+          { signal: AbortSignal.timeout(4500) }
+        );
+        if (epRes.ok) {
+          const ep = (await epRes.json()) as {
+            name?: string;
+            summary?: string;
+            runtime?: number;
+            image?: { medium?: string; original?: string };
+          };
+          const rec: MetadataRecord = {
+            cacheKey: epKey,
+            title: ep.name || `Episode ${episodeNumber}`,
+            episodeTitle: ep.name || undefined,
+            episodeOverview: ep.summary ? ep.summary.replace(/<[^>]+>/g, '').trim() : undefined,
+            episodeStillUrl: ep.image?.original || ep.image?.medium || undefined,
+            runtimeMin: ep.runtime || undefined,
+            provider: 'TVMaze Episode',
+            updatedAt: Date.now(),
+          };
+          metadataCache.set(epKey, rec);
+          scheduleSaveMetadataCache();
+          return rec;
+        }
+      } catch {
+        // Ignore episode fetch error
+      }
+    }
+    return null;
+  }
+
   let metadataBgRunning = false;
   function triggerBackgroundMetadataEnrichment(
     items: Array<{
@@ -2625,6 +3103,9 @@ async function startServer() {
       kind: string;
       libraryKey: string;
       title: string;
+      seriesName?: string;
+      seasonNumber?: number;
+      episodeNumber?: number;
       artist?: string;
       album?: string;
       year?: string | number;
@@ -2633,20 +3114,43 @@ async function startServer() {
     config: ServerDirectoryConfig
   ) {
     if (metadataBgRunning) return;
-    const missing = items.filter((i) => !metadataCache.has(i.cacheKey) && i.libraryKey !== 'youtube');
-    if (missing.length === 0) return;
+    const missing = items.filter((i) => i.libraryKey !== 'youtube' && !metadataCache.has(i.cacheKey));
+    const missingEpStills = items.filter((i) => {
+      if (i.libraryKey !== 'tv' || !i.seriesName || i.seasonNumber === undefined || i.episodeNumber === undefined) {
+        return false;
+      }
+      const epKey = makeTvEpisodeCacheKey(i.seriesName, i.seasonNumber, i.episodeNumber);
+      return epKey ? !metadataCache.has(epKey) : false;
+    });
+    if (missing.length === 0 && missingEpStills.length === 0) return;
 
     metadataBgRunning = true;
     (async () => {
+      let enrichedCount = 0;
       const seenKeys = new Set<string>();
       for (const item of missing) {
         if (seenKeys.has(item.cacheKey)) continue;
         seenKeys.add(item.cacheKey);
-        if (seenKeys.size > 60) break;
-        await resolveOnlineMetadata(item, config, false);
-        await new Promise((r) => setTimeout(r, 150));
+        if (seenKeys.size > 500) break;
+        const rec = await resolveOnlineMetadata(item, config, false);
+        if (rec) enrichedCount++;
+        await new Promise((r) => setTimeout(r, 110));
+      }
+      const seenEpKeys = new Set<string>();
+      for (const ep of missingEpStills) {
+        if (ep.seasonNumber === undefined || ep.episodeNumber === undefined || !ep.seriesName) continue;
+        const epKey = makeTvEpisodeCacheKey(ep.seriesName, ep.seasonNumber, ep.episodeNumber);
+        if (!epKey || seenEpKeys.has(epKey)) continue;
+        seenEpKeys.add(epKey);
+        if (seenEpKeys.size > 400) break;
+        const rec = await resolveTvEpisodeStill(ep.seriesName, ep.cacheKey, ep.seasonNumber, ep.episodeNumber, config);
+        if (rec) enrichedCount++;
+        await new Promise((r) => setTimeout(r, 90));
       }
       metadataBgRunning = false;
+      if (enrichedCount > 0) {
+        await scanAllServerLibraries(loadServerConfig()).catch(() => {});
+      }
     })().catch(() => {
       metadataBgRunning = false;
     });
@@ -2751,38 +3255,77 @@ async function startServer() {
     );
   }
 
-  function findSidecarArtwork(dirPath: string, baseName: string): string | undefined {
+  function resolveSeriesParentDir(dirPath: string, libraryKey: string): string | null {
+    if (libraryKey !== 'tv') return null;
+    const base = path.basename(dirPath);
+    if (/^(season|s\d+|specials|extras)/i.test(base)) {
+      const parent = path.dirname(dirPath);
+      return parent && parent !== dirPath ? parent : null;
+    }
+    return null;
+  }
+
+  function findEpisodeThumbSidecar(dirPath: string, baseName: string): string | undefined {
+    const names = [`${baseName}-thumb`, `${baseName}.thumb`, baseName];
+    for (const n of names) {
+      for (const ext of IMAGE_EXTS) {
+        const p = path.join(dirPath, `${n}${ext}`);
+        if (fs.existsSync(p)) return p;
+      }
+    }
+    return undefined;
+  }
+
+  function findSidecarArtwork(dirPath: string, baseName: string, libraryKey = ''): string | undefined {
     for (const ext of IMAGE_EXTS) {
       const exact = path.join(dirPath, `${baseName}${ext}`);
       if (fs.existsSync(exact)) return exact;
     }
     const genericNames = ['cover', 'folder', 'poster', 'thumbnail', 'thumb', 'albumart'];
-    for (const g of genericNames) {
-      for (const ext of IMAGE_EXTS) {
-        const candidate = path.join(dirPath, `${g}${ext}`);
-        if (fs.existsSync(candidate)) return candidate;
+    const dirsToCheck = [dirPath];
+    const parentSeriesDir = resolveSeriesParentDir(dirPath, libraryKey);
+    if (parentSeriesDir) dirsToCheck.push(parentSeriesDir);
+
+    for (const checkDir of dirsToCheck) {
+      for (const g of genericNames) {
+        for (const ext of IMAGE_EXTS) {
+          const candidate = path.join(checkDir, `${g}${ext}`);
+          if (fs.existsSync(candidate)) return candidate;
+        }
       }
     }
     return undefined;
   }
 
-  function findSidecarBackdrop(dirPath: string, baseName: string): string | undefined {
-    const names = [`${baseName}-fanart`, `${baseName}-backdrop`, 'fanart', 'backdrop'];
-    for (const n of names) {
-      for (const ext of IMAGE_EXTS) {
-        const p = path.join(dirPath, `${n}${ext}`);
-        if (fs.existsSync(p)) return p;
+  function findSidecarBackdrop(dirPath: string, baseName: string, libraryKey = ''): string | undefined {
+    const names = [`${baseName}-fanart`, `${baseName}-backdrop`, 'fanart', 'backdrop', 'extrafanart'];
+    const dirsToCheck = [dirPath];
+    const parentSeriesDir = resolveSeriesParentDir(dirPath, libraryKey);
+    if (parentSeriesDir) dirsToCheck.push(parentSeriesDir);
+
+    for (const checkDir of dirsToCheck) {
+      for (const n of names) {
+        for (const ext of IMAGE_EXTS) {
+          const p = path.join(checkDir, `${n}${ext}`);
+          if (fs.existsSync(p)) return p;
+        }
       }
     }
     return undefined;
   }
 
-  function findSidecarLogo(dirPath: string, baseName: string): string | undefined {
+  function findSidecarLogo(dirPath: string, baseName: string, libraryKey = ''): string | undefined {
     const names = [`${baseName}-clearlogo`, `${baseName}-logo`, 'clearlogo', 'logo'];
-    for (const n of names) {
-      for (const ext of ['.png', '.webp', '.jpg']) {
-        const p = path.join(dirPath, `${n}${ext}`);
-        if (fs.existsSync(p)) return p;
+    const dirsToCheck = [dirPath];
+    const parentSeriesDir = resolveSeriesParentDir(dirPath, libraryKey);
+    if (parentSeriesDir) dirsToCheck.push(parentSeriesDir);
+
+    for (const checkDir of dirsToCheck) {
+      for (const n of names) {
+        for (const ext of ['.png', '.webp', '.jpg']) {
+          const p = path.join(checkDir, `${n}${ext}`);
+          if (fs.existsSync(p)) return p;
+        }
       }
     }
     return undefined;
@@ -2793,9 +3336,11 @@ async function startServer() {
     baseName: string,
     libraryKey: string
   ): { title?: string; overview?: string; year?: string; rating?: string; genres?: string[] } | null {
+    const parentSeriesDir = resolveSeriesParentDir(dirPath, libraryKey);
     const candidates = [
       path.join(dirPath, `${baseName}.nfo`),
       path.join(dirPath, libraryKey === 'tv' ? 'tvshow.nfo' : 'movie.nfo'),
+      ...(parentSeriesDir ? [path.join(parentSeriesDir, 'tvshow.nfo')] : []),
     ];
     for (const nfoPath of candidates) {
       if (!fs.existsSync(nfoPath)) continue;
@@ -2844,7 +3389,18 @@ async function startServer() {
   function inspectYtdlpInfoJson(
     dirPath: string,
     baseName: string
-  ): { isShort: boolean; aspectRatio?: number; width?: number; height?: number } | null {
+  ): {
+    isShort: boolean;
+    aspectRatio?: number;
+    width?: number;
+    height?: number;
+    cleanTitle?: string;
+    creatorName?: string;
+    creatorHandle?: string;
+    creatorChannelId?: string;
+    creatorUrl?: string;
+    creatorPlatform?: string;
+  } | null {
     const infoPath = path.join(dirPath, `${baseName}.info.json`);
     if (!fs.existsSync(infoPath)) return null;
     try {
@@ -2861,6 +3417,13 @@ async function startServer() {
         aspect_ratio?: number;
         tags?: string[];
         title?: string;
+        fulltitle?: string;
+        uploader?: string;
+        uploader_id?: string;
+        uploader_url?: string;
+        channel?: string;
+        channel_id?: string;
+        channel_url?: string;
       };
       const urlText = `${parsed.webpage_url || ''} ${parsed.original_url || ''}`.toLowerCase();
       const extractorText = `${parsed.extractor_key || ''} ${parsed.extractor || ''}`.toLowerCase();
@@ -2885,11 +3448,33 @@ async function startServer() {
         extractorText.includes('instagram') ||
         tagText.includes('shorts');
 
+      let creatorPlatform: string | undefined;
+      if (extractorText.includes('tiktok') || urlText.includes('tiktok.com')) creatorPlatform = 'tiktok';
+      else if (extractorText.includes('instagram') || urlText.includes('instagram.com')) creatorPlatform = 'instagram';
+      else if (extractorText.includes('youtube') || urlText.includes('youtube.com') || urlText.includes('youtu.be')) {
+        creatorPlatform = 'youtube';
+      }
+
+      const rawUploaderId = (parsed.uploader_id || '').trim();
+      const creatorHandle = rawUploaderId
+        ? rawUploaderId.startsWith('@')
+          ? rawUploaderId
+          : `@${rawUploaderId}`
+        : parsed.uploader || parsed.channel
+          ? `@${(parsed.uploader || parsed.channel || '').replace(/\s+/g, '')}`
+          : undefined;
+
       return {
         isShort: Boolean(isVertical || isShortSource),
         aspectRatio,
         width,
         height,
+        cleanTitle: (parsed.fulltitle || parsed.title || '').trim() || undefined,
+        creatorName: (parsed.channel || parsed.uploader || '').trim() || undefined,
+        creatorHandle,
+        creatorChannelId: (parsed.channel_id || '').trim() || undefined,
+        creatorUrl: (parsed.channel_url || parsed.uploader_url || '').trim() || undefined,
+        creatorPlatform,
       };
     } catch {
       return null;
@@ -2992,6 +3577,10 @@ async function startServer() {
       sizeBytes: number;
       modifiedAt: string;
       title: string;
+      seriesName?: string;
+      seasonNumber?: number;
+      episodeNumber?: number;
+      episodeTitle?: string;
       artist?: string;
       albumArtist?: string;
       album?: string;
@@ -3009,9 +3598,14 @@ async function startServer() {
       isShort?: boolean;
       aspectRatio?: number;
       mediaType?: 'video' | 'image';
+      creatorHandle?: string;
+      creatorChannelId?: string;
+      creatorUrl?: string;
+      creatorPlatform?: string;
       streamUrl: string;
       downloadUrl: string;
       artworkUrl?: string;
+      thumbUrl?: string;
       backdropUrl?: string;
       logoUrl?: string;
       subtitleUrl?: string;
@@ -3093,14 +3687,18 @@ async function startServer() {
           libraryKey === 'gallery' ? (isGalleryImage ? 'image' : 'video') : undefined;
         const artworkPath = isGalleryImage
           ? fullPath
-          : findSidecarArtwork(currentDir, baseName);
+          : findSidecarArtwork(currentDir, baseName, libraryKey);
+        const thumbPath =
+          libraryKey === 'tv' && !isGalleryImage
+            ? findEpisodeThumbSidecar(currentDir, baseName)
+            : undefined;
         const backdropPath =
           kind === 'cinema' && !isGalleryImage
-            ? findSidecarBackdrop(currentDir, baseName)
+            ? findSidecarBackdrop(currentDir, baseName, libraryKey)
             : undefined;
         const logoPath =
           kind === 'cinema' && !isGalleryImage
-            ? findSidecarLogo(currentDir, baseName)
+            ? findSidecarLogo(currentDir, baseName, libraryKey)
             : undefined;
         const subtitlePath =
           kind === 'cinema' && !isGalleryImage
@@ -3109,6 +3707,10 @@ async function startServer() {
         const lyricsPath = kind === 'music' ? findSidecarLyrics(currentDir, baseName) : undefined;
 
         let title = baseName;
+        let seriesName: string | undefined;
+        let seasonNumber: number | undefined;
+        let episodeNumber: number | undefined;
+        let episodeTitle: string | undefined;
         let artist: string | undefined;
         let albumArtist: string | undefined;
         let album: string | undefined;
@@ -3181,13 +3783,28 @@ async function startServer() {
           if (!albumArtist && artist) albumArtist = artist;
         } else if (libraryKey === 'youtube' || libraryKey === 'gallery') {
           artist = parentFolder;
+          title = baseName.replace(/\s*\[[A-Za-z0-9_-]{11}\]\s*$/g, '').trim() || baseName;
         } else if (kind === 'cinema') {
           const parsed = parseTitleAndYear(baseName);
           year = parsed.year;
+          if (libraryKey === 'tv') {
+            const tvParsed = parseTvEpisodeServer(relativePath, baseName);
+            seriesName = tvParsed.seriesName;
+            seasonNumber = tvParsed.seasonNumber;
+            episodeNumber = tvParsed.episodeNumber;
+            episodeTitle = tvParsed.episodeTitle;
+            title = tvParsed.cleanDisplayTitle;
+          } else {
+            title = parsed.cleanTitle || baseName;
+          }
           if (useEmbeddedTags) {
             const nfo = findSidecarNfo(currentDir, baseName, libraryKey);
             if (nfo) {
-              if (nfo.title) title = nfo.title;
+              if (libraryKey === 'tv') {
+                if (nfo.title && episodeTitle === seriesName) episodeTitle = nfo.title;
+              } else if (nfo.title) {
+                title = nfo.title;
+              }
               if (nfo.overview) overview = nfo.overview;
               if (nfo.year) year = nfo.year;
               if (nfo.rating) rating = nfo.rating;
@@ -3207,8 +3824,15 @@ async function startServer() {
         });
         const idOverride = metadataCache.get(`id::${id}`);
         const cachedMeta = idOverride || metadataCache.get(cacheKey);
+        const epCacheKey =
+          libraryKey === 'tv' && seriesName
+            ? makeTvEpisodeCacheKey(seriesName, seasonNumber, episodeNumber)
+            : null;
+        const cachedEpMeta = epCacheKey ? metadataCache.get(epCacheKey) : undefined;
+
         if (idOverride) {
           if (idOverride.title) title = idOverride.title;
+          if (idOverride.seriesName) seriesName = idOverride.seriesName;
           if (idOverride.artist !== undefined) artist = idOverride.artist || undefined;
           if (idOverride.album !== undefined) album = idOverride.album || undefined;
           if (idOverride.year !== undefined) year = idOverride.year || undefined;
@@ -3219,6 +3843,12 @@ async function startServer() {
           if (idOverride.genres !== undefined) genres = idOverride.genres;
           if (idOverride.rating !== undefined) rating = idOverride.rating || undefined;
         } else if (cachedMeta) {
+          if (libraryKey === 'movies' && cachedMeta.title) {
+            title = cachedMeta.title;
+          }
+          if (libraryKey === 'tv' && cachedMeta.seriesName) {
+            seriesName = cachedMeta.seriesName;
+          }
           if (!artist && cachedMeta.artist) artist = cachedMeta.artist;
           if ((!album || album === 'Single') && cachedMeta.album) album = cachedMeta.album;
           if (!year && cachedMeta.year) year = cachedMeta.year;
@@ -3230,7 +3860,21 @@ async function startServer() {
           if (!rating && cachedMeta.rating) rating = cachedMeta.rating;
         }
 
+        if (libraryKey === 'tv' && cachedEpMeta) {
+          if (cachedEpMeta.episodeTitle) {
+            episodeTitle = cachedEpMeta.episodeTitle;
+            const code =
+              seasonNumber !== undefined && episodeNumber !== undefined
+                ? `S${String(seasonNumber).padStart(2, '0')}E${String(episodeNumber).padStart(2, '0')}`
+                : '';
+            title = code ? `${code} · ${episodeTitle}` : episodeTitle;
+          }
+          if (cachedEpMeta.episodeOverview) overview = cachedEpMeta.episodeOverview;
+          if (!runtimeMin && cachedEpMeta.runtimeMin) runtimeMin = cachedEpMeta.runtimeMin;
+        }
+
         const posterUrl = cachedMeta?.posterUrl;
+        const episodeStillUrl = cachedEpMeta?.episodeStillUrl;
         const backdropUrl = cachedMeta?.backdropUrl;
         const logoUrl = cachedMeta?.logoUrl;
         const manualPoster = Boolean(idOverride?.posterUrl);
@@ -3246,6 +3890,17 @@ async function startServer() {
           (libraryKey === 'youtube' || libraryKey === 'gallery') && !isGalleryImage
             ? inspectYtdlpInfoJson(currentDir, baseName)
             : null;
+        if (infoMeta?.cleanTitle && !idOverride) {
+          title = infoMeta.cleanTitle;
+        }
+        if (infoMeta?.creatorName) {
+          artist = infoMeta.creatorName;
+        }
+        const creatorHandle = infoMeta?.creatorHandle;
+        const creatorChannelId = infoMeta?.creatorChannelId;
+        const creatorUrl = infoMeta?.creatorUrl;
+        const creatorPlatform = infoMeta?.creatorPlatform;
+
         const aspectRatio = dimRecord?.aspectRatio ?? infoMeta?.aspectRatio;
         const isShort =
           (libraryKey === 'gallery' && !isGalleryImage) ||
@@ -3264,6 +3919,10 @@ async function startServer() {
           libraryKey,
           kind,
           title,
+          seriesName,
+          seasonNumber,
+          episodeNumber,
+          episodeTitle,
           artist,
           albumArtist,
           album,
@@ -3279,9 +3938,11 @@ async function startServer() {
           genres,
           rating,
           artworkPath,
+          thumbPath,
           backdropPath,
           logoPath,
           posterUrl,
+          episodeStillUrl,
           backdropUrl,
           logoUrl,
           manualPoster,
@@ -3293,15 +3954,23 @@ async function startServer() {
           isShort,
           aspectRatio,
           mediaType,
+          creatorHandle,
+          creatorChannelId,
+          creatorUrl,
+          creatorPlatform,
         });
 
         const stamp = cachedMeta?.updatedAt ? `&v=${cachedMeta.updatedAt}` : '';
+        const hasVideoThumbCapability = kind === 'cinema' && !isGalleryImage && VIDEO_EXTS.has(ext);
         const resolvedArtworkUrl =
-          artworkPath || hasEmbeddedCover || posterUrl
+          artworkPath || hasEmbeddedCover || posterUrl || hasVideoThumbCapability
             ? `/api/server/artwork?id=${encodeURIComponent(id)}${stamp}`
             : undefined;
+        const resolvedThumbUrl = hasVideoThumbCapability
+          ? `/api/server/artwork?id=${encodeURIComponent(id)}&variant=thumb${stamp}`
+          : resolvedArtworkUrl;
         const resolvedBackdropUrl =
-          backdropPath || backdropUrl
+          backdropPath || backdropUrl || hasVideoThumbCapability
             ? `/api/server/artwork?id=${encodeURIComponent(id)}&variant=backdrop${stamp}`
             : undefined;
         const resolvedLogoUrl =
@@ -3319,6 +3988,10 @@ async function startServer() {
           sizeBytes: fileStat.size,
           modifiedAt: fileStat.mtime.toISOString(),
           title,
+          seriesName,
+          seasonNumber,
+          episodeNumber,
+          episodeTitle,
           artist: artist || (kind === 'music' ? 'Unknown Artist' : undefined),
           albumArtist: albumArtist || (kind === 'music' ? artist || 'Unknown Artist' : undefined),
           album: kind === 'music' ? album || 'Single' : undefined,
@@ -3336,9 +4009,14 @@ async function startServer() {
           isShort,
           aspectRatio,
           mediaType,
+          creatorHandle,
+          creatorChannelId,
+          creatorUrl,
+          creatorPlatform,
           streamUrl: `/api/server/stream?id=${encodeURIComponent(id)}`,
           downloadUrl: `/api/server/stream?id=${encodeURIComponent(id)}&download=1`,
           artworkUrl: resolvedArtworkUrl,
+          thumbUrl: resolvedThumbUrl,
           backdropUrl: resolvedBackdropUrl,
           logoUrl: resolvedLogoUrl,
           subtitleUrl: subtitlePath
@@ -3509,6 +4187,9 @@ async function startServer() {
         kind: i.kind,
         libraryKey: i.sourceLibrary,
         title: i.title,
+        seriesName: i.seriesName,
+        seasonNumber: i.seasonNumber,
+        episodeNumber: i.episodeNumber,
         artist: i.artist,
         album: i.album,
         year: i.year,
@@ -5125,6 +5806,103 @@ async function startServer() {
     return false;
   }
 
+  const activeThumbTasks = new Map<string, Promise<string | null>>();
+  let thumbQueueActive = 0;
+  const thumbQueueWaiters: Array<() => void> = [];
+
+  async function acquireThumbSlot(): Promise<void> {
+    if (thumbQueueActive < 2) {
+      thumbQueueActive++;
+      return;
+    }
+    await new Promise<void>((resolve) => thumbQueueWaiters.push(resolve));
+    thumbQueueActive++;
+  }
+
+  function releaseThumbSlot(): void {
+    thumbQueueActive = Math.max(0, thumbQueueActive - 1);
+    const next = thumbQueueWaiters.shift();
+    if (next) next();
+  }
+
+  async function ensureVideoFrameThumb(entry: IndexedServerFile): Promise<string | null> {
+    if (!fs.existsSync(entry.filePath) || !VIDEO_EXTS.has(entry.extension.toLowerCase())) {
+      return null;
+    }
+    const outPath = path.join(THUMBS_DIR, `${entry.id}.jpg`);
+    if (fs.existsSync(outPath)) return outPath;
+
+    const inflight = activeThumbTasks.get(entry.id);
+    if (inflight) return inflight;
+
+    const task = (async (): Promise<string | null> => {
+      await acquireThumbSlot();
+      try {
+        if (fs.existsSync(outPath)) return outPath;
+        const cfg = loadServerConfig();
+        const ffmpeg = await resolveBinaryPath(cfg.transcoding?.ffmpegPath || '', 'ffmpeg');
+        if (!ffmpeg.path) return null;
+        fs.mkdirSync(THUMBS_DIR, { recursive: true });
+        const tmpOut = `${outPath}.tmp.${process.pid}.jpg`;
+        const seekSec = entry.isShort || (entry.durationSec && entry.durationSec < 45) ? '2' : '25';
+        try {
+          await execFileAsync(
+            ffmpeg.path,
+            [
+              '-y',
+              '-ss',
+              seekSec,
+              '-i',
+              entry.filePath,
+              '-frames:v',
+              '1',
+              '-vf',
+              'scale=640:-2',
+              '-q:v',
+              '4',
+              tmpOut,
+            ],
+            9000
+          );
+        } catch {
+          // Retry at 1s for very short clips
+          await execFileAsync(
+            ffmpeg.path,
+            [
+              '-y',
+              '-ss',
+              '1',
+              '-i',
+              entry.filePath,
+              '-frames:v',
+              '1',
+              '-vf',
+              'scale=640:-2',
+              '-q:v',
+              '4',
+              tmpOut,
+            ],
+            8000
+          ).catch(() => null);
+        }
+        if (fs.existsSync(tmpOut) && fs.statSync(tmpOut).size > 256) {
+          fs.renameSync(tmpOut, outPath);
+          return outPath;
+        }
+        try {
+          if (fs.existsSync(tmpOut)) fs.unlinkSync(tmpOut);
+        } catch {}
+        return null;
+      } finally {
+        releaseThumbSlot();
+        activeThumbTasks.delete(entry.id);
+      }
+    })();
+
+    activeThumbTasks.set(entry.id, task);
+    return task;
+  }
+
   app.get('/api/server/artwork', async (req: Request, res: Response) => {
     await ensureServerIndexPopulated();
     const id = String(req.query.id || '').trim();
@@ -5148,6 +5926,40 @@ async function startServer() {
       return;
     }
 
+    if (variant === 'thumb') {
+      if (entry.thumbPath && fs.existsSync(entry.thumbPath)) {
+        res.setHeader('Content-Type', getMimeType(path.extname(entry.thumbPath)));
+        res.setHeader('Cache-Control', 'public, max-age=3600');
+        fs.createReadStream(entry.thumbPath).pipe(res);
+        return;
+      }
+      if (await sendRemoteOrDataImage(entry.episodeStillUrl, res)) return;
+      if (entry.kind === 'cinema' && VIDEO_EXTS.has(entry.extension.toLowerCase())) {
+        const thumbFile = await ensureVideoFrameThumb(entry);
+        if (thumbFile && fs.existsSync(thumbFile)) {
+          res.setHeader('Content-Type', 'image/jpeg');
+          res.setHeader('Cache-Control', 'public, max-age=86400');
+          fs.createReadStream(thumbFile).pipe(res);
+          return;
+        }
+      }
+      if (entry.backdropPath && fs.existsSync(entry.backdropPath)) {
+        res.setHeader('Content-Type', getMimeType(path.extname(entry.backdropPath)));
+        res.setHeader('Cache-Control', 'public, max-age=3600');
+        fs.createReadStream(entry.backdropPath).pipe(res);
+        return;
+      }
+      if (await sendRemoteOrDataImage(entry.backdropUrl || entry.posterUrl, res)) return;
+      if (entry.artworkPath && fs.existsSync(entry.artworkPath)) {
+        res.setHeader('Content-Type', getMimeType(path.extname(entry.artworkPath)));
+        res.setHeader('Cache-Control', 'public, max-age=3600');
+        fs.createReadStream(entry.artworkPath).pipe(res);
+        return;
+      }
+      res.status(404).end();
+      return;
+    }
+
     if (variant === 'backdrop') {
       if (entry.manualBackdrop && (await sendRemoteOrDataImage(entry.backdropUrl, res))) return;
       if (entry.backdropPath && fs.existsSync(entry.backdropPath)) {
@@ -5157,6 +5969,15 @@ async function startServer() {
         return;
       }
       if (await sendRemoteOrDataImage(entry.backdropUrl || entry.posterUrl, res)) return;
+      if (entry.kind === 'cinema' && VIDEO_EXTS.has(entry.extension.toLowerCase())) {
+        const thumbFile = await ensureVideoFrameThumb(entry);
+        if (thumbFile && fs.existsSync(thumbFile)) {
+          res.setHeader('Content-Type', 'image/jpeg');
+          res.setHeader('Cache-Control', 'public, max-age=86400');
+          fs.createReadStream(thumbFile).pipe(res);
+          return;
+        }
+      }
       res.status(404).end();
       return;
     }
@@ -5189,6 +6010,18 @@ async function startServer() {
 
     // 3. Cached/fetched Jellyfin-style online poster (proxy via server so remote CORS/referrers never fail)
     if (await sendRemoteOrDataImage(entry.posterUrl, res)) return;
+
+    // 4. Episode still / Video frame thumbnail fallback so videos never show blank icon boxes
+    if (entry.episodeStillUrl && (await sendRemoteOrDataImage(entry.episodeStillUrl, res))) return;
+    if (entry.kind === 'cinema' && VIDEO_EXTS.has(entry.extension.toLowerCase())) {
+      const thumbFile = await ensureVideoFrameThumb(entry);
+      if (thumbFile && fs.existsSync(thumbFile)) {
+        res.setHeader('Content-Type', 'image/jpeg');
+        res.setHeader('Cache-Control', 'public, max-age=86400');
+        fs.createReadStream(thumbFile).pipe(res);
+        return;
+      }
+    }
 
     res.status(404).end();
   });

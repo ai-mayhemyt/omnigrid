@@ -26,6 +26,7 @@ import { grabMedia } from '../services/bridge';
 import {
   extractYouTubeVideoId,
   formatBytes,
+  getCleanMediaTitle,
   groupYouTubeFolderByChannel,
   isShortOrSocialVideoUrl,
   YouTubeFolderGroup,
@@ -46,6 +47,8 @@ interface YouTubeViewProps {
   onOpenLocalVideos: () => void;
   onPlayDownloadedVideo: (item: MediaItem) => void;
   onRefreshCatalog: () => void;
+  requestedChannelQuery?: string | null;
+  onClearRequestedChannel?: () => void;
 }
 
 interface ActiveEmbed {
@@ -99,6 +102,8 @@ export const YouTubeView: React.FC<YouTubeViewProps> = ({
   onOpenLocalVideos,
   onPlayDownloadedVideo,
   onRefreshCatalog,
+  requestedChannelQuery,
+  onClearRequestedChannel,
 }) => {
   const [tab, setTab] = useState<'recent' | 'channels' | 'videos' | 'live'>('recent');
   const [selectedChannelId, setSelectedChannelId] = useState<string | null>(null);
@@ -238,6 +243,31 @@ export const YouTubeView: React.FC<YouTubeViewProps> = ({
       setAddingChannel(false);
     }
   };
+
+  // Pinpoint navigation from a YouTube Short directly to its creator's channel page
+  useEffect(() => {
+    const q = requestedChannelQuery?.trim();
+    if (!q) return;
+    const normQ = normalizeName(q.replace(/^@/, ''));
+    const existing = channels.find((ch) => {
+      const nTitle = normalizeName(ch.title);
+      const nHandle = normalizeName(ch.handle.replace(/^@/, ''));
+      return (
+        ch.channelId === q ||
+        ch.url === q ||
+        (normQ.length > 0 && (nTitle === normQ || nHandle === normQ || nTitle.includes(normQ) || normQ.includes(nTitle)))
+      );
+    });
+    setTab('channels');
+    if (existing) {
+      setSelectedFolderOnly(null);
+      setSelectedChannelId(existing.channelId);
+      setChannelSubTab(existing.videos?.length ? 'videos' : 'downloaded');
+    } else {
+      void fetchAndAddChannel(q);
+    }
+    onClearRequestedChannel?.();
+  }, [requestedChannelQuery, channels]);
 
   const handleSyncAllFolderChannels = async () => {
     setIsSyncingFolders(true);
@@ -580,7 +610,7 @@ export const YouTubeView: React.FC<YouTubeViewProps> = ({
                         </div>
                       </div>
                       <p className="mt-2 line-clamp-2 text-sm font-medium text-[#F1F5F9] group-hover:text-white">
-                        {item.title}
+                        {getCleanMediaTitle(item)}
                       </p>
                       <p className="font-mono-data truncate text-xs text-[#94A3B8]">
                         {item.artist ? `${item.artist} · ` : ''}
@@ -902,7 +932,9 @@ export const YouTubeView: React.FC<YouTubeViewProps> = ({
                     aspectClass="aspect-video"
                   />
                 </div>
-                <p className="mt-2 truncate text-sm font-medium text-[#F1F5F9]">{item.title}</p>
+                <p className="mt-2 truncate text-sm font-medium text-[#F1F5F9]">
+                  {getCleanMediaTitle(item)}
+                </p>
                 <p className="font-mono-data truncate text-xs text-[#94A3B8]">
                   {formatBytes(item.sizeBytes)}
                 </p>
@@ -1061,7 +1093,7 @@ export const YouTubeView: React.FC<YouTubeViewProps> = ({
                         </div>
                       </div>
                       <p className="mt-2 truncate text-sm font-medium text-[#F1F5F9]">
-                        {item.title}
+                        {getCleanMediaTitle(item)}
                       </p>
                       <p className="font-mono-data truncate text-xs text-[#94A3B8]">
                         {formatBytes(item.sizeBytes)}

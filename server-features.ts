@@ -92,6 +92,7 @@ interface StoredAutoWatchConfig {
   enabled: boolean;
   intervalMinutes: number;
   autoOrganizeShorts: boolean;
+  explicitlyDisabled?: boolean;
   lastRunAt: number | null;
   lastSummary: string;
 }
@@ -432,11 +433,12 @@ export function registerOmniGridFeatureRoutes(ctx: FeatureRoutesContext) {
       profiles: [defaultProfile],
       profileStates: {},
       autoWatch: {
-        enabled: false,
+        enabled: true,
         intervalMinutes: 15,
         autoOrganizeShorts: true,
+        explicitlyDisabled: false,
         lastRunAt: null,
-        lastSummary: 'Idle',
+        lastSummary: 'Auto-rescan scheduled every 15m',
       },
       collections: [],
       podcasts: [],
@@ -453,13 +455,27 @@ export function registerOmniGridFeatureRoutes(ctx: FeatureRoutesContext) {
         return fallback;
       }
       const parsed = JSON.parse(fs.readFileSync(target, 'utf8')) as Partial<ExtraStateFile>;
+      const mergedAutoWatch: StoredAutoWatchConfig = {
+        ...fallback.autoWatch,
+        ...(parsed.autoWatch || {}),
+      };
+      if (!parsed.autoWatch?.explicitlyDisabled) {
+        mergedAutoWatch.enabled = true;
+      }
+      if (
+        !Number.isFinite(mergedAutoWatch.intervalMinutes) ||
+        mergedAutoWatch.intervalMinutes < 5 ||
+        mergedAutoWatch.intervalMinutes > 60
+      ) {
+        mergedAutoWatch.intervalMinutes = 15;
+      }
       return {
         profiles:
           Array.isArray(parsed.profiles) && parsed.profiles.length > 0
             ? parsed.profiles
             : fallback.profiles,
         profileStates: parsed.profileStates || {},
-        autoWatch: { ...fallback.autoWatch, ...(parsed.autoWatch || {}) },
+        autoWatch: mergedAutoWatch,
         collections: Array.isArray(parsed.collections) ? parsed.collections : [],
         podcasts: Array.isArray(parsed.podcasts) ? parsed.podcasts : [],
         dvrRecordings: Array.isArray(parsed.dvrRecordings) ? parsed.dvrRecordings : [],
@@ -675,7 +691,8 @@ export function registerOmniGridFeatureRoutes(ctx: FeatureRoutesContext) {
       autoWatchTimer = null;
     }
     if (extraState.autoWatch.enabled) {
-      const ms = Math.max(1, Math.min(240, extraState.autoWatch.intervalMinutes || 15)) * 60 * 1000;
+      const mins = Math.max(1, Math.min(240, extraState.autoWatch.intervalMinutes || 15));
+      const ms = mins * 60 * 1000;
       autoWatchTimer = setInterval(() => {
         runAutoWatchCycle().catch(() => {});
       }, ms);
@@ -683,6 +700,12 @@ export function registerOmniGridFeatureRoutes(ctx: FeatureRoutesContext) {
     }
   }
   resetAutoWatchTimer();
+  if (extraState.autoWatch.enabled) {
+    const startupTimer = setTimeout(() => {
+      runAutoWatchCycle().catch(() => {});
+    }, 10000);
+    startupTimer.unref();
+  }
 
   app.get('/api/server/auto-watch', (_req: Request, res: Response) => {
     res.json({ config: extraState.autoWatch });
@@ -690,7 +713,10 @@ export function registerOmniGridFeatureRoutes(ctx: FeatureRoutesContext) {
 
   app.post('/api/server/auto-watch', (req: Request, res: Response) => {
     const body = (req.body || {}) as Partial<StoredAutoWatchConfig>;
-    if (typeof body.enabled === 'boolean') extraState.autoWatch.enabled = body.enabled;
+    if (typeof body.enabled === 'boolean') {
+      extraState.autoWatch.enabled = body.enabled;
+      extraState.autoWatch.explicitlyDisabled = !body.enabled;
+    }
     if (typeof body.intervalMinutes === 'number' && Number.isFinite(body.intervalMinutes)) {
       extraState.autoWatch.intervalMinutes = Math.max(1, Math.min(240, Math.round(body.intervalMinutes)));
     }

@@ -63,7 +63,7 @@ import {
   ThumbnailCue,
 } from '../services/bridge-pro';
 import { exportMediaClip, saveSubtitleSidecar } from '../services/bridge-mega';
-import { formatBytes, formatDuration, groupCinemaByFolder, isTvEpisode } from '../utils/format';
+import { formatBytes, formatDuration, getCleanMediaTitle, groupCinemaByFolder, isTvEpisode } from '../utils/format';
 
 interface ParsedCue {
   startSec: number;
@@ -816,9 +816,9 @@ export const VideoTheaterModal: React.FC<VideoTheaterModalProps> = ({
     onSaveProgress({
       itemId: activeVideo.id,
       kind: 'cinema',
-      title: activeVideo.title,
-      subtitle: activeVideo.relativePath,
-      artworkUrl: activeVideo.artworkUrl,
+      title: getCleanMediaTitle(activeVideo),
+      subtitle: activeVideo.seriesName || activeVideo.artist || '',
+      artworkUrl: activeVideo.thumbUrl || activeVideo.artworkUrl,
       positionSec: absPos,
       durationSec: totalDur,
       updatedAt: Date.now(),

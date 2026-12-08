@@ -2,12 +2,17 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   ArrowDown,
+  ArrowLeft,
   ArrowUp,
+  Check,
   ChevronLeft,
   ChevronRight,
   Download,
+  DownloadCloud,
   Edit3,
+  ExternalLink,
   Film,
+  Folder,
   FolderOpen,
   Grid,
   Image as ImageIcon,
@@ -15,26 +20,49 @@ import {
   Maximize2,
   Pause,
   Play,
+  Plus,
   RefreshCw,
   Settings,
   Smartphone,
+  Trash2,
+  Users,
   Volume2,
   VolumeX,
   X,
+  Youtube,
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
-import { MediaGallerySpecs, MediaItem } from '../types/omnigrid';
+import {
+  MediaGallerySpecs,
+  MediaItem,
+  ShortsCreatorFeed,
+  ShortsFeedVideo,
+  YouTubeChannel,
+} from '../types/omnigrid';
+import { fetchShortsCreatorFeed } from '../services/bridge';
 import { fetchGallerySpecs } from '../services/bridge-mega';
-import { formatBytes } from '../utils/format';
+import {
+  extractShortsCreatorInfo,
+  formatBytes,
+  getCleanMediaTitle,
+  ShortsCreatorInfo,
+} from '../utils/format';
 
 interface ShortsViewProps {
   items: MediaItem[];
   hasGalleryDir: boolean;
   youtubeShortsCount?: number;
+  creatorFeeds: ShortsCreatorFeed[];
+  youtubeChannels?: YouTubeChannel[];
   isRefreshing?: boolean;
   isOrganizing?: boolean;
   organizeNotice?: string | null;
+  onAddCreatorFeed: (feed: ShortsCreatorFeed) => void;
+  onRemoveCreatorFeed: (id: string) => void;
+  onRefreshCreatorFeed: (feed: ShortsCreatorFeed) => Promise<void>;
+  onOpenYouTubeChannel?: (query: string) => void;
+  onQueueRemoteGrab?: (url: string, title?: string) => void;
   onOpenDetail: (item: MediaItem) => void;
   onEditMetadata?: (item: MediaItem) => void;
   onOpenTheater?: (item: MediaItem) => void;
@@ -44,13 +72,37 @@ interface ShortsViewProps {
   onOpenLocalFiles: () => void;
 }
 
+type ShortsSectionTab = 'shorts' | 'channels' | 'photos';
+
+function normCreatorKey(val: string): string {
+  return val.toLowerCase().replace(/^@/, '').replace(/[^a-z0-9]/g, '');
+}
+
+interface MergedCreatorEntry {
+  key: string;
+  name: string;
+  handle: string;
+  platform: ShortsCreatorInfo['platform'];
+  feed: ShortsCreatorFeed | null;
+  localVideos: MediaItem[];
+  youtubeQuery?: string;
+  channelUrl?: string;
+}
+
 export const ShortsView: React.FC<ShortsViewProps> = ({
   items,
   hasGalleryDir,
   youtubeShortsCount = 0,
+  creatorFeeds,
+  youtubeChannels = [],
   isRefreshing = false,
   isOrganizing = false,
   organizeNotice = null,
+  onAddCreatorFeed,
+  onRemoveCreatorFeed,
+  onRefreshCreatorFeed,
+  onOpenYouTubeChannel,
+  onQueueRemoteGrab,
   onOpenDetail,
   onEditMetadata,
   onOpenTheater,
@@ -59,27 +111,53 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
   onGoToSettings,
   onOpenLocalFiles,
 }) => {
-  const [viewMode, setViewMode] = useState<'feed' | 'grid'>('feed');
-  const [filterKind, setFilterKind] = useState<'all' | 'videos' | 'images'>('all');
+  // Separate 9:16 Videos ("Shorts Feed") cleanly from Gallery Photos ("Gallery Photos")
+  const shortsVideos = useMemo(() => items.filter((i) => i.mediaType !== 'image'), [items]);
+  const galleryPhotos = useMemo(() => items.filter((i) => i.mediaType === 'image'), [items]);
+
+  const [activeTab, setActiveTab] = useState<ShortsSectionTab>('shorts');
+  const [shortsLayout, setShortsLayout] = useState<'feed' | 'grid'>('feed');
   const [aspectFilter, setAspectFilter] = useState<'all' | 'portrait' | 'landscape'>('all');
+  const [creatorFilterKey, setCreatorFilterKey] = useState<string | null>(null);
+
   const [specsMap, setSpecsMap] = useState<Record<string, MediaGallerySpecs>>({});
   const [inspectSpecsItem, setInspectSpecsItem] = useState<MediaItem | null>(null);
   const [inspectLoading, setInspectLoading] = useState(false);
+
+  // Vertical Snap Player state
   const [activeIndex, setActiveIndex] = useState(0);
   const [muted, setMuted] = useState(false);
   const [pausedByTap, setPausedByTap] = useState(false);
+
+  // Gallery Photos Lightbox state
   const [lightboxImage, setLightboxImage] = useState<MediaItem | null>(null);
   const [lightboxZoom, setLightboxZoom] = useState(1);
   const [slideshowActive, setSlideshowActive] = useState(false);
+
+  // Creator Feeds ("Feeds & Channels" tab) state
+  const [feedQuery, setFeedQuery] = useState('');
+  const [feedPlatform, setFeedPlatform] = useState<'auto' | 'youtube' | 'tiktok'>('auto');
+  const [addingFeed, setAddingFeed] = useState(false);
+  const [feedError, setFeedError] = useState<string | null>(null);
+  const [selectedCreatorKey, setSelectedCreatorKey] = useState<string | null>(null);
+  const [creatorSubTab, setCreatorSubTab] = useState<'local' | 'online'>('local');
+  const [refreshingFeedId, setRefreshingFeedId] = useState<string | null>(null);
+  const [activeOnlineShort, setActiveOnlineShort] = useState<{
+    video: ShortsFeedVideo;
+    creatorName: string;
+    creatorHandle: string;
+  } | null>(null);
+  const [grabbedMap, setGrabbedMap] = useState<Record<string, boolean>>({});
 
   const feedContainerRef = useRef<HTMLDivElement | null>(null);
   const slideRefs = useRef<Array<HTMLDivElement | null>>([]);
   const videoRefs = useRef<Array<HTMLVideoElement | null>>([]);
 
-  // Prefetch gallery EXIF / video specs when aspect filter is active
+  // Prefetch specs when aspect filter is active
   useEffect(() => {
     if (aspectFilter === 'all') return;
-    const missing = items.filter((i) => !i.isLocal && !specsMap[i.id]).slice(0, 12);
+    const pool = activeTab === 'photos' ? galleryPhotos : shortsVideos;
+    const missing = pool.filter((i) => !i.isLocal && !specsMap[i.id]).slice(0, 12);
     if (missing.length === 0) return;
     let cancelled = false;
     void (async () => {
@@ -96,7 +174,7 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [aspectFilter, items, specsMap]);
+  }, [aspectFilter, activeTab, galleryPhotos, shortsVideos, specsMap]);
 
   const handleInspectSpecs = async (item: MediaItem) => {
     setInspectSpecsItem(item);
@@ -111,14 +189,94 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
     }
   };
 
-  const filteredItems = useMemo(() => {
-    let base = items;
-    if (filterKind === 'videos') base = base.filter((i) => i.mediaType !== 'image');
-    else if (filterKind === 'images') base = base.filter((i) => i.mediaType === 'image');
+  // Group local Shorts + subscribed creator feeds + YouTube channel avatars
+  const mergedCreators = useMemo<MergedCreatorEntry[]>(() => {
+    const map = new Map<string, MergedCreatorEntry>();
+
+    for (const feed of creatorFeeds) {
+      const k = normCreatorKey(feed.handle || feed.title) || feed.id.toLowerCase();
+      const normPlatform: ShortsCreatorInfo['platform'] =
+        feed.platform === 'youtube' || feed.platform === 'tiktok' || feed.platform === 'instagram'
+          ? feed.platform
+          : 'gallery';
+      map.set(k, {
+        key: k,
+        name: feed.title,
+        handle: feed.handle.startsWith('@') ? feed.handle : `@${feed.handle}`,
+        platform: normPlatform,
+        feed,
+        localVideos: [],
+        youtubeQuery: normPlatform === 'youtube' ? feed.channelId || feed.handle : undefined,
+        channelUrl: feed.url,
+      });
+    }
+
+    for (const item of shortsVideos) {
+      const info = extractShortsCreatorInfo(item);
+      const k = normCreatorKey(info.handle || info.name) || 'localcreator';
+      let entry = map.get(k);
+      if (!entry) {
+        entry = {
+          key: k,
+          name: info.name,
+          handle: info.handle,
+          platform: info.platform,
+          feed: null,
+          localVideos: [],
+          youtubeQuery: info.youtubeQuery,
+          channelUrl: info.channelUrl,
+        };
+        map.set(k, entry);
+      }
+      entry.localVideos.push(item);
+      if (!entry.youtubeQuery && info.youtubeQuery) entry.youtubeQuery = info.youtubeQuery;
+      if (!entry.channelUrl && info.channelUrl) entry.channelUrl = info.channelUrl;
+    }
+
+    return Array.from(map.values()).sort(
+      (a, b) =>
+        b.localVideos.length +
+        (b.feed?.shorts.length || 0) -
+        (a.localVideos.length + (a.feed?.shorts.length || 0))
+    );
+  }, [creatorFeeds, shortsVideos]);
+
+  const resolveCreatorAvatar = (info: ShortsCreatorInfo): string | undefined => {
+    const k = normCreatorKey(info.handle || info.name);
+    const feedMatch = creatorFeeds.find(
+      (f) =>
+        normCreatorKey(f.handle) === k ||
+        normCreatorKey(f.title) === k ||
+        (info.channelId && f.channelId === info.channelId)
+    );
+    if (feedMatch?.avatarUrl) return feedMatch.avatarUrl;
+    const ytMatch = youtubeChannels.find(
+      (ch) =>
+        normCreatorKey(ch.handle) === k ||
+        normCreatorKey(ch.title) === k ||
+        (info.channelId && ch.channelId === info.channelId)
+    );
+    return ytMatch?.avatarUrl;
+  };
+
+  const selectedCreator = useMemo(
+    () => (selectedCreatorKey ? mergedCreators.find((c) => c.key === selectedCreatorKey) || null : null),
+    [mergedCreators, selectedCreatorKey]
+  );
+
+  // Filter Shorts videos by aspect ratio & optional creator filter
+  const filteredShorts = useMemo(() => {
+    let base = shortsVideos;
+    if (creatorFilterKey) {
+      base = base.filter((i) => {
+        const info = extractShortsCreatorInfo(i);
+        return normCreatorKey(info.handle || info.name) === creatorFilterKey;
+      });
+    }
     if (aspectFilter === 'portrait') {
       base = base.filter((i) => {
         const sp = specsMap[i.id];
-        return sp ? sp.aspectCategory === 'portrait' : i.mediaType !== 'image';
+        return sp ? sp.aspectCategory === 'portrait' : true;
       });
     } else if (aspectFilter === 'landscape') {
       base = base.filter((i) => {
@@ -127,20 +285,34 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
       });
     }
     return base;
-  }, [items, filterKind, aspectFilter, specsMap]);
+  }, [shortsVideos, creatorFilterKey, aspectFilter, specsMap]);
 
-  const videoCount = useMemo(() => items.filter((i) => i.mediaType !== 'image').length, [items]);
-  const imageCount = useMemo(() => items.filter((i) => i.mediaType === 'image').length, [items]);
+  // Filter Gallery Photos by aspect ratio
+  const filteredPhotos = useMemo(() => {
+    let base = galleryPhotos;
+    if (aspectFilter === 'portrait') {
+      base = base.filter((i) => {
+        const sp = specsMap[i.id];
+        return sp ? sp.aspectCategory === 'portrait' : false;
+      });
+    } else if (aspectFilter === 'landscape') {
+      base = base.filter((i) => {
+        const sp = specsMap[i.id];
+        return sp ? sp.aspectCategory === 'landscape' : false;
+      });
+    }
+    return base;
+  }, [galleryPhotos, aspectFilter, specsMap]);
 
   useEffect(() => {
-    if (activeIndex >= filteredItems.length && filteredItems.length > 0) {
+    if (activeIndex >= filteredShorts.length && filteredShorts.length > 0) {
       setActiveIndex(0);
     }
-  }, [filteredItems.length, activeIndex]);
+  }, [filteredShorts.length, activeIndex]);
 
-  // Snap-scroll IntersectionObserver for TikTok/Shorts auto-play behavior
+  // Snap-scroll IntersectionObserver for Shorts auto-play
   useEffect(() => {
-    if (viewMode !== 'feed' || filteredItems.length === 0) return;
+    if (activeTab !== 'shorts' || shortsLayout !== 'feed' || filteredShorts.length === 0) return;
     const container = feedContainerRef.current;
     if (!container) return;
 
@@ -167,11 +339,11 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
     });
 
     return () => observer.disconnect();
-  }, [viewMode, filteredItems.length]);
+  }, [activeTab, shortsLayout, filteredShorts.length]);
 
   // Synchronize active video playback cleanly
   useEffect(() => {
-    if (viewMode !== 'feed') {
+    if (activeTab !== 'shorts' || shortsLayout !== 'feed') {
       videoRefs.current.forEach((v) => v?.pause());
       return;
     }
@@ -180,7 +352,6 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
       v.muted = muted;
       if (idx === activeIndex && !pausedByTap) {
         v.play().catch(() => {
-          // If unmuted autoplay is blocked, retry muted
           v.muted = true;
           setMuted(true);
           v.play().catch(() => {});
@@ -189,10 +360,10 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
         v.pause();
       }
     });
-  }, [activeIndex, muted, pausedByTap, viewMode, filteredItems]);
+  }, [activeIndex, muted, pausedByTap, activeTab, shortsLayout, filteredShorts]);
 
   const scrollToSlide = (targetIdx: number) => {
-    const clamped = Math.max(0, Math.min(filteredItems.length - 1, targetIdx));
+    const clamped = Math.max(0, Math.min(filteredShorts.length - 1, targetIdx));
     setActiveIndex(clamped);
     setPausedByTap(false);
     slideRefs.current[clamped]?.scrollIntoView({ behavior: 'smooth', block: 'start' });
@@ -204,13 +375,12 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
       setLightboxZoom(1);
       return;
     }
-    const imageItems = filteredItems.filter((i) => i.mediaType === 'image');
     const stepImage = (delta: 1 | -1) => {
-      if (imageItems.length <= 1) return;
-      const idx = imageItems.findIndex((i) => i.id === lightboxImage.id);
+      if (filteredPhotos.length <= 1) return;
+      const idx = filteredPhotos.findIndex((i) => i.id === lightboxImage.id);
       if (idx < 0) return;
-      const nextIdx = (idx + delta + imageItems.length) % imageItems.length;
-      setLightboxImage(imageItems[nextIdx]);
+      const nextIdx = (idx + delta + filteredPhotos.length) % filteredPhotos.length;
+      setLightboxImage(filteredPhotos[nextIdx]);
       setLightboxZoom(1);
     };
     const onKey = (e: KeyboardEvent) => {
@@ -224,10 +394,10 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
       window.removeEventListener('keydown', onKey);
       if (slideTimer) window.clearInterval(slideTimer);
     };
-  }, [lightboxImage, filteredItems, slideshowActive]);
+  }, [lightboxImage, filteredPhotos, slideshowActive]);
 
   useEffect(() => {
-    if (viewMode !== 'feed' || filteredItems.length === 0 || lightboxImage) return;
+    if (activeTab !== 'shorts' || shortsLayout !== 'feed' || filteredShorts.length === 0 || lightboxImage) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
       if (e.key === 'ArrowDown') {
@@ -242,89 +412,160 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
     return () => window.removeEventListener('keydown', onKeyDown);
   });
 
-  const getBadgeLabel = (item: MediaItem): string => {
-    const text = `${item.relativePath} ${item.title}`.toLowerCase();
-    if (item.mediaType === 'image') return 'Gallery Photo';
-    if (text.includes('tiktok')) return 'TikTok';
-    if (item.sourceLibrary === 'gallery') return 'Gallery Clip';
-    return 'YouTube Short';
+  const handleAddFeed = async (query: string, platformHint: 'auto' | 'youtube' | 'tiktok' = feedPlatform) => {
+    const clean = query.trim();
+    if (!clean) return;
+    setAddingFeed(true);
+    setFeedError(null);
+    try {
+      const feed = await fetchShortsCreatorFeed(clean, true, platformHint === 'auto' ? undefined : platformHint);
+      onAddCreatorFeed(feed);
+      setFeedQuery('');
+      const k = normCreatorKey(feed.handle || feed.title) || feed.id.toLowerCase();
+      setSelectedCreatorKey(k);
+      setCreatorSubTab('online');
+      setActiveTab('channels');
+    } catch (err) {
+      setFeedError(err instanceof Error ? err.message : 'Unable to load Shorts creator feed.');
+    } finally {
+      setAddingFeed(false);
+    }
   };
+
+  // Pinpoint straight from any Short/TikTok clip -> its YouTube channel or Creator Feed page
+  const handlePinpointCreator = (info: ShortsCreatorInfo) => {
+    videoRefs.current.forEach((v) => v?.pause());
+    if (info.platform === 'youtube' && onOpenYouTubeChannel) {
+      onOpenYouTubeChannel(info.youtubeQuery || info.handle || info.name);
+      return;
+    }
+    const k = normCreatorKey(info.handle || info.name) || 'localcreator';
+    const existing = mergedCreators.find((c) => c.key === k);
+    setActiveTab('channels');
+    setSelectedCreatorKey(k);
+    setCreatorSubTab(existing?.feed?.shorts.length ? 'online' : 'local');
+    if (!existing?.feed && (info.platform === 'tiktok' || info.platform === 'youtube')) {
+      void handleAddFeed(info.channelUrl || info.handle || info.name, info.platform === 'tiktok' ? 'tiktok' : 'youtube');
+    }
+  };
+
+  const getPlatformBadge = (info: ShortsCreatorInfo) => {
+    if (info.platform === 'youtube') {
+      return { label: 'YouTube Short', cls: 'bg-[#EF4444] text-white' };
+    }
+    if (info.platform === 'tiktok') {
+      return { label: 'TikTok', cls: 'bg-[#EC4899] text-white' };
+    }
+    if (info.platform === 'instagram') {
+      return { label: 'Reel', cls: 'bg-fuchsia-600 text-white' };
+    }
+    return { label: 'Shorts Clip', cls: 'bg-[#2563EB] text-white' };
+  };
+
+  const activeFilterCreator = creatorFilterKey
+    ? mergedCreators.find((c) => c.key === creatorFilterKey)
+    : null;
 
   return (
     <div className="space-y-5 pb-6">
       {/* Header Toolbar */}
-      <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+      <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
         <div>
           <h1 className="font-display text-2xl font-bold text-[#F1F5F9]">
-            Shorts, TikTok &amp; Gallery
+            Shorts &amp; Gallery
           </h1>
           <p className="text-xs text-[#94A3B8]">
-            Vertical 9:16 swipe feed powered by MediaGrabber Gallery, TikTok grabs &amp; YouTube
-            Shorts ({items.length} items).
+            Vertical Shorts &amp; TikTok clips ({shortsVideos.length}) separated from Gallery
+            Photos ({galleryPhotos.length}) · Follow creator feeds and jump straight to their
+            channel.
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          {/* Primary Section Tabs */}
           <div className="flex items-center gap-1 rounded-lg border border-[#1E293B] bg-[#111622] p-1">
             <button
               type="button"
-              onClick={() => setViewMode('feed')}
+              onClick={() => setActiveTab('shorts')}
               className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
-                viewMode === 'feed'
+                activeTab === 'shorts'
                   ? 'bg-[#EC4899] text-white'
                   : 'text-[#94A3B8] hover:text-[#F1F5F9]'
               }`}
             >
               <Smartphone size={13} />
-              Vertical Feed
+              Shorts Feed ({shortsVideos.length})
             </button>
             <button
               type="button"
-              onClick={() => setViewMode('grid')}
+              onClick={() => {
+                setActiveTab('channels');
+                setSelectedCreatorKey(null);
+              }}
               className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
-                viewMode === 'grid'
+                activeTab === 'channels'
                   ? 'bg-[#EC4899] text-white'
                   : 'text-[#94A3B8] hover:text-[#F1F5F9]'
               }`}
             >
-              <Grid size={13} />
-              Gallery Grid ({items.length})
+              <Users size={13} />
+              Feeds &amp; Channels ({mergedCreators.length})
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab('photos')}
+              className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                activeTab === 'photos'
+                  ? 'bg-[#EC4899] text-white'
+                  : 'text-[#94A3B8] hover:text-[#F1F5F9]'
+              }`}
+            >
+              <ImageIcon size={13} />
+              Gallery Photos ({galleryPhotos.length})
             </button>
           </div>
 
-          <div className="flex items-center gap-1 rounded-lg border border-[#1E293B] bg-[#111622] p-1">
-            {(
-              [
-                { id: 'all', label: `All (${items.length})` },
-                { id: 'videos', label: `Clips (${videoCount})` },
-                { id: 'images', label: `Photos (${imageCount})` },
-              ] as const
-            ).map((f) => (
+          {activeTab === 'shorts' && (
+            <div className="flex items-center gap-1 rounded-lg border border-[#1E293B] bg-[#111622] p-1">
               <button
-                key={f.id}
                 type="button"
-                onClick={() => setFilterKind(f.id)}
-                className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
-                  filterKind === f.id
+                onClick={() => setShortsLayout('feed')}
+                className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-xs font-medium whitespace-nowrap ${
+                  shortsLayout === 'feed'
                     ? 'bg-[#1E293B] text-white'
-                    : 'text-[#94A3B8] hover:text-[#F1F5F9]'
+                    : 'text-[#94A3B8] hover:text-white'
                 }`}
               >
-                {f.label}
+                <Play size={12} />
+                Swipe
               </button>
-            ))}
-          </div>
+              <button
+                type="button"
+                onClick={() => setShortsLayout('grid')}
+                className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-xs font-medium whitespace-nowrap ${
+                  shortsLayout === 'grid'
+                    ? 'bg-[#1E293B] text-white'
+                    : 'text-[#94A3B8] hover:text-white'
+                }`}
+              >
+                <Grid size={12} />
+                Grid
+              </button>
+            </div>
+          )}
 
-          <select
-            aria-label="Aspect Ratio Filter"
-            value={aspectFilter}
-            onChange={(e) => setAspectFilter(e.target.value as 'all' | 'portrait' | 'landscape')}
-            className="h-9 rounded-lg border border-[#1E293B] bg-[#111622] px-2.5 text-xs font-medium text-[#F1F5F9]"
-          >
-            <option value="all">All Aspects</option>
-            <option value="portrait">Portrait (9:16)</option>
-            <option value="landscape">Landscape (16:9)</option>
-          </select>
+          {activeTab !== 'channels' && (
+            <select
+              aria-label="Aspect Ratio Filter"
+              value={aspectFilter}
+              onChange={(e) => setAspectFilter(e.target.value as 'all' | 'portrait' | 'landscape')}
+              className="h-9 rounded-lg border border-[#1E293B] bg-[#111622] px-2.5 text-xs font-medium text-[#F1F5F9]"
+            >
+              <option value="all">All Aspects</option>
+              <option value="portrait">Portrait (9:16)</option>
+              <option value="landscape">Landscape (16:9)</option>
+            </select>
+          )}
 
           {onRefresh && (
             <button
@@ -334,7 +575,7 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
               className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-[#1E293B] bg-[#111622] px-3 text-xs font-medium text-[#F1F5F9] hover:border-[#EC4899]/60 whitespace-nowrap shrink-0"
             >
               <RefreshCw size={13} className={isRefreshing ? 'animate-spin' : ''} />
-              Sync Gallery
+              Sync
             </button>
           )}
         </div>
@@ -344,18 +585,16 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
       {(youtubeShortsCount > 0 || organizeNotice) && (
         <div className="flex flex-col justify-between gap-3 rounded-xl border border-[#EC4899]/35 bg-[#111622] px-4 py-3 sm:flex-row sm:items-center">
           <div className="min-w-0 space-y-0.5">
-            {youtubeShortsCount > 0 ? (
+            {youtubeShortsCount > 0 && (
               <p className="text-xs font-medium text-[#F1F5F9]">
                 {youtubeShortsCount} Short{youtubeShortsCount > 1 ? 's' : ''} detected inside your
                 YouTube folder{' '}
                 <span className="text-[#94A3B8]">
-                  (already filtered out of 16:9 YouTube view).
+                  (filtered out of 16:9 YouTube view and shown here in Shorts).
                 </span>
               </p>
-            ) : null}
-            {organizeNotice && (
-              <p className="text-xs text-emerald-300">{organizeNotice}</p>
             )}
+            {organizeNotice && <p className="text-xs text-emerald-300">{organizeNotice}</p>}
           </div>
           {youtubeShortsCount > 0 && (
             <div className="flex shrink-0 items-center gap-2">
@@ -378,7 +617,7 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
                   className="inline-flex items-center gap-1.5 rounded-lg border border-[#EC4899]/50 bg-[#EC4899]/15 px-3.5 py-1.5 text-xs font-semibold text-pink-200 hover:bg-[#EC4899]/25 whitespace-nowrap"
                 >
                   <Settings size={13} />
-                  Set Gallery Folder to Move Files
+                  Set Gallery Folder
                 </button>
               )}
             </div>
@@ -386,78 +625,99 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
         </div>
       )}
 
-      {/* Empty State */}
-      {filteredItems.length === 0 ? (
-        <div className="flex flex-col items-center justify-center rounded-2xl border border-[#1E293B] bg-[#111622] px-6 py-16 text-center">
-          <div className="flex h-12 w-12 items-center justify-center rounded-xl bg-[#EC4899]/15 text-[#EC4899]">
-            <Smartphone size={24} />
-          </div>
-          <h2 className="font-display mt-4 text-lg font-semibold text-[#F1F5F9]">
-            {items.length > 0
-              ? 'No items match this filter'
-              : 'Shorts, TikTok & Gallery Feed Ready'}
-          </h2>
-          <p className="mt-2 max-w-lg text-sm text-[#94A3B8]">
-            {hasGalleryDir
-              ? 'No vertical clips or gallery images were found yet. Grab TikTok/Shorts in Remote Grab or add files to your Gallery / Shorts server folders.'
-              : 'Set your Shorts & Gallery folder in Settings, connect your MediaGrabber Companion Bridge (with Gallery enabled), or add #shorts / TikTok clips.'}
-          </p>
-          <div className="mt-6 flex flex-wrap justify-center gap-3">
-            <button
-              type="button"
-              onClick={onGoToSettings}
-              className="inline-flex items-center gap-2 rounded-lg bg-[#EC4899] px-4 py-2 text-xs font-semibold text-white hover:bg-[#DB2777]"
-            >
-              <Settings size={15} />
-              Set Gallery Folder
-            </button>
-            <button
-              type="button"
-              onClick={onOpenLocalFiles}
-              className="inline-flex items-center gap-2 rounded-lg border border-[#1E293B] bg-[#0A0D14] px-4 py-2 text-xs font-medium text-[#F1F5F9] hover:bg-[#161D2D]"
-            >
-              <FolderOpen size={15} />
-              Open Local Clips
-            </button>
-          </div>
-        </div>
-      ) : viewMode === 'feed' ? (
-        /* TikTok / YouTube Shorts Vertical Snap Feed */
-        <div className="relative flex justify-center">
-          <div
-            ref={feedContainerRef}
-            className="h-[calc(100vh-14.5rem)] min-h-[520px] w-full max-w-2xl snap-y snap-mandatory overflow-y-auto rounded-2xl border border-[#1E293B] bg-[#05070B] no-scrollbar"
-          >
-            {filteredItems.map((item, idx) => {
-              const isImage = item.mediaType === 'image';
-              const isActive = idx === activeIndex;
+      {/* ========================================================================
+          TAB 1: SHORTS FEED (VIDEOS ONLY — SEPARATED FROM GALLERY PHOTOS)
+         ======================================================================== */}
+      {activeTab === 'shorts' && (
+        <div className="space-y-4">
+          {activeFilterCreator && (
+            <div className="flex items-center justify-between rounded-xl border border-[#EC4899]/40 bg-[#111622] px-4 py-2.5 text-xs">
+              <span className="text-[#F1F5F9]">
+                Filtering Shorts by creator{' '}
+                <strong className="text-[#EC4899]">{activeFilterCreator.handle}</strong> (
+                {filteredShorts.length} clips)
+              </span>
+              <button
+                type="button"
+                onClick={() => setCreatorFilterKey(null)}
+                className="inline-flex items-center gap-1 rounded-md border border-[#1E293B] bg-[#0A0D14] px-2.5 py-1 text-xs text-[#CBD5E1] hover:text-white"
+              >
+                <X size={12} />
+                Show All Creators
+              </button>
+            </div>
+          )}
 
-              return (
-                <div
-                  key={item.id}
-                  data-index={idx}
-                  ref={(el) => {
-                    slideRefs.current[idx] = el;
-                  }}
-                  className="relative flex h-full w-full snap-start items-center justify-center p-2 sm:p-4"
+          {filteredShorts.length === 0 ? (
+            <div className="flex flex-col items-center justify-center rounded-2xl border border-[#1E293B] bg-[#111622] px-6 py-16 text-center">
+              <div className="flex h-12 w-12 items-center justify-center rounded-xl bg-[#EC4899]/15 text-[#EC4899]">
+                <Smartphone size={24} />
+              </div>
+              <h2 className="font-display mt-4 text-lg font-semibold text-[#F1F5F9]">
+                {shortsVideos.length > 0 ? 'No Shorts match this filter' : 'Shorts Feed Ready'}
+              </h2>
+              <p className="mt-2 max-w-lg text-sm text-[#94A3B8]">
+                {hasGalleryDir
+                  ? 'Grab TikToks or YouTube Shorts via Remote Grab, subscribe to a Creator Feed in Feeds & Channels, or drop vertical videos into your Gallery / Shorts folders.'
+                  : 'Set your Shorts & Gallery folder in Settings, or add Creator Feeds inside the Feeds & Channels tab.'}
+              </p>
+              <div className="mt-6 flex flex-wrap justify-center gap-3">
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('channels')}
+                  className="inline-flex items-center gap-2 rounded-lg bg-[#EC4899] px-4 py-2 text-xs font-semibold text-white hover:bg-[#DB2777]"
                 >
-                  <div className="relative flex aspect-[9/16] h-full max-h-full w-auto max-w-full items-center justify-center overflow-hidden rounded-2xl border border-[#1E293B] bg-black shadow-2xl">
-                    {isImage ? (
-                      <img
-                        src={item.streamUrl}
-                        alt={item.title}
-                        referrerPolicy="no-referrer"
-                        onClick={() => setLightboxImage(item)}
-                        className="h-full w-full cursor-pointer object-contain"
-                      />
-                    ) : (
-                      <>
+                  <Users size={15} />
+                  Add Creator Feeds
+                </button>
+                <button
+                  type="button"
+                  onClick={onGoToSettings}
+                  className="inline-flex items-center gap-2 rounded-lg border border-[#1E293B] bg-[#0A0D14] px-4 py-2 text-xs font-medium text-[#F1F5F9] hover:bg-[#161D2D]"
+                >
+                  <Settings size={15} />
+                  Set Gallery Folder
+                </button>
+                <button
+                  type="button"
+                  onClick={onOpenLocalFiles}
+                  className="inline-flex items-center gap-2 rounded-lg border border-[#1E293B] bg-[#0A0D14] px-4 py-2 text-xs font-medium text-[#F1F5F9] hover:bg-[#161D2D]"
+                >
+                  <FolderOpen size={15} />
+                  Open Local Clips
+                </button>
+              </div>
+            </div>
+          ) : shortsLayout === 'feed' ? (
+            /* Vertical 9:16 TikTok / Shorts Snap Player */
+            <div className="relative flex justify-center">
+              <div
+                ref={feedContainerRef}
+                className="h-[calc(100vh-14.5rem)] min-h-[520px] w-full max-w-2xl snap-y snap-mandatory overflow-y-auto rounded-2xl border border-[#1E293B] bg-[#05070B] no-scrollbar"
+              >
+                {filteredShorts.map((item, idx) => {
+                  const isActive = idx === activeIndex;
+                  const creator = extractShortsCreatorInfo(item);
+                  const badge = getPlatformBadge(creator);
+                  const avatarUrl = resolveCreatorAvatar(creator);
+                  const cleanTitle = getCleanMediaTitle(item);
+
+                  return (
+                    <div
+                      key={item.id}
+                      data-index={idx}
+                      ref={(el) => {
+                        slideRefs.current[idx] = el;
+                      }}
+                      className="relative flex h-full w-full snap-start items-center justify-center p-2 sm:p-4"
+                    >
+                      <div className="relative flex aspect-[9/16] h-full max-h-full w-auto max-w-full items-center justify-center overflow-hidden rounded-2xl border border-[#1E293B] bg-black shadow-2xl">
                         <video
                           ref={(el) => {
                             videoRefs.current[idx] = el;
                           }}
                           src={Math.abs(idx - activeIndex) <= 1 ? item.streamUrl : undefined}
-                          poster={item.artworkUrl}
+                          poster={item.thumbUrl || item.artworkUrl}
                           playsInline
                           loop
                           muted={muted}
@@ -475,6 +735,7 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
                           }}
                           className="h-full w-full cursor-pointer object-cover"
                         />
+
                         {isActive && pausedByTap && (
                           <button
                             type="button"
@@ -490,202 +751,872 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
                             </div>
                           </button>
                         )}
-                      </>
-                    )}
 
-                    {/* Bottom Gradient + Creator/Title Metadata */}
-                    <div className="pointer-events-none absolute right-0 bottom-0 left-0 bg-gradient-to-t from-black/90 via-black/45 to-transparent p-4 pr-16">
-                      <div className="mb-1.5 flex items-center gap-2">
-                        <span className="rounded bg-[#EC4899] px-2 py-0.5 text-[10px] font-bold tracking-wide text-white">
-                          {getBadgeLabel(item)}
-                        </span>
-                        <span className="font-mono-data text-[11px] text-[#CBD5E1]">
-                          {idx + 1} / {filteredItems.length}
+                        {/* Bottom Gradient + Pinpoint Clickable Creator Channel Link */}
+                        <div className="pointer-events-none absolute right-0 bottom-0 left-0 bg-gradient-to-t from-black/95 via-black/55 to-transparent p-4 pr-16">
+                          {/* Clickable Channel Attribution (Social-app style pinpoint to channel) */}
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handlePinpointCreator(creator);
+                            }}
+                            title={
+                              creator.platform === 'youtube'
+                                ? `Open ${creator.name} on YouTube tab`
+                                : `Open ${creator.handle} feed`
+                            }
+                            className="pointer-events-auto group/ch mb-2 inline-flex min-h-[44px] max-w-full items-center gap-2.5 rounded-xl pr-2 text-left transition-colors hover:bg-white/10"
+                          >
+                            {avatarUrl ? (
+                              <img
+                                src={avatarUrl}
+                                alt={creator.name}
+                                referrerPolicy="no-referrer"
+                                className="h-9 w-9 shrink-0 rounded-full border border-white/25 object-cover"
+                              />
+                            ) : (
+                              <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-white/25 bg-[#EC4899]/80 font-display text-xs font-bold text-white">
+                                {creator.name.charAt(0).toUpperCase()}
+                              </div>
+                            )}
+                            <div className="min-w-0">
+                              <div className="flex items-center gap-1.5">
+                                <span className="truncate font-display text-sm font-bold text-white group-hover/ch:text-[#38BDF8]">
+                                  {creator.name}
+                                </span>
+                                <span className={`rounded px-1.5 py-0.5 text-[10px] font-bold ${badge.cls}`}>
+                                  {badge.label}
+                                </span>
+                              </div>
+                              <p className="truncate font-mono-data text-[11px] text-[#CBD5E1] group-hover/ch:underline">
+                                {creator.handle} ·{' '}
+                                {creator.platform === 'youtube' ? 'View Channel →' : 'View Creator →'}
+                              </p>
+                            </div>
+                          </button>
+
+                          <p className="line-clamp-2 font-display text-sm font-semibold text-white drop-shadow">
+                            {cleanTitle}
+                          </p>
+                          <p className="mt-0.5 truncate font-mono-data text-[11px] text-[#CBD5E1]">
+                            {idx + 1}/{filteredShorts.length} · {item.extension.replace('.', '').toUpperCase()} ·{' '}
+                            {formatBytes(item.sizeBytes)}
+                          </p>
+                        </div>
+
+                        {/* Right Action Rail (>= 44x44px hitboxes) */}
+                        <div className="absolute right-2.5 bottom-4 flex flex-col items-center gap-2.5">
+                          <button
+                            type="button"
+                            onClick={() => setMuted((m) => !m)}
+                            aria-label={muted ? 'Unmute' : 'Mute'}
+                            className="flex h-11 w-11 items-center justify-center rounded-full border border-white/15 bg-black/60 text-white backdrop-blur-md hover:bg-black/80"
+                          >
+                            {muted ? <VolumeX size={18} /> : <Volume2 size={18} />}
+                          </button>
+
+                          <button
+                            type="button"
+                            disabled={idx === 0}
+                            onClick={() => scrollToSlide(idx - 1)}
+                            aria-label="Previous Short"
+                            className="flex h-11 w-11 items-center justify-center rounded-full border border-white/15 bg-black/60 text-white backdrop-blur-md hover:bg-black/80 disabled:opacity-35"
+                          >
+                            <ArrowUp size={18} />
+                          </button>
+
+                          <button
+                            type="button"
+                            disabled={idx >= filteredShorts.length - 1}
+                            onClick={() => scrollToSlide(idx + 1)}
+                            aria-label="Next Short"
+                            className="flex h-11 w-11 items-center justify-center rounded-full border border-white/15 bg-black/60 text-white backdrop-blur-md hover:bg-black/80 disabled:opacity-35"
+                          >
+                            <ArrowDown size={18} />
+                          </button>
+
+                          {onOpenTheater && (
+                            <button
+                              type="button"
+                              onClick={() => onOpenTheater(item)}
+                              aria-label="Open Full Player"
+                              title="Full Theater Player & Clip Exporter"
+                              className="flex h-11 w-11 items-center justify-center rounded-full border border-white/15 bg-black/60 text-white backdrop-blur-md hover:bg-black/80"
+                            >
+                              <Maximize2 size={17} />
+                            </button>
+                          )}
+
+                          <button
+                            type="button"
+                            onClick={() => onOpenDetail(item)}
+                            aria-label="Details"
+                            title="Media Details"
+                            className="flex h-11 w-11 items-center justify-center rounded-full border border-white/15 bg-black/60 text-white backdrop-blur-md hover:bg-black/80"
+                          >
+                            <Info size={17} />
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={() => void handleInspectSpecs(item)}
+                            aria-label="Video Specs Inspector"
+                            title="Inspect Codec / Resolution Specs"
+                            className="flex h-11 w-11 items-center justify-center rounded-full border border-white/15 bg-black/60 text-white backdrop-blur-md hover:bg-[#EC4899]"
+                          >
+                            <Activity size={17} />
+                          </button>
+
+                          {onEditMetadata && (
+                            <button
+                              type="button"
+                              onClick={() => onEditMetadata(item)}
+                              aria-label={`Edit metadata for ${cleanTitle}`}
+                              title="Edit Metadata"
+                              className="flex h-11 w-11 items-center justify-center rounded-full border border-white/15 bg-black/60 text-white backdrop-blur-md hover:bg-[#EC4899]"
+                            >
+                              <Edit3 size={17} />
+                            </button>
+                          )}
+
+                          {(item.downloadUrl || (!item.isLocal && item.streamUrl)) && (
+                            <a
+                              href={item.downloadUrl || item.streamUrl}
+                              download={item.filename}
+                              aria-label={`Download ${cleanTitle}`}
+                              title="Download"
+                              className="flex h-11 w-11 items-center justify-center rounded-full border border-white/15 bg-black/60 text-white backdrop-blur-md hover:bg-black/80"
+                            >
+                              <Download size={17} />
+                            </a>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          ) : (
+            /* 9:16 Shorts Grid with Clickable Creator Link */
+            <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5">
+              {filteredShorts.map((item, idx) => {
+                const creator = extractShortsCreatorInfo(item);
+                const badge = getPlatformBadge(creator);
+                const cleanTitle = getCleanMediaTitle(item);
+                const thumbSrc = item.thumbUrl || item.artworkUrl;
+                return (
+                  <div key={item.id} className="group relative text-left">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShortsLayout('feed');
+                        window.setTimeout(() => scrollToSlide(idx), 60);
+                      }}
+                      className="w-full text-left"
+                    >
+                      <div className="relative aspect-[9/16] overflow-hidden rounded-xl border border-[#1E293B] bg-[#111622]">
+                        {thumbSrc ? (
+                          <img
+                            src={thumbSrc}
+                            alt={cleanTitle}
+                            loading="lazy"
+                            referrerPolicy="no-referrer"
+                            className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-105"
+                          />
+                        ) : (
+                          <div className="flex h-full w-full flex-col items-center justify-center gap-2 bg-gradient-to-br from-[#1E293B]/60 to-[#07090F] text-[#94A3B8]">
+                            <Film size={28} />
+                            <span className="font-mono-data text-[10px]">9:16 SHORT</span>
+                          </div>
+                        )}
+
+                        <span className={`absolute top-2 left-2 inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-semibold backdrop-blur-sm ${badge.cls}`}>
+                          <Play size={10} fill="currentColor" />
+                          {badge.label}
                         </span>
                       </div>
-                      <p className="line-clamp-2 font-display text-sm font-bold text-white drop-shadow">
-                        {item.title}
+                      <p className="mt-2 line-clamp-2 text-sm font-medium text-[#F1F5F9]">
+                        {cleanTitle}
                       </p>
-                      <p className="mt-0.5 truncate text-xs text-[#CBD5E1]">
-                        {item.artist ? `@${item.artist} · ` : ''}
-                        {item.extension.replace('.', '').toUpperCase()} ·{' '}
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => handlePinpointCreator(creator)}
+                      className="mt-1 flex max-w-full items-center gap-1.5 truncate text-xs text-[#38BDF8] hover:underline"
+                    >
+                      <span className="truncate font-medium">{creator.handle}</span>
+                      <span className="text-[#64748B]">·</span>
+                      <span className="font-mono-data text-[#94A3B8]">
                         {formatBytes(item.sizeBytes)}
+                      </span>
+                    </button>
+
+                    {onEditMetadata && (
+                      <button
+                        type="button"
+                        aria-label={`Edit metadata for ${cleanTitle}`}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onEditMetadata(item);
+                        }}
+                        className="absolute top-2 right-2 flex h-8 w-8 items-center justify-center rounded-full bg-black/75 text-[#CBD5E1] opacity-90 backdrop-blur-md transition-opacity hover:bg-[#EC4899] hover:text-white sm:opacity-0 sm:group-hover:opacity-100"
+                      >
+                        <Edit3 size={13} />
+                      </button>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* ========================================================================
+          TAB 2: FEEDS & CHANNELS (SETUP LIKE YOUTUBE VIEW FOR CREATOR SHORTS)
+         ======================================================================== */}
+      {activeTab === 'channels' && (
+        <div className="space-y-6">
+          {!selectedCreator ? (
+            <>
+              {/* Add Creator Feed Form (just like YouTubeView) */}
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  void handleAddFeed(feedQuery, feedPlatform);
+                }}
+                className="flex flex-col gap-2.5 rounded-xl border border-[#1E293B] bg-[#111622] p-3.5 sm:flex-row sm:items-center"
+              >
+                <select
+                  aria-label="Creator Platform"
+                  value={feedPlatform}
+                  onChange={(e) => setFeedPlatform(e.target.value as 'auto' | 'youtube' | 'tiktok')}
+                  className="h-9 rounded-lg border border-[#1E293B] bg-[#0A0D14] px-3 text-xs font-medium text-[#F1F5F9]"
+                >
+                  <option value="auto">Auto (YouTube Shorts / TikTok)</option>
+                  <option value="youtube">YouTube Shorts</option>
+                  <option value="tiktok">TikTok Creator</option>
+                </select>
+                <input
+                  type="text"
+                  value={feedQuery}
+                  onChange={(e) => setFeedQuery(e.target.value)}
+                  placeholder="Add Shorts/TikTok creator feed (@handle, youtube.com/@name/shorts, or tiktok.com/@name)"
+                  className="h-9 min-w-0 flex-1 rounded-lg border border-[#1E293B] bg-[#0A0D14] px-3 text-sm text-[#F1F5F9] placeholder:text-[#94A3B8]/60"
+                />
+                <button
+                  type="submit"
+                  disabled={addingFeed || !feedQuery.trim()}
+                  className="inline-flex h-9 items-center justify-center gap-1.5 rounded-lg bg-[#EC4899] px-4 text-xs font-semibold text-white hover:bg-[#DB2777] disabled:opacity-50 whitespace-nowrap shrink-0"
+                >
+                  <Plus size={14} />
+                  {addingFeed ? 'Adding Feed...' : 'Add Creator Feed'}
+                </button>
+              </form>
+
+              {feedError && (
+                <div className="rounded-xl border border-red-500/30 bg-red-950/25 px-4 py-3 text-xs text-red-200">
+                  {feedError}
+                </div>
+              )}
+
+              {mergedCreators.length === 0 ? (
+                <div className="rounded-2xl border border-[#1E293B] bg-[#111622] p-12 text-center">
+                  <Users size={28} className="mx-auto text-[#EC4899]" />
+                  <h2 className="font-display mt-3 text-lg font-semibold text-[#F1F5F9]">
+                    No Shorts Creator Feeds Added Yet
+                  </h2>
+                  <p className="mx-auto mt-1.5 max-w-lg text-sm text-[#94A3B8]">
+                    Add any YouTube Shorts channel or TikTok creator above using their{' '}
+                    <span className="font-mono-data text-[#CBD5E1]">@handle</span> or profile URL, or
+                    organize downloaded clips into creator subfolders.
+                  </p>
+                </div>
+              ) : (
+                <div className="grid grid-cols-1 gap-5 md:grid-cols-2 xl:grid-cols-3">
+                  {mergedCreators.map((creator) => {
+                    const feed = creator.feed;
+                    const coverBanner = feed?.bannerUrl || creator.localVideos[0]?.thumbUrl || creator.localVideos[0]?.artworkUrl;
+                    const avatar = feed?.avatarUrl || resolveCreatorAvatar({
+                      name: creator.name,
+                      handle: creator.handle,
+                      platform: creator.platform,
+                      youtubeQuery: creator.youtubeQuery,
+                    });
+                    const isYouTube = creator.platform === 'youtube';
+
+                    return (
+                      <div
+                        key={creator.key}
+                        className="group overflow-hidden rounded-2xl border border-[#1E293B] bg-[#111622] transition-colors hover:border-[#EC4899]/60"
+                      >
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSelectedCreatorKey(creator.key);
+                            setCreatorSubTab(creator.localVideos.length > 0 ? 'local' : 'online');
+                          }}
+                          className="block w-full text-left"
+                        >
+                          <div className="relative h-28 w-full overflow-hidden bg-[#07090F]">
+                            {coverBanner ? (
+                              <img
+                                src={coverBanner}
+                                alt={`${creator.name} banner`}
+                                referrerPolicy="no-referrer"
+                                className="h-full w-full object-cover opacity-75 transition-transform duration-300 group-hover:scale-105"
+                              />
+                            ) : (
+                              <div className="h-full w-full bg-gradient-to-r from-[#831843]/40 via-[#111622] to-[#0A0D14]" />
+                            )}
+                            <span
+                              className={`absolute top-2.5 right-2.5 rounded px-2 py-0.5 text-[10px] font-bold ${
+                                isYouTube
+                                  ? 'bg-[#EF4444] text-white'
+                                  : creator.platform === 'tiktok'
+                                    ? 'bg-[#EC4899] text-white'
+                                    : 'bg-[#2563EB] text-white'
+                              }`}
+                            >
+                              {isYouTube ? 'YouTube Shorts' : creator.platform === 'tiktok' ? 'TikTok' : 'Folder Creator'}
+                            </span>
+                          </div>
+
+                          <div className="flex items-start gap-3.5 p-4">
+                            {avatar ? (
+                              <img
+                                src={avatar}
+                                alt={creator.name}
+                                referrerPolicy="no-referrer"
+                                className="-mt-9 relative z-10 h-14 w-14 shrink-0 rounded-full border-2 border-[#111622] bg-[#07090F] object-cover"
+                              />
+                            ) : (
+                              <div className="-mt-9 relative z-10 flex h-14 w-14 shrink-0 items-center justify-center rounded-full border-2 border-[#111622] bg-[#181E2E] font-display text-lg font-bold text-[#EC4899]">
+                                {creator.name.charAt(0).toUpperCase()}
+                              </div>
+                            )}
+                            <div className="min-w-0 flex-1 space-y-1">
+                              <p className="truncate font-display text-base font-bold text-[#F1F5F9]">
+                                {creator.name}
+                              </p>
+                              <p className="font-mono-data truncate text-xs text-[#94A3B8]">
+                                {[
+                                  creator.handle,
+                                  feed?.subscriberText,
+                                  `${creator.localVideos.length} local`,
+                                  feed?.shorts.length ? `${feed.shorts.length} online` : '',
+                                ]
+                                  .filter(Boolean)
+                                  .join(' · ')}
+                              </p>
+                              {feed?.description && (
+                                <p className="line-clamp-2 pt-1 text-xs text-[#94A3B8]/90">
+                                  {feed.description}
+                                </p>
+                              )}
+                            </div>
+                          </div>
+                        </button>
+
+                        <div className="flex items-center justify-between gap-2 border-t border-[#1E293B] px-4 py-2.5">
+                          <div className="flex items-center gap-3">
+                            {feed ? (
+                              <button
+                                type="button"
+                                onClick={async () => {
+                                  setRefreshingFeedId(feed.id);
+                                  await onRefreshCreatorFeed(feed);
+                                  setRefreshingFeedId(null);
+                                }}
+                                className="inline-flex items-center gap-1.5 text-xs text-[#94A3B8] hover:text-white"
+                              >
+                                <RefreshCw
+                                  size={12}
+                                  className={refreshingFeedId === feed.id ? 'animate-spin' : ''}
+                                />
+                                Sync Feed
+                              </button>
+                            ) : (
+                              <button
+                                type="button"
+                                disabled={addingFeed}
+                                onClick={() =>
+                                  void handleAddFeed(
+                                    creator.youtubeQuery || creator.handle,
+                                    creator.platform === 'tiktok' ? 'tiktok' : 'youtube'
+                                  )
+                                }
+                                className="inline-flex items-center gap-1.5 text-xs font-medium text-[#EC4899] hover:underline"
+                              >
+                                <Plus size={12} />
+                                Fetch Live Shorts
+                              </button>
+                            )}
+
+                            {isYouTube && onOpenYouTubeChannel && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  onOpenYouTubeChannel(creator.youtubeQuery || creator.handle)
+                                }
+                                className="inline-flex items-center gap-1 text-xs font-medium text-[#EF4444] hover:underline"
+                              >
+                                <Youtube size={12} />
+                                YouTube Side
+                              </button>
+                            )}
+                          </div>
+
+                          {feed && (
+                            <button
+                              type="button"
+                              onClick={() => onRemoveCreatorFeed(feed.id)}
+                              className="inline-flex items-center gap-1 text-xs text-[#94A3B8] hover:text-red-400"
+                            >
+                              <Trash2 size={12} />
+                              Remove
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </>
+          ) : (
+            /* Selected Creator Detail View */
+            <div className="space-y-6">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <button
+                  type="button"
+                  onClick={() => setSelectedCreatorKey(null)}
+                  className="inline-flex items-center gap-2 text-sm font-medium text-[#94A3B8] hover:text-white"
+                >
+                  <ArrowLeft size={16} />
+                  Back to Feeds &amp; Channels
+                </button>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  {selectedCreator.platform === 'youtube' && onOpenYouTubeChannel && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onOpenYouTubeChannel(selectedCreator.youtubeQuery || selectedCreator.handle)
+                      }
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-[#EF4444] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[#DC2626]"
+                    >
+                      <Youtube size={13} />
+                      Open Channel on YouTube Side
+                    </button>
+                  )}
+
+                  {selectedCreator.feed ? (
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        const f = selectedCreator.feed!;
+                        setRefreshingFeedId(f.id);
+                        await onRefreshCreatorFeed(f);
+                        setRefreshingFeedId(null);
+                      }}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-[#1E293B] bg-[#111622] px-3 py-1.5 text-xs font-medium text-[#F1F5F9] hover:bg-[#161D2D]"
+                    >
+                      <RefreshCw
+                        size={13}
+                        className={refreshingFeedId === selectedCreator.feed.id ? 'animate-spin' : ''}
+                      />
+                      Refresh Feed
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      disabled={addingFeed}
+                      onClick={() =>
+                        void handleAddFeed(
+                          selectedCreator.youtubeQuery || selectedCreator.handle,
+                          selectedCreator.platform === 'tiktok' ? 'tiktok' : 'youtube'
+                        )
+                      }
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-[#EC4899] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[#DB2777]"
+                    >
+                      <Plus size={13} />
+                      Subscribe &amp; Fetch Online Shorts
+                    </button>
+                  )}
+
+                  {selectedCreator.channelUrl && (
+                    <a
+                      href={selectedCreator.channelUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-[#1E293B] bg-[#111622] px-3 py-1.5 text-xs font-medium text-[#F1F5F9] hover:bg-[#161D2D]"
+                    >
+                      <ExternalLink size={13} />
+                      Profile
+                    </a>
+                  )}
+                </div>
+              </div>
+
+              <section className="overflow-hidden rounded-2xl border border-[#1E293B] bg-[#111622]">
+                <div className="h-36 w-full overflow-hidden bg-[#07090F] md:h-44">
+                  {selectedCreator.feed?.bannerUrl ? (
+                    <img
+                      src={selectedCreator.feed.bannerUrl}
+                      alt={selectedCreator.name}
+                      referrerPolicy="no-referrer"
+                      className="h-full w-full object-cover"
+                    />
+                  ) : (
+                    <div className="h-full w-full bg-gradient-to-r from-[#831843]/40 via-[#111622] to-[#0A0D14]" />
+                  )}
+                </div>
+
+                <div className="flex flex-col gap-4 p-6 sm:flex-row sm:items-center sm:justify-between">
+                  <div className="flex items-center gap-4">
+                    {selectedCreator.feed?.avatarUrl ? (
+                      <img
+                        src={selectedCreator.feed.avatarUrl}
+                        alt={selectedCreator.name}
+                        referrerPolicy="no-referrer"
+                        className="h-20 w-20 shrink-0 rounded-full border-2 border-[#1E293B] object-cover"
+                      />
+                    ) : (
+                      <div className="flex h-20 w-20 shrink-0 items-center justify-center rounded-full border-2 border-[#1E293B] bg-[#181E2E] font-display text-2xl font-bold text-[#EC4899]">
+                        {selectedCreator.name.charAt(0).toUpperCase()}
+                      </div>
+                    )}
+                    <div className="space-y-1">
+                      <h2 className="font-display text-2xl font-bold text-white">
+                        {selectedCreator.name}
+                      </h2>
+                      <p className="font-mono-data text-xs text-[#94A3B8]">
+                        {[
+                          selectedCreator.handle,
+                          selectedCreator.feed?.subscriberText,
+                          `${selectedCreator.localVideos.length} saved locally`,
+                          `${selectedCreator.feed?.shorts.length || 0} online shorts`,
+                        ]
+                          .filter(Boolean)
+                          .join(' · ')}
                       </p>
-                    </div>
-
-                    {/* Right Action Rail (Thumb-Friendly Hitboxes >= 44px) */}
-                    <div className="absolute right-2.5 bottom-4 flex flex-col items-center gap-2.5">
-                      {!isImage && (
-                        <button
-                          type="button"
-                          onClick={() => setMuted((m) => !m)}
-                          aria-label={muted ? 'Unmute' : 'Mute'}
-                          className="flex h-11 w-11 items-center justify-center rounded-full border border-white/15 bg-black/60 text-white backdrop-blur-md hover:bg-black/80"
-                        >
-                          {muted ? <VolumeX size={18} /> : <Volume2 size={18} />}
-                        </button>
-                      )}
-
-                      <button
-                        type="button"
-                        disabled={idx === 0}
-                        onClick={() => scrollToSlide(idx - 1)}
-                        aria-label="Previous Short"
-                        className="flex h-11 w-11 items-center justify-center rounded-full border border-white/15 bg-black/60 text-white backdrop-blur-md hover:bg-black/80 disabled:opacity-35"
-                      >
-                        <ArrowUp size={18} />
-                      </button>
-
-                      <button
-                        type="button"
-                        disabled={idx >= filteredItems.length - 1}
-                        onClick={() => scrollToSlide(idx + 1)}
-                        aria-label="Next Short"
-                        className="flex h-11 w-11 items-center justify-center rounded-full border border-white/15 bg-black/60 text-white backdrop-blur-md hover:bg-black/80 disabled:opacity-35"
-                      >
-                        <ArrowDown size={18} />
-                      </button>
-
-                      {!isImage && onOpenTheater && (
-                        <button
-                          type="button"
-                          onClick={() => onOpenTheater(item)}
-                          aria-label="Open Full Player"
-                          title="Full Theater Player"
-                          className="flex h-11 w-11 items-center justify-center rounded-full border border-white/15 bg-black/60 text-white backdrop-blur-md hover:bg-black/80"
-                        >
-                          <Maximize2 size={17} />
-                        </button>
-                      )}
-
-                      <button
-                        type="button"
-                        onClick={() => (isImage ? setLightboxImage(item) : onOpenDetail(item))}
-                        aria-label="Details"
-                        title="Media Details"
-                        className="flex h-11 w-11 items-center justify-center rounded-full border border-white/15 bg-black/60 text-white backdrop-blur-md hover:bg-black/80"
-                      >
-                        <Info size={17} />
-                      </button>
-
-                      <button
-                        type="button"
-                        onClick={() => void handleInspectSpecs(item)}
-                        aria-label="Video Specs and EXIF Inspector"
-                        title="Inspect EXIF / Codec Specs"
-                        className="flex h-11 w-11 items-center justify-center rounded-full border border-white/15 bg-black/60 text-white backdrop-blur-md hover:bg-[#EC4899]"
-                      >
-                        <Activity size={17} />
-                      </button>
-
-                      {onEditMetadata && (
-                        <button
-                          type="button"
-                          onClick={() => onEditMetadata(item)}
-                          aria-label={`Edit metadata for ${item.title}`}
-                          title="Edit Metadata"
-                          className="flex h-11 w-11 items-center justify-center rounded-full border border-white/15 bg-black/60 text-white backdrop-blur-md hover:bg-[#EC4899]"
-                        >
-                          <Edit3 size={17} />
-                        </button>
-                      )}
-
-                      {(item.downloadUrl || (!item.isLocal && item.streamUrl)) && (
-                        <a
-                          href={item.downloadUrl || item.streamUrl}
-                          download={item.filename}
-                          aria-label={`Download ${item.title}`}
-                          title="Download"
-                          className="flex h-11 w-11 items-center justify-center rounded-full border border-white/15 bg-black/60 text-white backdrop-blur-md hover:bg-black/80"
-                        >
-                          <Download size={17} />
-                        </a>
+                      {selectedCreator.feed?.description && (
+                        <p className="line-clamp-2 max-w-2xl text-xs text-[#CBD5E1]">
+                          {selectedCreator.feed.description}
+                        </p>
                       )}
                     </div>
                   </div>
                 </div>
-              );
-            })}
-          </div>
-        </div>
-      ) : (
-        /* Gallery 9:16 Grid */
-        <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5">
-          {filteredItems.map((item, idx) => {
-            const isImage = item.mediaType === 'image';
-            return (
-              <div key={item.id} className="group relative text-left">
-                <button
-                  type="button"
-                  onClick={() => {
-                    if (isImage) {
-                      setLightboxImage(item);
-                    } else {
-                      setViewMode('feed');
-                      window.setTimeout(() => scrollToSlide(idx), 60);
-                    }
-                  }}
-                  className="w-full text-left"
-                >
-                  <div className="relative aspect-[9/16] overflow-hidden rounded-xl border border-[#1E293B] bg-[#111622]">
-                    {isImage ? (
-                      <img
-                        src={item.artworkUrl || item.streamUrl}
-                        alt={item.title}
-                        referrerPolicy="no-referrer"
-                        className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-105"
-                      />
-                    ) : item.artworkUrl ? (
-                      <img
-                        src={item.artworkUrl}
-                        alt={item.title}
-                        referrerPolicy="no-referrer"
-                        className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-105"
-                      />
-                    ) : (
-                      <div className="flex h-full w-full flex-col items-center justify-center gap-2 bg-gradient-to-br from-[#1E293B]/60 to-[#07090F] text-[#94A3B8]">
-                        <Film size={28} />
-                        <span className="font-mono-data text-[10px]">9:16 CLIP</span>
-                      </div>
-                    )}
 
-                    <span className="absolute top-2 left-2 inline-flex items-center gap-1 rounded bg-black/75 px-1.5 py-0.5 text-[10px] font-semibold text-white backdrop-blur-sm">
-                      {isImage ? <ImageIcon size={10} /> : <Play size={10} fill="currentColor" />}
-                      {getBadgeLabel(item)}
-                    </span>
-                  </div>
-                  <p className="mt-2 truncate text-sm font-medium text-[#F1F5F9]">{item.title}</p>
-                  <p className="font-mono-data truncate text-xs text-[#94A3B8]">
-                    {item.extension.replace('.', '').toUpperCase()} · {formatBytes(item.sizeBytes)}
-                  </p>
-                </button>
-
-                {onEditMetadata && (
+                <div className="flex gap-1 border-t border-[#1E293B] px-6 py-2">
                   <button
                     type="button"
-                    aria-label={`Edit metadata for ${item.title}`}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      onEditMetadata(item);
-                    }}
-                    className="absolute top-2 right-2 flex h-8 w-8 items-center justify-center rounded-full bg-black/75 text-[#CBD5E1] opacity-90 backdrop-blur-md transition-opacity hover:bg-[#EC4899] hover:text-white sm:opacity-0 sm:group-hover:opacity-100"
+                    onClick={() => setCreatorSubTab('local')}
+                    className={`rounded-md px-3 py-1.5 text-xs font-medium whitespace-nowrap ${
+                      creatorSubTab === 'local'
+                        ? 'bg-[#EC4899] text-white'
+                        : 'text-[#94A3B8] hover:text-white'
+                    }`}
                   >
-                    <Edit3 size={13} />
+                    Saved Shorts ({selectedCreator.localVideos.length})
                   </button>
-                )}
-              </div>
-            );
-          })}
+                  <button
+                    type="button"
+                    onClick={() => setCreatorSubTab('online')}
+                    className={`rounded-md px-3 py-1.5 text-xs font-medium whitespace-nowrap ${
+                      creatorSubTab === 'online'
+                        ? 'bg-[#EC4899] text-white'
+                        : 'text-[#94A3B8] hover:text-white'
+                    }`}
+                  >
+                    Latest Online Shorts ({selectedCreator.feed?.shorts.length || 0})
+                  </button>
+                </div>
+              </section>
+
+              {creatorSubTab === 'local' ? (
+                selectedCreator.localVideos.length === 0 ? (
+                  <div className="rounded-xl border border-[#1E293B] bg-[#111622] p-10 text-center text-sm text-[#94A3B8]">
+                    No local Shorts saved for {selectedCreator.handle} yet. Grab clips from the
+                    Latest Online Shorts tab.
+                  </div>
+                ) : (
+                  <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5">
+                    {selectedCreator.localVideos.map((item) => {
+                      const cleanTitle = getCleanMediaTitle(item);
+                      const thumbSrc = item.thumbUrl || item.artworkUrl;
+                      return (
+                        <button
+                          key={item.id}
+                          type="button"
+                          onClick={() => {
+                            setCreatorFilterKey(selectedCreator.key);
+                            setActiveTab('shorts');
+                            setShortsLayout('feed');
+                            setActiveIndex(0);
+                          }}
+                          className="group text-left"
+                        >
+                          <div className="relative aspect-[9/16] overflow-hidden rounded-xl border border-[#1E293B] bg-[#111622]">
+                            {thumbSrc ? (
+                              <img
+                                src={thumbSrc}
+                                alt={cleanTitle}
+                                loading="lazy"
+                                className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-105"
+                              />
+                            ) : (
+                              <div className="flex h-full w-full flex-col items-center justify-center gap-2 text-[#94A3B8]">
+                                <Film size={24} />
+                              </div>
+                            )}
+                          </div>
+                          <p className="mt-2 line-clamp-2 text-xs font-medium text-[#F1F5F9]">
+                            {cleanTitle}
+                          </p>
+                          <p className="font-mono-data text-[11px] text-[#94A3B8]">
+                            {formatBytes(item.sizeBytes)}
+                          </p>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )
+              ) : !selectedCreator.feed || selectedCreator.feed.shorts.length === 0 ? (
+                <div className="rounded-xl border border-[#1E293B] bg-[#111622] p-10 text-center text-sm text-[#94A3B8]">
+                  No online Shorts found for this feed yet. Click Subscribe / Refresh Feed above.
+                </div>
+              ) : (
+                <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5">
+                  {selectedCreator.feed.shorts.map((v) => (
+                    <div
+                      key={v.videoId}
+                      className="group flex flex-col justify-between overflow-hidden rounded-xl border border-[#1E293B] bg-[#111622]"
+                    >
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setActiveOnlineShort({
+                            video: v,
+                            creatorName: selectedCreator.name,
+                            creatorHandle: selectedCreator.handle,
+                          })
+                        }
+                        className="text-left"
+                      >
+                        <div className="relative aspect-[9/16] overflow-hidden bg-black">
+                          <img
+                            src={v.thumbnailUrl}
+                            alt={v.title}
+                            referrerPolicy="no-referrer"
+                            loading="lazy"
+                            className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-105"
+                          />
+                          <div className="absolute inset-0 flex items-center justify-center bg-black/0 transition-colors group-hover:bg-black/40">
+                            <div className="flex h-11 w-11 items-center justify-center rounded-full bg-[#EC4899] text-white opacity-0 shadow-xl transition-opacity group-hover:opacity-100">
+                              <Play size={17} fill="currentColor" />
+                            </div>
+                          </div>
+                        </div>
+                        <div className="p-2.5">
+                          <p className="line-clamp-2 text-xs font-semibold text-[#F1F5F9]">
+                            {v.title}
+                          </p>
+                          {v.viewsText && (
+                            <p className="font-mono-data mt-0.5 truncate text-[10px] text-[#94A3B8]">
+                              {v.viewsText}
+                            </p>
+                          )}
+                        </div>
+                      </button>
+
+                      <div className="flex items-center justify-between border-t border-[#1E293B] px-2.5 py-2">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setActiveOnlineShort({
+                              video: v,
+                              creatorName: selectedCreator.name,
+                              creatorHandle: selectedCreator.handle,
+                            })
+                          }
+                          className="text-[11px] font-medium text-[#F1F5F9] hover:text-white"
+                        >
+                          Watch
+                        </button>
+                        {onQueueRemoteGrab && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setGrabbedMap((prev) => ({ ...prev, [v.videoId]: true }));
+                              onQueueRemoteGrab(v.url, v.title);
+                            }}
+                            className={`inline-flex items-center gap-1 text-[11px] font-medium ${
+                              grabbedMap[v.videoId]
+                                ? 'text-emerald-400'
+                                : 'text-[#38BDF8] hover:text-white'
+                            }`}
+                          >
+                            {grabbedMap[v.videoId] ? (
+                              <>
+                                <Check size={11} /> Sent
+                              </>
+                            ) : (
+                              <>
+                                <DownloadCloud size={11} /> Grab
+                              </>
+                            )}
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
         </div>
       )}
 
-      {/* Full Photo & Media Gallery Lightbox (Zoom, Slideshow, Prev/Next) */}
+      {/* ========================================================================
+          TAB 3: GALLERY PHOTOS (IMAGES ONLY — SEPARATED FROM SHORTS VIDEOS)
+         ======================================================================== */}
+      {activeTab === 'photos' && (
+        filteredPhotos.length === 0 ? (
+          <div className="flex flex-col items-center justify-center rounded-2xl border border-[#1E293B] bg-[#111622] px-6 py-16 text-center">
+            <div className="flex h-12 w-12 items-center justify-center rounded-xl bg-[#EC4899]/15 text-[#EC4899]">
+              <ImageIcon size={24} />
+            </div>
+            <h2 className="font-display mt-4 text-lg font-semibold text-[#F1F5F9]">
+              {galleryPhotos.length > 0 ? 'No photos match this filter' : 'No Gallery Photos Found'}
+            </h2>
+            <p className="mt-2 max-w-lg text-sm text-[#94A3B8]">
+              Gallery Photos (.jpg, .png, .webp, .heic) live here separately from vertical Shorts
+              videos. Set your Gallery folder in Settings to browse photos with Zoom &amp; EXIF
+              specs.
+            </p>
+            <button
+              type="button"
+              onClick={onGoToSettings}
+              className="mt-5 inline-flex items-center gap-2 rounded-lg bg-[#EC4899] px-4 py-2 text-xs font-semibold text-white hover:bg-[#DB2777]"
+            >
+              <Settings size={15} />
+              Set Gallery Folder
+            </button>
+          </div>
+        ) : (
+          <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5">
+            {filteredPhotos.map((item) => {
+              const cleanTitle = getCleanMediaTitle(item);
+              return (
+                <div key={item.id} className="group relative text-left">
+                  <button
+                    type="button"
+                    onClick={() => setLightboxImage(item)}
+                    className="w-full text-left"
+                  >
+                    <div className="relative aspect-[4/5] overflow-hidden rounded-xl border border-[#1E293B] bg-[#111622]">
+                      <img
+                        src={item.artworkUrl || item.streamUrl}
+                        alt={cleanTitle}
+                        loading="lazy"
+                        referrerPolicy="no-referrer"
+                        className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-105"
+                      />
+                    </div>
+                    <p className="mt-2 truncate text-sm font-medium text-[#F1F5F9]">{cleanTitle}</p>
+                    <p className="font-mono-data truncate text-xs text-[#94A3B8]">
+                      {item.extension.replace('.', '').toUpperCase()} · {formatBytes(item.sizeBytes)}
+                    </p>
+                  </button>
+                  <button
+                    type="button"
+                    aria-label={`Inspect EXIF specs for ${cleanTitle}`}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      void handleInspectSpecs(item);
+                    }}
+                    className="absolute top-2 right-2 flex h-8 w-8 items-center justify-center rounded-full bg-black/75 text-[#CBD5E1] opacity-90 backdrop-blur-md transition-opacity hover:bg-[#EC4899] hover:text-white sm:opacity-0 sm:group-hover:opacity-100"
+                  >
+                    <Activity size={13} />
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+        )
+      )}
+
+      {/* Online Short Preview Modal (for Feeds & Channels) */}
+      {activeOnlineShort && (
+        <div
+          className="fixed inset-0 z-50 flex flex-col bg-[#05070B]/95 backdrop-blur-md"
+          role="dialog"
+          aria-modal="true"
+          aria-label={activeOnlineShort.video.title}
+        >
+          <div className="flex items-center justify-between gap-4 border-b border-[#1E293B] px-5 py-3">
+            <div className="min-w-0">
+              <p className="truncate font-display text-base font-semibold text-white">
+                {activeOnlineShort.video.title}
+              </p>
+              <p className="truncate text-xs text-[#94A3B8]">
+                {activeOnlineShort.creatorName} ({activeOnlineShort.creatorHandle})
+              </p>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              {onQueueRemoteGrab && (
+                <button
+                  type="button"
+                  onClick={() => onQueueRemoteGrab(activeOnlineShort.video.url, activeOnlineShort.video.title)}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-[#2563EB] px-3.5 py-1.5 text-xs font-medium text-white hover:bg-[#1D4ED8]"
+                >
+                  <DownloadCloud size={14} />
+                  Grab Short to Gallery
+                </button>
+              )}
+              <a
+                href={activeOnlineShort.video.url}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1.5 rounded-lg border border-[#1E293B] bg-[#111622] px-3 py-1.5 text-xs font-medium text-[#F1F5F9]"
+              >
+                <ExternalLink size={13} />
+                Open Link
+              </a>
+              <button
+                type="button"
+                onClick={() => setActiveOnlineShort(null)}
+                className="rounded-lg border border-[#1E293B] bg-[#111622] px-3 py-1.5 text-xs font-medium text-[#94A3B8] hover:text-white"
+              >
+                Close
+              </button>
+            </div>
+          </div>
+
+          <div className="flex flex-1 items-center justify-center bg-black p-4">
+            <iframe
+              src={`https://www.youtube-nocookie.com/embed/${activeOnlineShort.video.videoId}?autoplay=1&rel=0`}
+              title={activeOnlineShort.video.title}
+              allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; fullscreen"
+              allowFullScreen
+              className="aspect-[9/16] h-full max-h-[82vh] w-auto rounded-xl border border-[#1E293B]"
+            />
+          </div>
+        </div>
+      )}
+
+      {/* Full Photo Gallery Lightbox (Zoom, Slideshow, Prev/Next) */}
       {lightboxImage && (() => {
-        const imageItems = filteredItems.filter((i) => i.mediaType === 'image');
-        const currentIdx = imageItems.findIndex((i) => i.id === lightboxImage.id);
+        const currentIdx = filteredPhotos.findIndex((i) => i.id === lightboxImage.id);
         const goRelative = (delta: 1 | -1) => {
-          if (imageItems.length <= 1 || currentIdx < 0) return;
-          const next = imageItems[(currentIdx + delta + imageItems.length) % imageItems.length];
+          if (filteredPhotos.length <= 1 || currentIdx < 0) return;
+          const next = filteredPhotos[(currentIdx + delta + filteredPhotos.length) % filteredPhotos.length];
           setLightboxImage(next);
           setLightboxZoom(1);
         };
@@ -699,9 +1630,9 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
             <div className="mb-3 flex w-full max-w-5xl flex-wrap items-center justify-between gap-4">
               <div className="min-w-0">
                 <p className="truncate font-display text-base font-bold text-white">
-                  {lightboxImage.title}
-                  {imageItems.length > 1 && currentIdx >= 0
-                    ? ` (${currentIdx + 1}/${imageItems.length})`
+                  {getCleanMediaTitle(lightboxImage)}
+                  {filteredPhotos.length > 1 && currentIdx >= 0
+                    ? ` (${currentIdx + 1}/${filteredPhotos.length})`
                     : ''}
                 </p>
                 <p className="font-mono-data truncate text-xs text-[#94A3B8]">
@@ -727,7 +1658,7 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
                 >
                   <ZoomIn size={14} />
                 </button>
-                {imageItems.length > 1 && (
+                {filteredPhotos.length > 1 && (
                   <button
                     type="button"
                     onClick={() => setSlideshowActive((s) => !s)}
@@ -771,7 +1702,7 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
             </div>
 
             <div className="relative flex w-full max-w-5xl flex-1 items-center justify-center overflow-auto">
-              {imageItems.length > 1 && (
+              {filteredPhotos.length > 1 && (
                 <button
                   type="button"
                   onClick={() => goRelative(-1)}
@@ -788,7 +1719,7 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
                 style={{ transform: `scale(${lightboxZoom})` }}
                 className="max-h-[80vh] max-w-full cursor-zoom-in rounded-xl border border-[#1E293B] object-contain shadow-2xl transition-transform duration-200"
               />
-              {imageItems.length > 1 && (
+              {filteredPhotos.length > 1 && (
                 <button
                   type="button"
                   onClick={() => goRelative(1)}
@@ -817,7 +1748,7 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
                   EXIF &amp; Codec Inspector
                 </p>
                 <p className="truncate font-display text-base font-bold text-white">
-                  {inspectSpecsItem.title}
+                  {getCleanMediaTitle(inspectSpecsItem)}
                 </p>
               </div>
               <button
@@ -830,14 +1761,17 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
             </div>
 
             {inspectLoading ? (
-              <p className="py-6 text-center text-xs text-[#94A3B8]">Reading media container streams...</p>
+              <p className="py-6 text-center text-xs text-[#94A3B8]">
+                Reading media container streams...
+              </p>
             ) : (() => {
               const sp = specsMap[inspectSpecsItem.id];
               if (!sp) {
                 return (
                   <p className="rounded-xl border border-[#1E293B] bg-[#111622] p-4 text-xs text-[#94A3B8]">
                     Deep ffprobe inspection is available for server library files. Basic info:{' '}
-                    {inspectSpecsItem.extension.toUpperCase()} · {formatBytes(inspectSpecsItem.sizeBytes)}.
+                    {inspectSpecsItem.extension.toUpperCase()} ·{' '}
+                    {formatBytes(inspectSpecsItem.sizeBytes)}.
                   </p>
                 );
               }
@@ -864,14 +1798,18 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
                   <div className="rounded-xl border border-[#1E293B] bg-[#111622] p-3">
                     <p className="text-[10px] uppercase text-[#64748B]">Frame Rate / Bitrate</p>
                     <p className="font-mono-data mt-0.5 text-sm font-semibold text-white">
-                      {sp.fps ? `${sp.fps} fps` : 'Still'} · {sp.bitrateKbps ? `${sp.bitrateKbps} kbps` : '—'}
+                      {sp.fps ? `${sp.fps} fps` : 'Still'} ·{' '}
+                      {sp.bitrateKbps ? `${sp.bitrateKbps} kbps` : '—'}
                     </p>
                   </div>
                   <div className="col-span-2 rounded-xl border border-[#1E293B] bg-[#111622] p-3">
-                    <p className="text-[10px] uppercase text-[#64748B]">Size &amp; Captured / Modified</p>
+                    <p className="text-[10px] uppercase text-[#64748B]">
+                      Size &amp; Captured / Modified
+                    </p>
                     <p className="font-mono-data mt-0.5 text-xs text-[#E2E8F0]">
                       {formatBytes(sp.sizeBytes)}
-                      {sp.durationSec ? ` · ${Math.round(sp.durationSec)}s` : ''} · {new Date(sp.modifiedAt).toLocaleString()}
+                      {sp.durationSec ? ` · ${Math.round(sp.durationSec)}s` : ''} ·{' '}
+                      {new Date(sp.modifiedAt).toLocaleString()}
                     </p>
                   </div>
                 </div>

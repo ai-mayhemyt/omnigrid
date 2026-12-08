@@ -6,6 +6,7 @@ import {
   BookOpen,
   Check,
   CheckCircle2,
+  Clock,
   Copy,
   Film,
   Folder,
@@ -33,6 +34,7 @@ import {
   Youtube,
 } from 'lucide-react';
 import {
+  AutoWatchConfig,
   BridgeSettings,
   BridgeVerifyResponse,
   HistoryImportResult,
@@ -44,7 +46,12 @@ import {
   UiDensityPreset,
   WebhookConfig,
 } from '../types/omnigrid';
-import { browseServerDirectory } from '../services/bridge';
+import {
+  browseServerDirectory,
+  fetchAutoWatchConfig,
+  saveAutoWatchConfig,
+  triggerAutoWatchRun,
+} from '../services/bridge';
 import { fetchWebhookConfig, saveWebhookConfig, testWebhookConfig } from '../services/bridge-pro';
 import { fetchScrobbleConfig, importWatchHistory, saveScrobbleConfig } from '../services/bridge-mega';
 import { PWAInstallButton } from './PWAInstallButton';
@@ -93,6 +100,8 @@ interface SettingsViewProps {
   onToggleHoverPreviews?: (enabled: boolean) => void;
   onScreensaverMinutesChange?: (minutes: number) => void;
   onWatchHistoryImported?: () => void;
+  onAutoWatchUpdated?: (cfg: AutoWatchConfig) => void;
+  onRescanNow?: () => Promise<void>;
 }
 
 type DirectoryFieldKey =
@@ -270,10 +279,14 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   onToggleHoverPreviews,
   onScreensaverMinutesChange,
   onWatchHistoryImported,
+  onAutoWatchUpdated,
+  onRescanNow,
 }) => {
   const [draft, setDraft] = useState<BridgeSettings>(settings);
   const [serverDraft, setServerDraft] = useState<ServerDirectoryConfig>(serverConfig);
   const [copiedCmd, setCopiedCmd] = useState<string | null>(null);
+  const [autoWatch, setAutoWatch] = useState<AutoWatchConfig | null>(null);
+  const [autoWatchRunning, setAutoWatchRunning] = useState(false);
 
   // Server Folder Browser Modal state
   const [browsingTarget, setBrowsingTarget] = useState<{
@@ -292,6 +305,36 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   useEffect(() => {
     setServerDraft(serverConfig);
   }, [serverConfig]);
+
+  useEffect(() => {
+    fetchAutoWatchConfig()
+      .then((cfg) => setAutoWatch(cfg))
+      .catch(() => {});
+  }, []);
+
+  const handleUpdateAutoWatch = async (patch: Partial<AutoWatchConfig>) => {
+    try {
+      const next = await saveAutoWatchConfig(patch);
+      setAutoWatch(next);
+      onAutoWatchUpdated?.(next);
+    } catch {
+      // ignore transient error
+    }
+  };
+
+  const handleTriggerAutoWatchNow = async () => {
+    setAutoWatchRunning(true);
+    try {
+      const res = await triggerAutoWatchRun();
+      setAutoWatch(res.config);
+      onAutoWatchUpdated?.(res.config);
+      if (onRescanNow) await onRescanNow();
+    } catch {
+      // ignore transient error
+    } finally {
+      setAutoWatchRunning(false);
+    }
+  };
 
   const updateFolderList = (
     key: DirectoryFieldKey,
@@ -566,6 +609,60 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           <div className="flex items-center gap-2 rounded-lg border border-emerald-500/30 bg-emerald-950/20 px-4 py-2.5 text-xs text-emerald-300">
             <CheckCircle2 size={15} className="shrink-0" />
             <span>{serverSaveMessage}</span>
+          </div>
+        )}
+
+        {/* Automatic 15-20 Minute Background Rescan Control */}
+        {autoWatch && (
+          <div className="flex flex-col gap-3 rounded-lg border border-[#1E293B] bg-[#0A0D14]/80 p-3.5 sm:flex-row sm:items-center sm:justify-between">
+            <div className="space-y-1">
+              <div className="flex flex-wrap items-center gap-2 text-xs font-semibold text-[#F1F5F9]">
+                <Clock size={14} className="text-[#38BDF8]" />
+                <span>Automatic Background Rescan</span>
+                <span className="font-mono-data text-[11px] font-normal text-emerald-400">
+                  {autoWatch.enabled ? `Every ${autoWatch.intervalMinutes}m` : 'Paused'}
+                </span>
+              </div>
+              <p className="text-[11px] text-[#94A3B8]">
+                {autoWatch.lastSummary
+                  ? `Last scan: ${autoWatch.lastSummary}`
+                  : 'Automatically rescans all library folders, refreshes Jellyfin metadata & posters, and syncs live feeds.'}
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <label className="inline-flex items-center gap-1.5 rounded-lg border border-[#1E293B] bg-[#111622] px-2.5 py-1.5 text-xs text-[#F1F5F9]">
+                <input
+                  type="checkbox"
+                  checked={autoWatch.enabled}
+                  onChange={(e) => handleUpdateAutoWatch({ enabled: e.target.checked })}
+                  className="h-3.5 w-3.5 accent-[#2563EB]"
+                />
+                Auto-Rescan
+              </label>
+              <select
+                aria-label="Auto Rescan Interval"
+                value={autoWatch.intervalMinutes}
+                onChange={(e) =>
+                  handleUpdateAutoWatch({ intervalMinutes: Number(e.target.value) || 15 })
+                }
+                className="h-8 rounded-lg border border-[#1E293B] bg-[#111622] px-2 font-mono-data text-xs text-[#F1F5F9]"
+              >
+                <option value={15}>Every 15m (Default)</option>
+                <option value={18}>Every 18m</option>
+                <option value={20}>Every 20m</option>
+                <option value={30}>Every 30m</option>
+                <option value={5}>Every 5m</option>
+              </select>
+              <button
+                type="button"
+                disabled={autoWatchRunning}
+                onClick={handleTriggerAutoWatchNow}
+                className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[#1E293B] bg-[#111622] px-3 text-xs font-medium text-[#38BDF8] hover:border-[#38BDF8] disabled:opacity-50 whitespace-nowrap"
+              >
+                <RefreshCw size={12} className={autoWatchRunning ? 'animate-spin' : ''} />
+                {autoWatchRunning ? 'Rescanning...' : 'Rescan Now'}
+              </button>
+            </div>
           </div>
         )}
 

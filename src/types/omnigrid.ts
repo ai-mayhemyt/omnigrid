@@ -81,10 +81,20 @@ export interface MediaItem {
   lyricsUrl?: string;
   chaptersUrl?: string;
   pagesUrl?: string;
-  // Vertical / Gallery extensions
+  // Clean TV & Thumbnail extensions
+  seriesName?: string;
+  seasonNumber?: number;
+  episodeNumber?: number;
+  episodeTitle?: string;
+  thumbUrl?: string;
+  // Vertical / Gallery & Creator extensions
   isShort?: boolean;
   mediaType?: 'video' | 'image';
   aspectRatio?: number;
+  creatorHandle?: string;
+  creatorChannelId?: string;
+  creatorUrl?: string;
+  creatorPlatform?: string;
   // Local file support
   isLocal?: boolean;
   localFile?: File;
@@ -541,6 +551,7 @@ export interface AutoWatchConfig {
   enabled: boolean;
   intervalMinutes: number;
   autoOrganizeShorts: boolean;
+  explicitlyDisabled?: boolean;
   lastRunAt: number | null;
   lastSummary: string;
 }
@@ -1108,6 +1119,27 @@ export interface UpdateCheckReport {
   error?: string;
 }
 
+export interface ShortsFeedVideo {
+  videoId: string;
+  title: string;
+  publishedAt?: string;
+  thumbnailUrl: string;
+  url: string;
+  viewsText?: string;
+  platform: 'youtube' | 'tiktok' | 'instagram' | string;
+}
 
-
-
+export interface ShortsCreatorFeed {
+  id: string;
+  platform: 'youtube' | 'tiktok' | 'instagram' | string;
+  channelId?: string;
+  handle: string;
+  title: string;
+  url: string;
+  avatarUrl?: string;
+  bannerUrl?: string;
+  subscriberText?: string;
+  description?: string;
+  shorts: ShortsFeedVideo[];
+  updatedAt: string;
+}

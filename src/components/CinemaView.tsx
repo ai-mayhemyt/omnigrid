@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
+  ArrowLeft,
   Edit3,
   Film,
   FolderOpen,
@@ -9,13 +10,18 @@ import {
   Search,
   Settings,
   Sparkles,
+  Tv,
 } from 'lucide-react';
 import { MediaItem, PlaybackProgress } from '../types/omnigrid';
 import {
   formatBytes,
   formatDuration,
+  getCleanMediaTitle,
   groupCinemaByFolder,
+  groupTvShowsBySeries,
   isYouTubeItem,
+  parseTvEpisodeInfo,
+  TvSeriesGroup,
 } from '../utils/format';
 import { MediaArtwork } from './MediaArtwork';
 import { StreamingRail } from './StreamingRail';
@@ -52,21 +58,45 @@ export const CinemaView: React.FC<CinemaViewProps> = ({
   const [activeTab, setActiveTab] = useState<'library' | 'suggestions'>('library');
   const [viewMode, setViewMode] = useState<'rails' | 'grid'>(mode === 'movies' ? 'grid' : 'rails');
   const [thumbLayout, setThumbLayout] = useState<'poster' | 'landscape'>(
-    mode === 'movies' ? 'poster' : 'landscape'
+    mode === 'movies' ? 'poster' : mode === 'tv' ? 'poster' : 'landscape'
   );
+  const [selectedSeriesKey, setSelectedSeriesKey] = useState<string | null>(null);
+  const [selectedSeasonNum, setSelectedSeasonNum] = useState<number | null>(null);
   const [logoFailed, setLogoFailed] = useState(false);
 
   const filteredItems = useMemo(() => {
     const q = search.trim().toLowerCase();
     if (!q) return items;
-    return items.filter(
-      (i) =>
+    return items.filter((i) => {
+      const clean = getCleanMediaTitle(i).toLowerCase();
+      const series = mode === 'tv' ? parseTvEpisodeInfo(i).seriesName.toLowerCase() : '';
+      return (
+        clean.includes(q) ||
+        series.includes(q) ||
         i.title.toLowerCase().includes(q) ||
         i.relativePath.toLowerCase().includes(q) ||
         i.filename.toLowerCase().includes(q) ||
         (i.genres || []).some((g) => g.toLowerCase().includes(q))
-    );
-  }, [items, search]);
+      );
+    });
+  }, [items, search, mode]);
+
+  const tvSeriesGroups = useMemo(
+    () => (mode === 'tv' ? groupTvShowsBySeries(filteredItems) : []),
+    [mode, filteredItems]
+  );
+
+  const activeSeries: TvSeriesGroup | null = useMemo(() => {
+    if (mode !== 'tv' || !selectedSeriesKey) return null;
+    return tvSeriesGroups.find((s) => s.key === selectedSeriesKey) || null;
+  }, [mode, selectedSeriesKey, tvSeriesGroups]);
+
+  useEffect(() => {
+    if (activeSeries && activeSeries.seasons.length > 0) {
+      const hasSeason = activeSeries.seasons.some((s) => s.seasonNumber === selectedSeasonNum);
+      if (!hasSeason) setSelectedSeasonNum(activeSeries.seasons[0].seasonNumber);
+    }
+  }, [activeSeries, selectedSeasonNum]);
 
   const folderGroups = useMemo(() => groupCinemaByFolder(filteredItems), [filteredItems]);
   const spotlightItem =
@@ -147,9 +177,17 @@ export const CinemaView: React.FC<CinemaViewProps> = ({
     const isYt = isYouTubeItem(item);
     const useLandscape = forceLandscape || isYt || thumbLayout === 'landscape';
     const aspectClass = useLandscape ? 'aspect-video' : 'aspect-[2/3]';
-    const cardImage = useLandscape ? item.backdropUrl || item.artworkUrl : item.artworkUrl;
+    const cardImage = useLandscape
+      ? item.thumbUrl || item.backdropUrl || item.artworkUrl
+      : item.artworkUrl || item.thumbUrl;
+    const displayTitle = getCleanMediaTitle(item);
+    const tvSub = mode === 'tv' ? parseTvEpisodeInfo(item).seriesName : null;
 
-    const showHoverTeaser = hoverPreviews && hoveredId === item.id && !item.isLocal && item.streamUrl.startsWith('/api/server/');
+    const showHoverTeaser =
+      hoverPreviews &&
+      hoveredId === item.id &&
+      !item.isLocal &&
+      item.streamUrl.startsWith('/api/server/');
 
     return (
       <div
@@ -166,7 +204,7 @@ export const CinemaView: React.FC<CinemaViewProps> = ({
           <div className="relative overflow-hidden rounded-xl border border-[#1E293B] bg-[#111622]">
             <MediaArtwork
               src={cardImage}
-              alt={item.title}
+              alt={displayTitle}
               kind="cinema"
               aspectClass={aspectClass}
               className="transition-transform duration-300 group-hover:scale-105"
@@ -204,10 +242,11 @@ export const CinemaView: React.FC<CinemaViewProps> = ({
             )}
           </div>
           <p className="mt-2 truncate text-sm font-medium text-[#F1F5F9] group-hover:text-white">
-            {item.title}
+            {displayTitle}
           </p>
           <p className="font-mono-data truncate text-xs text-[#94A3B8]">
             {[
+              tvSub,
               item.year ? String(item.year) : null,
               item.rating ? `★ ${item.rating}` : null,
               item.extension.replace('.', '').toUpperCase(),
@@ -223,7 +262,7 @@ export const CinemaView: React.FC<CinemaViewProps> = ({
           {onEditMetadata && (
             <button
               type="button"
-              aria-label={`Edit metadata for ${item.title}`}
+              aria-label={`Edit metadata for ${displayTitle}`}
               title="Edit Metadata"
               onClick={(e) => {
                 e.stopPropagation();
@@ -237,7 +276,7 @@ export const CinemaView: React.FC<CinemaViewProps> = ({
           {onQuickPlay && (
             <button
               type="button"
-              aria-label={`Quick play ${item.title}`}
+              aria-label={`Quick play ${displayTitle}`}
               onClick={(e) => {
                 e.stopPropagation();
                 onQuickPlay(item);
@@ -252,6 +291,289 @@ export const CinemaView: React.FC<CinemaViewProps> = ({
     );
   };
 
+  const renderSeriesCard = (series: TvSeriesGroup) => {
+    const useLandscape = thumbLayout === 'landscape';
+    const cardImage = useLandscape
+      ? series.backdropUrl || series.artworkUrl || series.episodes[0]?.thumbUrl
+      : series.artworkUrl || series.backdropUrl || series.episodes[0]?.thumbUrl;
+
+    return (
+      <button
+        key={`tv_series_${series.key}`}
+        type="button"
+        onClick={() => {
+          setSelectedSeriesKey(series.key);
+          setSelectedSeasonNum(series.seasons[0]?.seasonNumber ?? 1);
+        }}
+        className="group w-full text-left"
+      >
+        <div className="relative overflow-hidden rounded-xl border border-[#1E293B] bg-[#111622]">
+          <MediaArtwork
+            src={cardImage}
+            alt={series.seriesName}
+            kind="cinema"
+            aspectClass={useLandscape ? 'aspect-video' : 'aspect-[2/3]'}
+            className="transition-transform duration-300 group-hover:scale-105"
+          />
+          {useLandscape && series.logoUrl && (
+            <>
+              <div className="pointer-events-none absolute inset-x-0 bottom-0 h-1/2 bg-gradient-to-t from-black/85 via-black/35 to-transparent" />
+              <img
+                src={series.logoUrl}
+                alt=""
+                referrerPolicy="no-referrer"
+                className="pointer-events-none absolute bottom-2.5 left-3 max-h-10 max-w-[72%] object-contain object-left drop-shadow-xl"
+              />
+            </>
+          )}
+          <span className="absolute top-2 right-2 rounded bg-black/75 px-1.5 py-0.5 font-mono-data text-[10px] font-semibold text-[#38BDF8] backdrop-blur-sm">
+            {series.episodes.length} eps
+          </span>
+          <div className="absolute inset-0 flex items-center justify-center bg-black/0 transition-colors group-hover:bg-black/35">
+            <div className="flex h-11 w-11 scale-90 items-center justify-center rounded-full bg-[#3B82F6] text-white opacity-0 shadow-xl transition-all group-hover:scale-100 group-hover:opacity-100">
+              <Tv size={18} />
+            </div>
+          </div>
+        </div>
+        <p className="mt-2 truncate text-sm font-medium text-[#F1F5F9] group-hover:text-white">
+          {series.seriesName}
+        </p>
+        <p className="font-mono-data truncate text-xs text-[#94A3B8]">
+          {[
+            series.year ? String(series.year) : null,
+            `${series.seasons.length} ${series.seasons.length === 1 ? 'Season' : 'Seasons'}`,
+            series.rating ? `★ ${series.rating}` : null,
+          ]
+            .filter(Boolean)
+            .join(' · ')}
+        </p>
+      </button>
+    );
+  };
+
+  // Dedicated Jellyfin-style Series & Season View when a TV series is selected
+  if (mode === 'tv' && activeSeries) {
+    const activeSeason =
+      activeSeries.seasons.find((s) => s.seasonNumber === selectedSeasonNum) ||
+      activeSeries.seasons[0];
+    const firstEp = activeSeason?.episodes[0] || activeSeries.episodes[0];
+
+    return (
+      <div className="space-y-6 pb-12">
+        <button
+          type="button"
+          onClick={() => setSelectedSeriesKey(null)}
+          className="inline-flex items-center gap-2 rounded-lg border border-[#1E293B] bg-[#111622] px-3.5 py-2 text-xs font-medium text-[#F1F5F9] hover:border-[#38BDF8]"
+        >
+          <ArrowLeft size={14} />
+          Back to All TV Series
+        </button>
+
+        {/* Series Banner */}
+        <section className="relative overflow-hidden rounded-2xl border border-[#1E293B] bg-[#07090F]">
+          <div className="relative min-h-[260px] md:min-h-[320px]">
+            <img
+              src={
+                activeSeries.backdropUrl ||
+                activeSeries.artworkUrl ||
+                '/src/assets/images/cinema_backdrop_obsidian_1796330621296.jpg'
+              }
+              alt={activeSeries.seriesName}
+              referrerPolicy="no-referrer"
+              className="absolute inset-0 h-full w-full object-cover opacity-45"
+            />
+            <div className="absolute inset-0 bg-gradient-to-r from-[#0A0D14] via-[#0A0D14]/88 to-transparent" />
+            <div className="absolute inset-0 bg-gradient-to-t from-[#0A0D14] via-transparent to-transparent" />
+
+            <div className="relative z-10 flex min-h-[260px] flex-col justify-end gap-4 p-6 md:min-h-[320px] md:flex-row md:items-end md:p-8">
+              {activeSeries.artworkUrl && (
+                <img
+                  src={activeSeries.artworkUrl}
+                  alt={activeSeries.seriesName}
+                  referrerPolicy="no-referrer"
+                  className="hidden aspect-[2/3] w-32 shrink-0 rounded-xl border border-[#1E293B] object-cover shadow-2xl md:block"
+                />
+              )}
+              <div className="max-w-2xl space-y-2.5">
+                <p className="font-mono-data text-xs text-[#38BDF8]">
+                  {[
+                    'TV Series',
+                    activeSeries.year ? String(activeSeries.year) : null,
+                    `${activeSeries.seasons.length} ${activeSeries.seasons.length === 1 ? 'Season' : 'Seasons'}`,
+                    `${activeSeries.episodes.length} Episodes`,
+                    activeSeries.rating ? `★ ${activeSeries.rating}` : null,
+                    activeSeries.genres?.slice(0, 3).join(', ') || null,
+                  ]
+                    .filter(Boolean)
+                    .join(' · ')}
+                </p>
+                {activeSeries.logoUrl ? (
+                  <img
+                    src={activeSeries.logoUrl}
+                    alt={activeSeries.seriesName}
+                    referrerPolicy="no-referrer"
+                    className="max-h-16 w-auto max-w-sm object-contain object-left drop-shadow-2xl"
+                  />
+                ) : (
+                  <h1 className="font-display text-2xl font-extrabold text-white md:text-4xl">
+                    {activeSeries.seriesName}
+                  </h1>
+                )}
+                {activeSeries.description && (
+                  <p className="line-clamp-3 text-xs leading-relaxed text-[#CBD5E1] md:text-sm">
+                    {activeSeries.description}
+                  </p>
+                )}
+                {firstEp && (
+                  <div className="flex flex-wrap items-center gap-2.5 pt-1">
+                    <button
+                      type="button"
+                      onClick={() => (onQuickPlay ? onQuickPlay(firstEp) : onSelectVideo(firstEp))}
+                      className="inline-flex items-center gap-2 rounded-lg bg-white px-5 py-2 text-xs font-semibold text-[#0A0D14] hover:bg-[#F1F5F9] whitespace-nowrap shrink-0"
+                    >
+                      <Play size={14} fill="currentColor" />
+                      Play {parseTvEpisodeInfo(firstEp).episodeCode || 'First Episode'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onSelectVideo(firstEp)}
+                      className="inline-flex items-center gap-2 rounded-lg border border-white/15 bg-black/50 px-4 py-2 text-xs font-medium text-[#F1F5F9] hover:bg-white/10 whitespace-nowrap shrink-0"
+                    >
+                      <Info size={14} />
+                      Series Info &amp; Cast
+                    </button>
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        </section>
+
+        {/* Season Selector */}
+        {activeSeries.seasons.length > 0 && (
+          <div className="flex flex-wrap items-center gap-2">
+            {activeSeries.seasons.map((season) => (
+              <button
+                key={season.seasonNumber}
+                type="button"
+                onClick={() => setSelectedSeasonNum(season.seasonNumber)}
+                className={`rounded-lg px-4 py-2 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
+                  activeSeason?.seasonNumber === season.seasonNumber
+                    ? 'bg-[#2563EB] text-white'
+                    : 'border border-[#1E293B] bg-[#111622] text-[#94A3B8] hover:text-white'
+                }`}
+              >
+                {season.label} ({season.episodes.length})
+              </button>
+            ))}
+          </div>
+        )}
+
+        {/* Episode Stills Grid */}
+        {activeSeason && (
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
+            {activeSeason.episodes.map((ep) => {
+              const info = parseTvEpisodeInfo(ep);
+              const epTitle = info.episodeCode
+                ? `${info.episodeCode} · ${info.episodeTitle}`
+                : getCleanMediaTitle(ep);
+              const epProg = progressMap[ep.id];
+              const pct =
+                epProg && epProg.durationSec > 0
+                  ? Math.min(100, Math.round((epProg.positionSec / epProg.durationSec) * 100))
+                  : 0;
+              return (
+                <div
+                  key={ep.id}
+                  className="group relative overflow-hidden rounded-xl border border-[#1E293B] bg-[#111622]"
+                >
+                  <button
+                    type="button"
+                    onClick={() => onSelectVideo(ep)}
+                    className="w-full text-left"
+                  >
+                    <div className="relative overflow-hidden bg-[#0A0D14]">
+                      <MediaArtwork
+                        src={ep.thumbUrl || ep.backdropUrl || ep.artworkUrl}
+                        alt={epTitle}
+                        kind="cinema"
+                        aspectClass="aspect-video"
+                        className="transition-transform duration-300 group-hover:scale-105"
+                      />
+                      <div className="absolute inset-0 flex items-center justify-center bg-black/0 transition-colors group-hover:bg-black/40">
+                        <div className="flex h-11 w-11 scale-90 items-center justify-center rounded-full bg-[#2563EB] text-white opacity-0 shadow-xl transition-all group-hover:scale-100 group-hover:opacity-100">
+                          <Play size={18} fill="currentColor" />
+                        </div>
+                      </div>
+                      {pct > 0 && (
+                        <div className="absolute right-0 bottom-0 left-0 h-1 bg-black/60">
+                          <div className="h-full bg-[#2563EB]" style={{ width: `${pct}%` }} />
+                        </div>
+                      )}
+                    </div>
+                    <div className="p-3.5">
+                      <p className="truncate text-sm font-semibold text-[#F1F5F9] group-hover:text-white">
+                        {epTitle}
+                      </p>
+                      {ep.description && (
+                        <p className="mt-1 line-clamp-2 text-xs text-[#94A3B8]">
+                          {ep.description}
+                        </p>
+                      )}
+                      <p className="font-mono-data mt-1.5 truncate text-[11px] text-[#94A3B8]">
+                        {[
+                          ep.runtimeMin ? `${ep.runtimeMin}m` : null,
+                          ep.extension.replace('.', '').toUpperCase(),
+                          formatBytes(ep.sizeBytes),
+                        ]
+                          .filter(Boolean)
+                          .join(' · ')}
+                      </p>
+                    </div>
+                  </button>
+                  <div className="absolute top-2.5 right-2.5 flex items-center gap-1.5 opacity-90 transition-opacity sm:opacity-0 sm:group-hover:opacity-100">
+                    {onEditMetadata && (
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onEditMetadata(ep);
+                        }}
+                        className="flex h-8 w-8 items-center justify-center rounded-full bg-black/75 text-[#CBD5E1] hover:text-white"
+                        aria-label={`Edit metadata for ${epTitle}`}
+                      >
+                        <Edit3 size={13} />
+                      </button>
+                    )}
+                    {onQuickPlay && (
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onQuickPlay(ep);
+                        }}
+                        className="flex h-8 w-8 items-center justify-center rounded-full bg-[#2563EB] text-white hover:bg-[#1D4ED8]"
+                        aria-label={`Quick play ${epTitle}`}
+                      >
+                        <Play size={14} fill="currentColor" />
+                      </button>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </div>
+    );
+  }
+
+  const spotlightDisplayTitle = spotlightItem
+    ? mode === 'tv'
+      ? parseTvEpisodeInfo(spotlightItem).seriesName
+      : getCleanMediaTitle(spotlightItem)
+    : '';
+
   return (
     <div className="space-y-8 pb-10">
       {/* Cinema Spotlight Banner with Netflix-style Logo Support */}
@@ -261,10 +583,11 @@ export const CinemaView: React.FC<CinemaViewProps> = ({
             <img
               src={
                 spotlightItem.backdropUrl ||
+                spotlightItem.thumbUrl ||
                 spotlightItem.artworkUrl ||
                 '/src/assets/images/cinema_backdrop_obsidian_1796330621296.jpg'
               }
-              alt={spotlightItem.title}
+              alt={spotlightDisplayTitle}
               referrerPolicy="no-referrer"
               className="absolute inset-0 h-full w-full object-cover opacity-50"
             />
@@ -273,7 +596,7 @@ export const CinemaView: React.FC<CinemaViewProps> = ({
             <div className="relative z-10 flex min-h-[280px] flex-col justify-end p-6 md:min-h-[340px] md:p-8 lg:max-w-2xl">
               <p className="font-mono-data text-xs text-[#38BDF8]">
                 {[
-                  'Featured Screening',
+                  mode === 'tv' ? 'Featured Series' : 'Featured Screening',
                   spotlightItem.year ? String(spotlightItem.year) : null,
                   spotlightItem.runtimeMin ? `${spotlightItem.runtimeMin}m` : null,
                   spotlightItem.rating ? `★ ${spotlightItem.rating}` : null,
@@ -287,7 +610,7 @@ export const CinemaView: React.FC<CinemaViewProps> = ({
               {spotlightItem.logoUrl && !logoFailed ? (
                 <img
                   src={spotlightItem.logoUrl}
-                  alt={spotlightItem.title}
+                  alt={spotlightDisplayTitle}
                   referrerPolicy="no-referrer"
                   onError={() => setLogoFailed(true)}
                   className="mt-3 max-h-20 w-auto max-w-sm object-contain object-left drop-shadow-2xl md:max-h-24"
@@ -297,7 +620,7 @@ export const CinemaView: React.FC<CinemaViewProps> = ({
                   className="font-display mt-2 text-2xl font-extrabold text-white md:text-4xl"
                   style={{ textWrap: 'balance' }}
                 >
-                  {spotlightItem.title}
+                  {spotlightDisplayTitle}
                 </h1>
               )}
 
@@ -307,7 +630,7 @@ export const CinemaView: React.FC<CinemaViewProps> = ({
                 </p>
               ) : (
                 <p className="mt-2 truncate text-xs text-[#94A3B8]">
-                  {spotlightItem.relativePath}
+                  {getCleanMediaTitle(spotlightItem)}
                 </p>
               )}
 
@@ -352,8 +675,9 @@ export const CinemaView: React.FC<CinemaViewProps> = ({
               {mode === 'movies' ? 'Movies' : mode === 'tv' ? 'TV Shows' : 'Cinema & TV'}
             </h2>
             <p className="text-xs text-[#94A3B8]">
-              {items.length} {mode === 'tv' ? 'episodes' : 'titles'} · Click any title for Jellyfin
-              detail page, cast &amp; HLS transcode options
+              {mode === 'tv'
+                ? `${tvSeriesGroups.length} series · ${items.length} episodes · Select any series to browse seasons`
+                : `${items.length} titles · Click any title for Jellyfin detail page, cast & HLS transcode options`}
             </p>
           </div>
 
@@ -448,7 +772,7 @@ export const CinemaView: React.FC<CinemaViewProps> = ({
                       : 'text-[#94A3B8] hover:text-[#F1F5F9]'
                   }`}
                 >
-                  Series Rails
+                  {mode === 'tv' ? 'Series' : 'Folder Rails'}
                 </button>
                 <button
                   type="button"
@@ -459,7 +783,7 @@ export const CinemaView: React.FC<CinemaViewProps> = ({
                       : 'text-[#94A3B8] hover:text-[#F1F5F9]'
                   }`}
                 >
-                  All Grid
+                  {mode === 'tv' ? 'All Episodes' : 'All Grid'}
                 </button>
               </div>
             </>
@@ -548,6 +872,16 @@ export const CinemaView: React.FC<CinemaViewProps> = ({
         <div className="rounded-xl border border-[#1E293B] bg-[#111622] p-10 text-center text-sm text-[#94A3B8]">
           No videos match &ldquo;{search}&rdquo;.
         </div>
+      ) : mode === 'tv' && viewMode === 'rails' ? (
+        <div
+          className={
+            thumbLayout === 'landscape'
+              ? 'grid grid-cols-1 gap-5 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4'
+              : 'grid grid-cols-2 gap-5 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5'
+          }
+        >
+          {tvSeriesGroups.map((series) => renderSeriesCard(series))}
+        </div>
       ) : viewMode === 'rails' ? (
         <div className="space-y-8">
           {folderGroups.map((group) => (
@@ -574,3 +908,4 @@ export const CinemaView: React.FC<CinemaViewProps> = ({
     </div>
   );
 };
+

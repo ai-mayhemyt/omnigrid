@@ -20,12 +20,14 @@ export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({ compact = fa
       <button
         type="button"
         onClick={install}
-        className={`inline-flex items-center gap-1.5 rounded-full bg-[#2563EB] font-medium text-white shadow-sm transition-colors hover:bg-[#1D4ED8] whitespace-nowrap shrink-0 ${
-          compact ? 'px-3 py-1.5 text-xs' : 'px-4 py-2 text-xs'
+        title="Install OmniGrid App"
+        aria-label="Install OmniGrid App"
+        className={`inline-flex h-9 items-center gap-1.5 rounded-full bg-[#2563EB] font-medium text-white shadow-sm transition-colors hover:bg-[#1D4ED8] whitespace-nowrap shrink-0 ${
+          compact ? 'px-2.5 xl:px-3 text-xs' : 'px-4 py-2 text-xs'
         }`}
       >
-        <Download size={13} />
-        Install App
+        <Download size={14} />
+        <span className={compact ? 'hidden xl:inline' : ''}>Install App</span>
       </button>
     );
   }
@@ -36,12 +38,14 @@ export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({ compact = fa
         <button
           type="button"
           onClick={() => setShowIOSGuide(true)}
-          className={`inline-flex items-center gap-1.5 rounded-full border border-[#1E293B] bg-[#111622] font-medium text-[#F1F5F9] transition-colors hover:border-[#2563EB] whitespace-nowrap shrink-0 ${
-            compact ? 'px-3 py-1.5 text-xs' : 'px-3.5 py-2 text-xs'
+          title="Install OmniGrid App"
+          aria-label="Install OmniGrid App"
+          className={`inline-flex h-9 items-center gap-1.5 rounded-full border border-[#1E293B] bg-[#111622] font-medium text-[#F1F5F9] transition-colors hover:border-[#2563EB] whitespace-nowrap shrink-0 ${
+            compact ? 'px-2.5 xl:px-3 text-xs' : 'px-3.5 py-2 text-xs'
           }`}
         >
-          <Smartphone size={13} className="text-[#38BDF8]" />
-          Install App
+          <Smartphone size={14} className="text-[#38BDF8]" />
+          <span className={compact ? 'hidden xl:inline' : ''}>Install App</span>
         </button>
 
         {showIOSGuide &&

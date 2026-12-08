@@ -1377,6 +1377,8 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                   >
                     <option value={5}>Every 5m</option>
                     <option value={15}>Every 15m</option>
+                    <option value={18}>Every 18m</option>
+                    <option value={20}>Every 20m</option>
                     <option value={30}>Every 30m</option>
                     <option value={60}>Every 60m</option>
                   </select>

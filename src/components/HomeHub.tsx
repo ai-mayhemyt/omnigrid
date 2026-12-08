@@ -30,7 +30,10 @@ import {
 import {
   formatBytes,
   formatDuration,
+  getCleanMediaTitle,
+  groupTvShowsBySeries,
   groupYouTubeFolderByChannel,
+  parseTvEpisodeInfo,
   splitBooksAndComics,
   splitCinemaCategories,
 } from '../utils/format';
@@ -90,6 +93,7 @@ export const HomeHub: React.FC<HomeHubProps> = ({
     () => splitCinemaCategories(cinemaItems, youtubeFolderHint),
     [cinemaItems, youtubeFolderHint]
   );
+  const tvSeriesGroups = useMemo(() => groupTvShowsBySeries(tvShows), [tvShows]);
   const youtubeFolderGroups = useMemo(
     () => groupYouTubeFolderByChannel(youtubeVideos, youtubeFolderHint),
     [youtubeVideos, youtubeFolderHint]
@@ -98,6 +102,14 @@ export const HomeHub: React.FC<HomeHubProps> = ({
   const booksAndAudio = useMemo(
     () => [...ebooks, ...audiobookItems],
     [ebooks, audiobookItems]
+  );
+  const shortsVideosOnly = useMemo(
+    () => shortsItems.filter((i) => i.mediaType !== 'image'),
+    [shortsItems]
+  );
+  const galleryPhotosOnly = useMemo(
+    () => shortsItems.filter((i) => i.mediaType === 'image'),
+    [shortsItems]
   );
 
   // Recently Added across ALL server/local media libraries EXCEPT Live TV
@@ -254,11 +266,11 @@ export const HomeHub: React.FC<HomeHubProps> = ({
 
   const heroKicker =
     currentSpotlight?.type === 'movie'
-      ? `Movie · ${currentSpotlight.item.extension.replace('.', '').toUpperCase()} · ${formatBytes(currentSpotlight.item.sizeBytes)}`
+      ? `Movie · ${currentSpotlight.item.year ? `${currentSpotlight.item.year} · ` : ''}${currentSpotlight.item.extension.replace('.', '').toUpperCase()} · ${formatBytes(currentSpotlight.item.sizeBytes)}`
       : currentSpotlight?.type === 'tv'
-      ? `TV Series · ${currentSpotlight.item.relativePath}`
+      ? `TV Series · ${parseTvEpisodeInfo(currentSpotlight.item).seriesName}${parseTvEpisodeInfo(currentSpotlight.item).episodeCode ? ` · ${parseTvEpisodeInfo(currentSpotlight.item).episodeCode}` : ''}`
       : currentSpotlight?.type === 'youtube'
-      ? `YouTube Folder · ${currentSpotlight.item.relativePath}`
+      ? `YouTube · ${currentSpotlight.item.artist || 'Channel Upload'}`
       : currentSpotlight?.type === 'music'
       ? `Music · ${currentSpotlight.item.artist || 'Lossless Audio'}`
       : currentSpotlight?.type === 'book'
@@ -268,13 +280,14 @@ export const HomeHub: React.FC<HomeHubProps> = ({
       : 'Self-Hosted Streaming · Cinema · Live TV · YouTube · Music · Comics · Books';
 
   const heroTitle =
-    currentSpotlight?.item.title ||
-    'Stream your movies, TV shows, Live TV, YouTube, music, comics, books, and radio in one place.';
+    currentSpotlight
+      ? getCleanMediaTitle(currentSpotlight.item)
+      : 'Stream your movies, TV shows, Live TV, YouTube, music, comics, books, and radio in one place.';
 
   const heroDescription =
     currentSpotlight?.item.description ||
     (currentSpotlight
-      ? `Streaming directly from ${currentSpotlight.item.relativePath} on your library.`
+      ? `Streaming ${getCleanMediaTitle(currentSpotlight.item)} directly from your library.`
       : 'Configure your Linux/Windows library folders in Settings (or link a MediaGrabber server) to populate Movies, TV Shows, YouTube downloads, Music, Comics, and Books.');
 
   const myMediaLibraries: Array<{
@@ -285,6 +298,7 @@ export const HomeHub: React.FC<HomeHubProps> = ({
     accent: string;
     icon: React.ReactNode;
     gradient: string;
+    previewSrc?: string;
   }> = [
     {
       id: 'movies',
@@ -294,15 +308,17 @@ export const HomeHub: React.FC<HomeHubProps> = ({
       accent: '#2563EB',
       icon: <Film size={20} />,
       gradient: 'from-[#1E3A8A]/60 via-[#111622] to-[#0A0D14]',
+      previewSrc: movies.find((m) => m.backdropUrl || m.artworkUrl)?.backdropUrl || movies[0]?.artworkUrl,
     },
     {
       id: 'tv',
       label: 'TV Shows',
-      count: tvShows.length,
-      unit: tvShows.length === 1 ? 'episode' : 'episodes',
+      count: tvSeriesGroups.length || tvShows.length,
+      unit: tvSeriesGroups.length > 0 ? (tvSeriesGroups.length === 1 ? 'series' : 'series') : 'episodes',
       accent: '#3B82F6',
       icon: <Tv size={20} />,
       gradient: 'from-[#1D4ED8]/50 via-[#111622] to-[#0A0D14]',
+      previewSrc: tvSeriesGroups[0]?.backdropUrl || tvSeriesGroups[0]?.artworkUrl || tvShows[0]?.thumbUrl || tvShows[0]?.artworkUrl,
     },
     {
       id: 'livetv',
@@ -321,15 +337,22 @@ export const HomeHub: React.FC<HomeHubProps> = ({
       accent: '#EF4444',
       icon: <Youtube size={20} />,
       gradient: 'from-[#991B1B]/55 via-[#111622] to-[#0A0D14]',
+      previewSrc: youtubeVideos[0]?.thumbUrl || youtubeVideos[0]?.artworkUrl || youtubeChannels[0]?.bannerUrl,
     },
     {
       id: 'shorts',
       label: 'Shorts & Gallery',
-      count: shortsItems.length,
-      unit: shortsItems.length === 1 ? 'clip' : 'clips',
+      count: shortsVideosOnly.length || shortsItems.length,
+      unit:
+        galleryPhotosOnly.length > 0
+          ? `shorts · ${galleryPhotosOnly.length} photos`
+          : shortsVideosOnly.length === 1
+            ? 'short'
+            : 'shorts',
       accent: '#EC4899',
       icon: <Smartphone size={20} />,
       gradient: 'from-[#9D174D]/55 via-[#111622] to-[#0A0D14]',
+      previewSrc: shortsVideosOnly[0]?.thumbUrl || shortsVideosOnly[0]?.artworkUrl || galleryPhotosOnly[0]?.artworkUrl,
     },
     {
       id: 'music',
@@ -339,6 +362,7 @@ export const HomeHub: React.FC<HomeHubProps> = ({
       accent: '#06B6D4',
       icon: <Music2 size={20} />,
       gradient: 'from-[#0E7490]/55 via-[#111622] to-[#0A0D14]',
+      previewSrc: musicItems.find((t) => Boolean(t.artworkUrl))?.artworkUrl,
     },
     {
       id: 'comics',
@@ -348,6 +372,7 @@ export const HomeHub: React.FC<HomeHubProps> = ({
       accent: '#A855F7',
       icon: <Layers size={20} />,
       gradient: 'from-[#6B21A8]/55 via-[#111622] to-[#0A0D14]',
+      previewSrc: comics.find((c) => Boolean(c.artworkUrl))?.artworkUrl,
     },
     {
       id: 'books',
@@ -357,6 +382,7 @@ export const HomeHub: React.FC<HomeHubProps> = ({
       accent: '#8B5CF6',
       icon: <BookOpen size={20} />,
       gradient: 'from-[#4C1D95]/55 via-[#111622] to-[#0A0D14]',
+      previewSrc: booksAndAudio.find((b) => Boolean(b.artworkUrl))?.artworkUrl,
     },
     {
       id: 'radio',
@@ -542,15 +568,27 @@ export const HomeHub: React.FC<HomeHubProps> = ({
               onClick={() => onNavigate(lib.id)}
               className={`group relative overflow-hidden rounded-xl border border-[#1E293B] bg-gradient-to-br ${lib.gradient} p-4 text-left transition-all hover:-translate-y-0.5 hover:border-[#334155]`}
             >
+              {lib.previewSrc && (
+                <>
+                  <img
+                    src={lib.previewSrc}
+                    alt=""
+                    loading="lazy"
+                    referrerPolicy="no-referrer"
+                    className="pointer-events-none absolute inset-0 h-full w-full object-cover opacity-25 transition-opacity duration-300 group-hover:opacity-40"
+                  />
+                  <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-[#0A0D14]/95 via-[#0A0D14]/60 to-[#0A0D14]/35" />
+                </>
+              )}
               <div
-                className="flex h-10 w-10 items-center justify-center rounded-lg bg-black/40"
+                className="relative z-10 flex h-10 w-10 items-center justify-center rounded-lg bg-black/45 backdrop-blur-sm"
                 style={{ color: lib.accent }}
               >
                 {lib.icon}
               </div>
-              <div className="mt-4">
+              <div className="relative z-10 mt-4">
                 <p className="font-display text-sm font-semibold text-[#F1F5F9]">{lib.label}</p>
-                <p className="font-mono-data mt-0.5 text-xs text-[#94A3B8]">
+                <p className="font-mono-data mt-0.5 text-xs text-[#CBD5E1]">
                   {lib.count} {lib.unit}
                 </p>
               </div>
@@ -574,6 +612,13 @@ export const HomeHub: React.FC<HomeHubProps> = ({
                   : item.kind === 'music' || item.kind === 'audiobook'
                   ? 'aspect-square'
                   : 'aspect-[2/3]';
+              const displayTitle = getCleanMediaTitle(item);
+              const recentThumb = isWide
+                ? item.thumbUrl || item.backdropUrl || item.artworkUrl
+                : item.artworkUrl ||
+                  (item.kind === 'music'
+                    ? '/src/assets/images/studio_vinyl_deck_1796330623023.jpg'
+                    : undefined);
               return (
                 <button
                   key={`recent_${item.id}`}
@@ -583,13 +628,8 @@ export const HomeHub: React.FC<HomeHubProps> = ({
                 >
                   <div className="relative overflow-hidden rounded-xl border border-[#1E293B] bg-[#111622]">
                     <MediaArtwork
-                      src={
-                        item.artworkUrl ||
-                        (item.kind === 'music'
-                          ? '/src/assets/images/studio_vinyl_deck_1796330623023.jpg'
-                          : undefined)
-                      }
-                      alt={item.title}
+                      src={recentThumb}
+                      alt={displayTitle}
                       kind={item.kind}
                       aspectClass={aspectClass}
                       className="transition-transform duration-300 group-hover:scale-105"
@@ -607,11 +647,17 @@ export const HomeHub: React.FC<HomeHubProps> = ({
                     </div>
                   </div>
                   <p className="mt-2 truncate text-sm font-medium text-[#F1F5F9] group-hover:text-white">
-                    {item.title}
+                    {displayTitle}
                   </p>
                   <p className="font-mono-data truncate text-xs text-[#94A3B8]">
-                    {item.artist ? `${item.artist} · ` : ''}
-                    {item.extension.replace('.', '').toUpperCase()} · {formatBytes(item.sizeBytes)}
+                    {item.sourceLibrary === 'tv'
+                      ? parseTvEpisodeInfo(item).seriesName
+                      : item.artist
+                        ? item.artist
+                        : item.year
+                          ? String(item.year)
+                          : item.extension.replace('.', '').toUpperCase()}{' '}
+                    · {item.extension.replace('.', '').toUpperCase()} · {formatBytes(item.sizeBytes)}
                   </p>
                 </button>
               );
@@ -628,6 +674,10 @@ export const HomeHub: React.FC<HomeHubProps> = ({
       {resumableItems.length > 0 && (
         <StreamingRail title="Continue Watching & Listening">
           {resumableItems.map((prog) => {
+            const matchedItem = allPlayableMap.get(prog.itemId);
+            const displayTitle = matchedItem ? getCleanMediaTitle(matchedItem) : prog.title;
+            const thumb =
+              matchedItem?.thumbUrl || matchedItem?.backdropUrl || matchedItem?.artworkUrl || prog.artworkUrl;
             const pct =
               prog.durationSec > 0
                 ? Math.min(100, Math.round((prog.positionSec / prog.durationSec) * 100))
@@ -641,8 +691,8 @@ export const HomeHub: React.FC<HomeHubProps> = ({
               >
                 <div className="relative overflow-hidden rounded-xl border border-[#1E293B] bg-[#111622]">
                   <MediaArtwork
-                    src={prog.artworkUrl}
-                    alt={prog.title}
+                    src={thumb}
+                    alt={displayTitle}
                     kind={prog.kind}
                     aspectClass="aspect-video"
                     className="transition-transform duration-300 group-hover:scale-105"
@@ -657,9 +707,12 @@ export const HomeHub: React.FC<HomeHubProps> = ({
                   </div>
                 </div>
                 <p className="mt-2 truncate text-sm font-medium text-[#F1F5F9] group-hover:text-white">
-                  {prog.title}
+                  {displayTitle}
                 </p>
                 <p className="font-mono-data truncate text-xs text-[#94A3B8]">
+                  {matchedItem && matchedItem.sourceLibrary === 'tv'
+                    ? `${parseTvEpisodeInfo(matchedItem).seriesName} · `
+                    : ''}
                   {formatDuration(prog.positionSec)} / {formatDuration(prog.durationSec)}
                 </p>
               </button>
@@ -682,8 +735,9 @@ export const HomeHub: React.FC<HomeHubProps> = ({
               : item.kind === 'music' || item.kind === 'audiobook'
               ? 'aspect-square'
               : 'aspect-[2/3]';
+            const displayTitle = getCleanMediaTitle(item);
             const displaySrc = isCinema
-              ? item.backdropUrl || item.artworkUrl
+              ? item.backdropUrl || item.thumbUrl || item.artworkUrl
               : item.artworkUrl ||
                 (item.kind === 'music'
                   ? '/src/assets/images/studio_vinyl_deck_1796330623023.jpg'
@@ -698,7 +752,7 @@ export const HomeHub: React.FC<HomeHubProps> = ({
                 <div className="relative overflow-hidden rounded-xl border border-[#1E293B] bg-[#111622]">
                   <MediaArtwork
                     src={displaySrc}
-                    alt={item.title}
+                    alt={displayTitle}
                     kind={item.kind}
                     aspectClass={aspectClass}
                     className="transition-transform duration-300 group-hover:scale-105"
@@ -723,10 +777,11 @@ export const HomeHub: React.FC<HomeHubProps> = ({
                   </span>
                 </div>
                 <p className="mt-2 truncate text-sm font-medium text-[#F1F5F9] group-hover:text-white">
-                  {item.title}
+                  {displayTitle}
                 </p>
                 <p className="font-mono-data truncate text-xs text-[#94A3B8]">
                   {[
+                    item.sourceLibrary === 'tv' ? parseTvEpisodeInfo(item).seriesName : null,
                     item.year ? String(item.year) : null,
                     item.rating ? `★ ${item.rating}` : null,
                     item.artist || item.extension.replace('.', '').toUpperCase(),
@@ -747,35 +802,44 @@ export const HomeHub: React.FC<HomeHubProps> = ({
         onAction={() => onNavigate('movies')}
       >
         {movies.length > 0
-          ? movies.slice(0, 14).map((item) => (
-              <button
-                key={item.id}
-                type="button"
-                onClick={() => (onOpenDetail ? onOpenDetail(item) : onPlayCinema(item))}
-                className="group w-44 shrink-0 text-left"
-              >
-                <div className="relative overflow-hidden rounded-xl border border-[#1E293B] bg-[#111622]">
-                  <MediaArtwork
-                    src={item.artworkUrl}
-                    alt={item.title}
-                    kind="cinema"
-                    aspectClass="aspect-[2/3]"
-                    className="transition-transform duration-300 group-hover:scale-105"
-                  />
-                  <div className="absolute inset-0 flex items-center justify-center bg-black/0 transition-colors group-hover:bg-black/45">
-                    <div className="flex h-11 w-11 scale-90 items-center justify-center rounded-full bg-[#2563EB] text-white opacity-0 shadow-xl transition-all group-hover:scale-100 group-hover:opacity-100">
-                      <Play size={18} fill="currentColor" />
+          ? movies.slice(0, 14).map((item) => {
+              const displayTitle = getCleanMediaTitle(item);
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => (onOpenDetail ? onOpenDetail(item) : onPlayCinema(item))}
+                  className="group w-44 shrink-0 text-left"
+                >
+                  <div className="relative overflow-hidden rounded-xl border border-[#1E293B] bg-[#111622]">
+                    <MediaArtwork
+                      src={item.artworkUrl || item.thumbUrl}
+                      alt={displayTitle}
+                      kind="cinema"
+                      aspectClass="aspect-[2/3]"
+                      className="transition-transform duration-300 group-hover:scale-105"
+                    />
+                    <div className="absolute inset-0 flex items-center justify-center bg-black/0 transition-colors group-hover:bg-black/45">
+                      <div className="flex h-11 w-11 scale-90 items-center justify-center rounded-full bg-[#2563EB] text-white opacity-0 shadow-xl transition-all group-hover:scale-100 group-hover:opacity-100">
+                        <Play size={18} fill="currentColor" />
+                      </div>
                     </div>
                   </div>
-                </div>
-                <p className="mt-2 truncate text-sm font-medium text-[#F1F5F9] group-hover:text-white">
-                  {item.title}
-                </p>
-                <p className="font-mono-data truncate text-xs text-[#94A3B8]">
-                  {item.extension.replace('.', '').toUpperCase()} · {formatBytes(item.sizeBytes)}
-                </p>
-              </button>
-            ))
+                  <p className="mt-2 truncate text-sm font-medium text-[#F1F5F9] group-hover:text-white">
+                    {displayTitle}
+                  </p>
+                  <p className="font-mono-data truncate text-xs text-[#94A3B8]">
+                    {[
+                      item.year ? String(item.year) : null,
+                      item.rating ? `★ ${item.rating}` : null,
+                      item.extension.replace('.', '').toUpperCase(),
+                    ]
+                      .filter(Boolean)
+                      .join(' · ')}
+                  </p>
+                </button>
+              );
+            })
           : renderEmptyShelf(
               '.mp4, .mkv, .webm, .mov, .m4v',
               'No movies indexed yet. Sync your MediaGrabber video library or load local films.',
@@ -784,42 +848,58 @@ export const HomeHub: React.FC<HomeHubProps> = ({
             )}
       </StreamingRail>
 
-      {/* 2. TV Shows Rail */}
+      {/* 2. TV Shows Rail (Jellyfin-Style Series Cards) */}
       <StreamingRail
         title="TV Shows"
+        subtitle={`${tvSeriesGroups.length} ${tvSeriesGroups.length === 1 ? 'series' : 'series'} · ${tvShows.length} episodes`}
         actionLabel="All TV Shows"
         onAction={() => onNavigate('tv')}
       >
-        {tvShows.length > 0
-          ? tvShows.slice(0, 14).map((item) => (
-              <button
-                key={item.id}
-                type="button"
-                onClick={() => (onOpenDetail ? onOpenDetail(item) : onPlayCinema(item))}
-                className="group w-64 shrink-0 text-left"
-              >
-                <div className="relative overflow-hidden rounded-xl border border-[#1E293B] bg-[#111622]">
-                  <MediaArtwork
-                    src={item.artworkUrl}
-                    alt={item.title}
-                    kind="cinema"
-                    aspectClass="aspect-video"
-                    className="transition-transform duration-300 group-hover:scale-105"
-                  />
-                  <div className="absolute inset-0 flex items-center justify-center bg-black/0 transition-colors group-hover:bg-black/45">
-                    <div className="flex h-11 w-11 scale-90 items-center justify-center rounded-full bg-[#3B82F6] text-white opacity-0 shadow-xl transition-all group-hover:scale-100 group-hover:opacity-100">
-                      <Play size={18} fill="currentColor" />
+        {tvSeriesGroups.length > 0
+          ? tvSeriesGroups.slice(0, 14).map((series) => {
+              const firstEp = series.episodes[0];
+              return (
+                <button
+                  key={`series_${series.key}`}
+                  type="button"
+                  onClick={() => {
+                    if (onOpenDetail && firstEp) onOpenDetail(firstEp);
+                    else onNavigate('tv');
+                  }}
+                  className="group w-44 shrink-0 text-left"
+                >
+                  <div className="relative overflow-hidden rounded-xl border border-[#1E293B] bg-[#111622]">
+                    <MediaArtwork
+                      src={series.artworkUrl || series.backdropUrl || firstEp?.thumbUrl}
+                      alt={series.seriesName}
+                      kind="cinema"
+                      aspectClass="aspect-[2/3]"
+                      className="transition-transform duration-300 group-hover:scale-105"
+                    />
+                    <span className="absolute top-2 right-2 rounded bg-black/75 px-1.5 py-0.5 font-mono-data text-[10px] font-semibold text-[#38BDF8] backdrop-blur-sm">
+                      {series.episodes.length} eps
+                    </span>
+                    <div className="absolute inset-0 flex items-center justify-center bg-black/0 transition-colors group-hover:bg-black/45">
+                      <div className="flex h-11 w-11 scale-90 items-center justify-center rounded-full bg-[#3B82F6] text-white opacity-0 shadow-xl transition-all group-hover:scale-100 group-hover:opacity-100">
+                        <Play size={18} fill="currentColor" />
+                      </div>
                     </div>
                   </div>
-                </div>
-                <p className="mt-2 truncate text-sm font-medium text-[#F1F5F9] group-hover:text-white">
-                  {item.title}
-                </p>
-                <p className="font-mono-data truncate text-xs text-[#94A3B8]">
-                  {item.relativePath}
-                </p>
-              </button>
-            ))
+                  <p className="mt-2 truncate text-sm font-medium text-[#F1F5F9] group-hover:text-white">
+                    {series.seriesName}
+                  </p>
+                  <p className="font-mono-data truncate text-xs text-[#94A3B8]">
+                    {[
+                      series.year ? String(series.year) : null,
+                      `${series.seasons.length} ${series.seasons.length === 1 ? 'Season' : 'Seasons'}`,
+                      series.rating ? `★ ${series.rating}` : null,
+                    ]
+                      .filter(Boolean)
+                      .join(' · ')}
+                  </p>
+                </button>
+              );
+            })
           : renderEmptyShelf(
               'Series folders & S01E01 episodes (.mp4, .mkv, .webm)',
               'No TV series or episodes indexed yet. Series folders auto-group into season rails.',
@@ -1009,36 +1089,39 @@ export const HomeHub: React.FC<HomeHubProps> = ({
         )}
       </StreamingRail>
 
-      {/* 4b. Shorts, TikTok & Gallery Rail */}
+      {/* 4b. Shorts Video Feed Rail (Separated from Gallery Photos) */}
       <StreamingRail
-        title="Shorts, TikTok & Gallery"
-        subtitle="Vertical 9:16 video feed & MediaGrabber Gallery"
+        title="Shorts & TikTok Feed"
+        subtitle={`${shortsVideosOnly.length} vertical 9:16 videos${galleryPhotosOnly.length > 0 ? ` · ${galleryPhotosOnly.length} gallery photos in Gallery tab` : ''}`}
         actionLabel="Open Shorts"
         onAction={() => onNavigate('shorts')}
       >
-        {shortsItems.length > 0
-          ? shortsItems.slice(0, 14).map((item) => (
-              <button
-                key={`short_${item.id}`}
-                type="button"
-                onClick={() => onNavigate('shorts')}
-                className="group w-36 shrink-0 text-left"
-              >
-                <div className="relative aspect-[9/16] overflow-hidden rounded-xl border border-[#1E293B] bg-[#111622]">
-                  <MediaArtwork
-                    src={item.mediaType === 'image' ? item.artworkUrl || item.streamUrl : item.artworkUrl}
-                    alt={item.title}
-                    kind="cinema"
-                    aspectClass="aspect-[9/16]"
-                    className="transition-transform duration-300 group-hover:scale-105"
-                  />
-                  <span className="absolute top-2 left-2 rounded bg-[#EC4899] px-1.5 py-0.5 text-[10px] font-bold text-white">
-                    {item.mediaType === 'image' ? 'Photo' : '9:16'}
-                  </span>
-                </div>
-                <p className="mt-2 truncate text-xs font-medium text-[#F1F5F9]">{item.title}</p>
-              </button>
-            ))
+        {shortsVideosOnly.length > 0
+          ? shortsVideosOnly.slice(0, 14).map((item) => {
+              const displayTitle = getCleanMediaTitle(item);
+              return (
+                <button
+                  key={`short_${item.id}`}
+                  type="button"
+                  onClick={() => onNavigate('shorts')}
+                  className="group w-36 shrink-0 text-left"
+                >
+                  <div className="relative aspect-[9/16] overflow-hidden rounded-xl border border-[#1E293B] bg-[#111622]">
+                    <MediaArtwork
+                      src={item.thumbUrl || item.artworkUrl}
+                      alt={displayTitle}
+                      kind="cinema"
+                      aspectClass="aspect-[9/16]"
+                      className="transition-transform duration-300 group-hover:scale-105"
+                    />
+                    <span className="absolute top-2 left-2 rounded bg-[#EC4899] px-1.5 py-0.5 text-[10px] font-bold text-white">
+                      9:16 Short
+                    </span>
+                  </div>
+                  <p className="mt-2 truncate text-xs font-medium text-[#F1F5F9]">{displayTitle}</p>
+                </button>
+              );
+            })
           : renderEmptyShelf(
               'YouTube #Shorts, TikTok grabs & MediaGrabber Gallery',
               'Vertical 9:16 swipe feed & gallery viewer. Set a Gallery folder or grab Shorts/TikToks.',

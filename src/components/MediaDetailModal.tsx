@@ -44,9 +44,11 @@ import {
 import {
   formatBytes,
   formatDuration,
+  getCleanMediaTitle,
   getParentFolder,
   isTvEpisode,
   isYouTubeItem,
+  parseTvEpisodeInfo,
 } from '../utils/format';
 import { MediaArtwork } from './MediaArtwork';
 
@@ -111,7 +113,7 @@ export const MediaDetailModal: React.FC<MediaDetailModalProps> = ({
     setWatchlistAdded(false);
 
     if (!item) return;
-    setIdentifyQuery(item.title);
+    setIdentifyQuery(getCleanMediaTitle(item));
     setIdentifyYear(item.year ? String(item.year) : '');
     const defaultQual = transcodingConfig?.defaultQuality || 'direct';
     setSelectedQuality(defaultQual);
@@ -149,6 +151,27 @@ export const MediaDetailModal: React.FC<MediaDetailModalProps> = ({
 
   const folderEpisodes = useMemo(() => {
     if (!item || item.kind !== 'cinema') return [];
+    if (isTvEpisode(item)) {
+      const targetSeries = parseTvEpisodeInfo(item).seriesName.toLowerCase();
+      return allItems
+        .filter(
+          (other) =>
+            other.kind === 'cinema' &&
+            isTvEpisode(other) &&
+            parseTvEpisodeInfo(other).seriesName.toLowerCase() === targetSeries
+        )
+        .sort((a, b) => {
+          const pa = parseTvEpisodeInfo(a);
+          const pb = parseTvEpisodeInfo(b);
+          const sa = pa.seasonNumber ?? 1;
+          const sb = pb.seasonNumber ?? 1;
+          if (sa !== sb) return sa - sb;
+          const ea = pa.episodeNumber ?? 9999;
+          const eb = pb.episodeNumber ?? 9999;
+          if (ea !== eb) return ea - eb;
+          return a.filename.localeCompare(b.filename, undefined, { numeric: true });
+        });
+    }
     const targetFolder = getParentFolder(item.relativePath || item.filename);
     if (targetFolder === 'Library Root') return [];
     return allItems
@@ -157,7 +180,7 @@ export const MediaDetailModal: React.FC<MediaDetailModalProps> = ({
           other.kind === 'cinema' &&
           getParentFolder(other.relativePath || other.filename) === targetFolder
       )
-      .sort((a, b) => a.title.localeCompare(b.title, undefined, { numeric: true }));
+      .sort((a, b) => getCleanMediaTitle(a).localeCompare(getCleanMediaTitle(b), undefined, { numeric: true }));
   }, [item, allItems]);
 
   const suggestedItems = useMemo(() => {
@@ -777,8 +800,8 @@ export const MediaDetailModal: React.FC<MediaDetailModalProps> = ({
                       </span>
                       <div className="relative h-14 w-24 shrink-0 overflow-hidden rounded-lg border border-[#1E293B] bg-[#0A0D14]">
                         <MediaArtwork
-                          src={ep.artworkUrl}
-                          alt={ep.title}
+                          src={ep.thumbUrl || ep.backdropUrl || ep.artworkUrl}
+                          alt={getCleanMediaTitle(ep)}
                           kind="cinema"
                           aspectClass="aspect-video"
                           iconSize={16}
@@ -795,9 +818,10 @@ export const MediaDetailModal: React.FC<MediaDetailModalProps> = ({
                             isCurrent ? 'text-[#38BDF8]' : 'text-[#F1F5F9]'
                           }`}
                         >
-                          {ep.title}
+                          {getCleanMediaTitle(ep)}
                         </p>
                         <p className="font-mono-data truncate text-xs text-[#94A3B8]">
+                          {isTvEpisode(ep) ? `${parseTvEpisodeInfo(ep).seriesName} · ` : ''}
                           {ep.extension.replace('.', '').toUpperCase()} · {formatBytes(ep.sizeBytes)}
                         </p>
                       </div>
@@ -826,6 +850,7 @@ export const MediaDetailModal: React.FC<MediaDetailModalProps> = ({
                 const sugWide = isTvEpisode(sug) || isYouTubeItem(sug);
                 const aspectClass = sugWide ? 'aspect-video' : 'aspect-[2/3]';
                 const widthClass = sugWide ? 'w-56' : 'w-40';
+                const cleanSugTitle = getCleanMediaTitle(sug);
                 return (
                   <button
                     key={sug.id}
@@ -835,8 +860,8 @@ export const MediaDetailModal: React.FC<MediaDetailModalProps> = ({
                   >
                     <div className="relative overflow-hidden rounded-xl border border-[#1E293B] bg-[#111622]">
                       <MediaArtwork
-                        src={sugWide ? sug.backdropUrl || sug.artworkUrl : sug.artworkUrl}
-                        alt={sug.title}
+                        src={sugWide ? sug.thumbUrl || sug.backdropUrl || sug.artworkUrl : sug.artworkUrl || sug.thumbUrl}
+                        alt={cleanSugTitle}
                         kind={sug.kind}
                         aspectClass={aspectClass}
                         className="transition-transform duration-300 group-hover:scale-105"
@@ -854,10 +879,14 @@ export const MediaDetailModal: React.FC<MediaDetailModalProps> = ({
                       )}
                     </div>
                     <p className="mt-2 truncate text-sm font-medium text-[#F1F5F9] group-hover:text-white">
-                      {sug.title}
+                      {cleanSugTitle}
                     </p>
                     <p className="font-mono-data truncate text-xs text-[#94A3B8]">
-                      {[sug.year ? String(sug.year) : null, sug.rating ? `★ ${sug.rating}` : null]
+                      {[
+                        isTvEpisode(sug) ? parseTvEpisodeInfo(sug).seriesName : null,
+                        sug.year ? String(sug.year) : null,
+                        sug.rating ? `★ ${sug.rating}` : null,
+                      ]
                         .filter(Boolean)
                         .join(' · ') || sug.extension.replace('.', '').toUpperCase()}
                     </p>

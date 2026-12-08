@@ -25,6 +25,7 @@ import {
   ServerCatalogResponse,
   ServerConfigResponse,
   ServerDirectoryConfig,
+  ShortsCreatorFeed,
   TranscodeQuality,
   TranscodeTestResponse,
   TranscodingConfig,
@@ -1214,3 +1215,18 @@ export async function searchAniList(
   return data.results || [];
 }
 
+export async function fetchShortsCreatorFeed(
+  query: string,
+  refresh = false,
+  platform?: 'youtube' | 'tiktok' | 'instagram'
+): Promise<ShortsCreatorFeed> {
+  const params = new URLSearchParams({ q: query });
+  if (refresh) params.set('refresh', '1');
+  if (platform) params.set('platform', platform);
+  const res = await fetch(`/api/shorts/feed?${params.toString()}`);
+  const data = (await res.json().catch(() => ({}))) as ShortsCreatorFeed & { error?: string };
+  if (!res.ok) {
+    throw new Error(data.error || `Could not load Shorts feed (${res.status})`);
+  }
+  return data;
+}
