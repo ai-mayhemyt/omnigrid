@@ -14,6 +14,7 @@ import {
 import { LrcLine, MediaItem } from '../types/omnigrid';
 import {
   compareLibraryTracksByMetadata,
+  findMatchingAlbumForTrack,
   formatBytes,
   formatDuration,
   getParentFolder,
@@ -23,6 +24,7 @@ import {
 import { MediaArtwork } from './MediaArtwork';
 
 interface MusicViewProps {
+  titleOverride?: string;
   tracks: MediaItem[];
   activeTrack: MediaItem | null;
   isPlaying: boolean;
@@ -51,6 +53,7 @@ export function computeTrackAlbumKey(track: MediaItem): string {
 }
 
 export const MusicView: React.FC<MusicViewProps> = ({
+  titleOverride,
   tracks,
   activeTrack,
   isPlaying,
@@ -255,7 +258,10 @@ export const MusicView: React.FC<MusicViewProps> = ({
   const openAlbumForTrack = (track: MediaItem) => {
     setSearch('');
     setTab('albums');
-    setSelectedAlbumKey(computeTrackAlbumKey(track));
+    const matched = findMatchingAlbumForTrack(allAlbums, track);
+    setSelectedAlbumKey(
+      matched ? `${matched.album}::${matched.artist}` : computeTrackAlbumKey(track)
+    );
   };
 
   const selectedAlbumYear = selectedAlbum?.tracks.find((t) => t.year)?.year;
@@ -266,9 +272,11 @@ export const MusicView: React.FC<MusicViewProps> = ({
       {/* Header & Controls */}
       <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
         <div>
-          <h1 className="font-display text-2xl font-bold text-[#F1F5F9]">Music Studio</h1>
+          <h1 className="font-display text-2xl font-bold text-[#F1F5F9]">
+            {titleOverride || 'Music Studio'}
+          </h1>
           <p className="text-xs text-[#94A3B8]">
-            {tracks.length} tracks · Click any cover art to open its Album Page or launch Full-Screen
+            {tracks.length} tracks · {allAlbums.length} albums · Click any cover art to open its Album Page or launch Full-Screen
             Player
           </p>
         </div>

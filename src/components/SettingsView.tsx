@@ -11,6 +11,7 @@ import {
   Film,
   Folder,
   FolderOpen,
+  FolderSearch,
   Gamepad2,
   HardDrive,
   Headphones,
@@ -37,7 +38,11 @@ import {
   AutoWatchConfig,
   BridgeSettings,
   BridgeVerifyResponse,
+  CustomLibraryConfig,
+  CustomLibraryKind,
+  DiscoveredLibraryCandidate,
   HistoryImportResult,
+  LibraryVisibilityMode,
   OmniGridThemePreset,
   ScrobbleConfig,
   ServerBrowseResponse,
@@ -48,6 +53,7 @@ import {
 } from '../types/omnigrid';
 import {
   browseServerDirectory,
+  discoverServerLibraries,
   fetchAutoWatchConfig,
   saveAutoWatchConfig,
   triggerAutoWatchRun,
@@ -65,6 +71,8 @@ interface SettingsViewProps {
   serverConfigPath: string;
   serverCatalogCounts?: ServerCatalogResponse['counts'];
   serverCatalogErrors?: Record<string, string>;
+  serverCustomCounts?: Record<string, number>;
+  libraryItemCounts?: Record<string, number>;
   connectedServer: BridgeVerifyResponse | null;
   connectionError: string | null;
   isConnecting: boolean;
@@ -128,6 +136,7 @@ const DIRECTORY_FIELDS: Array<{
   key: DirectoryFieldKey;
   multiKey: MultiDirectoryFieldKey;
   countKey: keyof ServerCatalogResponse['counts'];
+  pillarKey: string;
   label: string;
   envVar: string;
   placeholderLinux: string;
@@ -139,6 +148,7 @@ const DIRECTORY_FIELDS: Array<{
     key: 'youtubeDir',
     multiKey: 'youtubeDirs',
     countKey: 'youtube',
+    pillarKey: 'youtube',
     label: 'YouTube Downloads Folders',
     envVar: 'OMNIGRID_YOUTUBE_DIR',
     placeholderLinux: '/home/user/MediaGrabber/YouTube',
@@ -150,6 +160,7 @@ const DIRECTORY_FIELDS: Array<{
     key: 'galleryDir',
     multiKey: 'galleryDirs',
     countKey: 'gallery',
+    pillarKey: 'shorts',
     label: 'Shorts, TikTok & Gallery Folders',
     envVar: 'OMNIGRID_GALLERY_DIR',
     placeholderLinux: '/home/user/MediaGrabber/Gallery',
@@ -161,6 +172,7 @@ const DIRECTORY_FIELDS: Array<{
     key: 'moviesDir',
     multiKey: 'moviesDirs',
     countKey: 'movies',
+    pillarKey: 'movies',
     label: 'Movies Folders',
     envVar: 'OMNIGRID_MOVIES_DIR',
     placeholderLinux: '/media/Movies',
@@ -172,6 +184,7 @@ const DIRECTORY_FIELDS: Array<{
     key: 'tvDir',
     multiKey: 'tvDirs',
     countKey: 'tvShows',
+    pillarKey: 'tv',
     label: 'TV Shows Folders',
     envVar: 'OMNIGRID_TV_DIR',
     placeholderLinux: '/media/TV Shows',
@@ -183,6 +196,7 @@ const DIRECTORY_FIELDS: Array<{
     key: 'musicDir',
     multiKey: 'musicDirs',
     countKey: 'music',
+    pillarKey: 'music',
     label: 'Music Folders',
     envVar: 'OMNIGRID_MUSIC_DIR',
     placeholderLinux: '/media/Music',
@@ -194,6 +208,7 @@ const DIRECTORY_FIELDS: Array<{
     key: 'comicsDir',
     multiKey: 'comicsDirs',
     countKey: 'comics',
+    pillarKey: 'comics',
     label: 'Comics Folders',
     envVar: 'OMNIGRID_COMICS_DIR',
     placeholderLinux: '/media/Comics',
@@ -205,6 +220,7 @@ const DIRECTORY_FIELDS: Array<{
     key: 'booksDir',
     multiKey: 'booksDirs',
     countKey: 'books',
+    pillarKey: 'books',
     label: 'Books Folders',
     envVar: 'OMNIGRID_BOOKS_DIR',
     placeholderLinux: '/media/Books',
@@ -216,6 +232,7 @@ const DIRECTORY_FIELDS: Array<{
     key: 'audiobooksDir',
     multiKey: 'audiobooksDirs',
     countKey: 'audiobooks',
+    pillarKey: 'books',
     label: 'Audiobooks Folders',
     envVar: 'OMNIGRID_AUDIOBOOKS_DIR',
     placeholderLinux: '/media/Audiobooks',
@@ -223,6 +240,26 @@ const DIRECTORY_FIELDS: Array<{
     hint: 'Supports .m4b, .mp3, .m4a with resume position & 0.75x–2.0x speed.',
     icon: <Headphones size={16} className="text-[#F59E0B]" />,
   },
+];
+
+const CUSTOM_KIND_OPTIONS: Array<{ value: CustomLibraryKind; label: string; accent: string }> = [
+  { value: 'movies', label: 'Movies / Films', accent: '#2563EB' },
+  { value: 'tv', label: 'TV / Anime Series', accent: '#3B82F6' },
+  { value: 'youtube', label: 'YouTube / Channels', accent: '#EF4444' },
+  { value: 'shorts', label: 'Shorts / Clips / Photos', accent: '#EC4899' },
+  { value: 'music', label: 'Music / Audio', accent: '#06B6D4' },
+  { value: 'comics', label: 'Comics / Manga', accent: '#A855F7' },
+  { value: 'books', label: 'Books / PDFs', accent: '#8B5CF6' },
+  { value: 'audiobooks', label: 'Audiobooks', accent: '#F59E0B' },
+  { value: 'mixed', label: 'Mixed Media', accent: '#10B981' },
+];
+
+const NON_FOLDER_LIBRARIES: Array<{ id: string; label: string; hint: string }> = [
+  { id: 'livetv', label: 'Live TV', hint: 'Shown when M3U channels exist' },
+  { id: 'podcasts', label: 'Podcasts', hint: 'Shown when RSS feeds are added' },
+  { id: 'collections', label: 'Collections & Offline', hint: 'Shown when collections or pins exist' },
+  { id: 'radio', label: 'Live Radio', hint: 'Preset & custom ICY radio stations' },
+  { id: 'grab', label: 'Remote Grab', hint: 'Shown when MediaGrabber bridge is active' },
 ];
 
 function getDraftDirs(
@@ -244,6 +281,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   serverConfigPath,
   serverCatalogCounts,
   serverCatalogErrors,
+  serverCustomCounts,
+  libraryItemCounts,
   connectedServer,
   connectionError,
   isConnecting,
@@ -288,12 +327,26 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [autoWatch, setAutoWatch] = useState<AutoWatchConfig | null>(null);
   const [autoWatchRunning, setAutoWatchRunning] = useState(false);
 
+  // Auto-detect libraries state
+  const [discoverRootPath, setDiscoverRootPath] = useState('');
+  const [discoveringLibs, setDiscoveringLibs] = useState(false);
+  const [discoverError, setDiscoverError] = useState<string | null>(null);
+  const [discoveredCandidates, setDiscoveredCandidates] = useState<
+    Array<
+      DiscoveredLibraryCandidate & {
+        selected: boolean;
+        customName: string;
+        targetKind: CustomLibraryKind;
+      }
+    >
+  >([]);
+
   // Server Folder Browser Modal state
-  const [browsingTarget, setBrowsingTarget] = useState<{
-    key: DirectoryFieldKey;
-    multiKey: MultiDirectoryFieldKey;
-    index: number;
-  } | null>(null);
+  type BrowseTarget =
+    | { mode: 'builtin'; key: DirectoryFieldKey; multiKey: MultiDirectoryFieldKey; index: number }
+    | { mode: 'custom'; customIndex: number; dirIndex: number }
+    | { mode: 'discoverRoot' };
+  const [browsingTarget, setBrowsingTarget] = useState<BrowseTarget | null>(null);
   const [browseData, setBrowseData] = useState<ServerBrowseResponse | null>(null);
   const [browseLoading, setBrowseLoading] = useState(false);
   const [browseError, setBrowseError] = useState<string | null>(null);
@@ -349,12 +402,51 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     }));
   };
 
+  const getVisibilityMode = (libKey: string): LibraryVisibilityMode => {
+    const mode = serverDraft.libraryStates?.[libKey];
+    if (mode === 'enabled' || mode === 'disabled' || mode === 'auto') return mode;
+    return 'auto';
+  };
+
+  const setVisibilityMode = (libKey: string, mode: LibraryVisibilityMode) => {
+    setServerDraft((prev) => ({
+      ...prev,
+      libraryStates: {
+        ...(prev.libraryStates || {}),
+        [libKey]: mode,
+      },
+    }));
+  };
+
+  const customLibrariesDraft: CustomLibraryConfig[] = serverDraft.customLibraries || [];
+
+  const updateCustomLibraries = (updater: (prev: CustomLibraryConfig[]) => CustomLibraryConfig[]) => {
+    setServerDraft((prev) => ({
+      ...prev,
+      customLibraries: updater(prev.customLibraries || []),
+    }));
+  };
+
+  const addBlankCustomLibrary = () => {
+    const idx = customLibrariesDraft.length + 1;
+    const newLib: CustomLibraryConfig = {
+      id: `custom_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+      name: `Custom Library ${idx}`,
+      kind: 'movies',
+      dirs: [''],
+      enabled: true,
+      accentColor: '#2563EB',
+      visibility: 'auto',
+    };
+    updateCustomLibraries((list) => [...list, newLib]);
+  };
+
   const openDirectoryBrowser = async (
     key: DirectoryFieldKey,
     multiKey: MultiDirectoryFieldKey,
     index: number
   ) => {
-    setBrowsingTarget({ key, multiKey, index });
+    setBrowsingTarget({ mode: 'builtin', key, multiKey, index });
     setBrowseError(null);
     setBrowseLoading(true);
     try {
@@ -362,7 +454,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       const startPath = dirs[index]?.trim() || dirs[0]?.trim() || undefined;
       const data = await browseServerDirectory(startPath);
       if (data.error) {
-        // Fallback to home directory if current path doesn't exist
         const homeData = await browseServerDirectory();
         setBrowseData(homeData);
         setBrowseError(data.error);
@@ -373,6 +464,171 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       setBrowseError(err instanceof Error ? err.message : 'Unable to list server folders.');
     } finally {
       setBrowseLoading(false);
+    }
+  };
+
+  const openCustomDirectoryBrowser = async (customIndex: number, dirIndex: number) => {
+    setBrowsingTarget({ mode: 'custom', customIndex, dirIndex });
+    setBrowseError(null);
+    setBrowseLoading(true);
+    try {
+      const dirs = customLibrariesDraft[customIndex]?.dirs || [];
+      const startPath = dirs[dirIndex]?.trim() || dirs[0]?.trim() || undefined;
+      const data = await browseServerDirectory(startPath);
+      if (data.error) {
+        const homeData = await browseServerDirectory();
+        setBrowseData(homeData);
+        setBrowseError(data.error);
+      } else {
+        setBrowseData(data);
+      }
+    } catch (err) {
+      setBrowseError(err instanceof Error ? err.message : 'Unable to list server folders.');
+    } finally {
+      setBrowseLoading(false);
+    }
+  };
+
+  const openDiscoverRootBrowser = async () => {
+    setBrowsingTarget({ mode: 'discoverRoot' });
+    setBrowseError(null);
+    setBrowseLoading(true);
+    try {
+      const startPath = discoverRootPath.trim() || undefined;
+      const data = await browseServerDirectory(startPath);
+      if (data.error) {
+        const homeData = await browseServerDirectory();
+        setBrowseData(homeData);
+        setBrowseError(data.error);
+      } else {
+        setBrowseData(data);
+      }
+    } catch (err) {
+      setBrowseError(err instanceof Error ? err.message : 'Unable to list server folders.');
+    } finally {
+      setBrowseLoading(false);
+    }
+  };
+
+  const handleAutoDetectLibraries = async (overridePath?: string) => {
+    setDiscoveringLibs(true);
+    setDiscoverError(null);
+    try {
+      const targetRoot = (overridePath !== undefined ? overridePath : discoverRootPath).trim() || undefined;
+      const res = await discoverServerLibraries(targetRoot);
+      const list = (res.candidates || []).map((cand) => ({
+        ...cand,
+        selected: !cand.alreadyConfigured,
+        customName: cand.suggestedName,
+        targetKind: cand.suggestedKind,
+      }));
+      setDiscoveredCandidates(list);
+      if (list.length === 0) {
+        setDiscoverError('No media subfolders detected in that location. Try picking a parent drive or media folder.');
+      }
+    } catch (err) {
+      setDiscoverError(err instanceof Error ? err.message : 'Auto-detect scan failed.');
+    } finally {
+      setDiscoveringLibs(false);
+    }
+  };
+
+  const handleApplyDiscoveredLibraries = async () => {
+    const picked = discoveredCandidates.filter((c) => c.selected);
+    if (picked.length === 0) return;
+
+    const cleanArr = (arr: string[]) =>
+      Array.from(new Set(arr.map((x) => x.trim()).filter(Boolean)));
+
+    const nextDraft: ServerDirectoryConfig = {
+      ...serverDraft,
+      libraryStates: { ...(serverDraft.libraryStates || {}) },
+      customLibraries: [...(serverDraft.customLibraries || [])],
+    };
+
+    const appendBuiltin = (
+      singleKey: DirectoryFieldKey,
+      multiKey: MultiDirectoryFieldKey,
+      dirPath: string
+    ) => {
+      const merged = cleanArr([...getDraftDirs(nextDraft, singleKey, multiKey), dirPath]);
+      nextDraft[singleKey] = merged[0] || '';
+      nextDraft[multiKey] = merged;
+    };
+
+    for (const cand of picked) {
+      const lowerName = cand.customName.trim().toLowerCase();
+      const standardNames = new Set([
+        'movies',
+        'films',
+        'tv',
+        'tv shows',
+        'shows',
+        'youtube',
+        'shorts',
+        'shorts & gallery',
+        'gallery',
+        'tiktok',
+        'music',
+        'comics',
+        'books',
+        'audiobooks',
+      ]);
+      const isBuiltInMatch =
+        Boolean(cand.builtInField) &&
+        (cand.targetKind === cand.suggestedKind || standardNames.has(lowerName));
+
+      if (isBuiltInMatch) {
+        if (cand.targetKind === 'movies') {
+          appendBuiltin('moviesDir', 'moviesDirs', cand.path);
+          nextDraft.libraryStates!['movies'] = 'auto';
+        } else if (cand.targetKind === 'tv') {
+          appendBuiltin('tvDir', 'tvDirs', cand.path);
+          nextDraft.libraryStates!['tv'] = 'auto';
+        } else if (cand.targetKind === 'youtube') {
+          appendBuiltin('youtubeDir', 'youtubeDirs', cand.path);
+          nextDraft.libraryStates!['youtube'] = 'auto';
+        } else if (cand.targetKind === 'shorts') {
+          appendBuiltin('galleryDir', 'galleryDirs', cand.path);
+          nextDraft.libraryStates!['shorts'] = 'auto';
+        } else if (cand.targetKind === 'music') {
+          appendBuiltin('musicDir', 'musicDirs', cand.path);
+          nextDraft.libraryStates!['music'] = 'auto';
+        } else if (cand.targetKind === 'comics') {
+          appendBuiltin('comicsDir', 'comicsDirs', cand.path);
+          nextDraft.libraryStates!['comics'] = 'auto';
+        } else if (cand.targetKind === 'books') {
+          appendBuiltin('booksDir', 'booksDirs', cand.path);
+          nextDraft.libraryStates!['books'] = 'auto';
+        } else if (cand.targetKind === 'audiobooks') {
+          appendBuiltin('audiobooksDir', 'audiobooksDirs', cand.path);
+          nextDraft.libraryStates!['books'] = 'auto';
+        }
+      } else {
+        const existingCustom = nextDraft.customLibraries!.find(
+          (c) => c.name.trim().toLowerCase() === lowerName
+        );
+        const kindMeta = CUSTOM_KIND_OPTIONS.find((k) => k.value === cand.targetKind);
+        if (existingCustom) {
+          existingCustom.dirs = cleanArr([...existingCustom.dirs, cand.path]);
+        } else {
+          nextDraft.customLibraries!.push({
+            id: `custom_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+            name: cand.customName.trim() || cand.suggestedName,
+            kind: cand.targetKind,
+            dirs: [cand.path],
+            enabled: true,
+            accentColor: kindMeta?.accent || '#2563EB',
+            visibility: 'auto',
+          });
+        }
+      }
+    }
+
+    setServerDraft(nextDraft);
+    setDiscoveredCandidates([]);
+    if (serverConfigLoaded) {
+      await onSaveServerConfig(nextDraft);
     }
   };
 
@@ -419,6 +675,14 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     const booksDirs = cleanDirs('booksDir', 'booksDirs');
     const audiobooksDirs = cleanDirs('audiobooksDir', 'audiobooksDirs');
 
+    const cleanedCustom = (serverDraft.customLibraries || [])
+      .map((lib) => ({
+        ...lib,
+        name: lib.name.trim() || 'Custom Library',
+        dirs: Array.from(new Set((lib.dirs || []).map((d) => d.trim()).filter(Boolean))),
+      }))
+      .filter((lib) => lib.name.length > 0);
+
     await onSaveServerConfig({
       moviesDir: moviesDirs[0] || '',
       tvDir: tvDirs[0] || '',
@@ -436,6 +700,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       comicsDirs,
       booksDirs,
       audiobooksDirs,
+      libraryStates: serverDraft.libraryStates || {},
+      customLibraries: cleanedCustom,
     });
   };
 
@@ -505,9 +771,13 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         <div className="space-y-4">
           {DIRECTORY_FIELDS.map((field) => {
             const count = serverCatalogCounts?.[field.countKey] ?? 0;
+            const totalLibCount = libraryItemCounts?.[field.pillarKey] ?? count;
             const err = serverCatalogErrors?.[field.key];
             const dirs = getDraftDirs(serverDraft, field.key, field.multiKey);
             const hasAnyPath = dirs.some((d) => d.trim().length > 0);
+            const visMode = getVisibilityMode(field.pillarKey);
+            const isEffectiveOff =
+              visMode === 'disabled' || (visMode === 'auto' && totalLibCount === 0);
             return (
               <div
                 key={field.key}
@@ -522,18 +792,45 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     </span>
                   </div>
 
-                  <div className="flex items-center gap-3">
+                  <div className="flex flex-wrap items-center gap-2.5">
                     <span className="font-mono-data text-xs text-[#94A3B8]">
-                      {hasAnyPath ? (
-                        err ? (
-                          <span className="text-red-400">Path error</span>
-                        ) : (
-                          <span className="text-emerald-400">{count} items indexed</span>
-                        )
+                      {err ? (
+                        <span className="text-red-400">Path error</span>
+                      ) : hasAnyPath ? (
+                        <span className={count > 0 ? 'text-emerald-400' : 'text-[#94A3B8]'}>
+                          {count} items{isEffectiveOff ? ' · Hidden' : ''}
+                        </span>
+                      ) : isEffectiveOff ? (
+                        'Empty · Off by default'
                       ) : (
-                        'Not set'
+                        'Forced On'
                       )}
                     </span>
+
+                    {/* Auto / On / Off Library Toggle */}
+                    <div
+                      role="group"
+                      aria-label={`${field.label} visibility`}
+                      className="inline-flex items-center rounded-md border border-[#1E293B] bg-[#111622] p-0.5"
+                    >
+                      {(['auto', 'enabled', 'disabled'] as const).map((m) => (
+                        <button
+                          key={m}
+                          type="button"
+                          onClick={() => setVisibilityMode(field.pillarKey, m)}
+                          className={`rounded px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide transition-colors whitespace-nowrap shrink-0 ${
+                            visMode === m
+                              ? m === 'disabled'
+                                ? 'bg-slate-700 text-slate-200'
+                                : 'bg-[#2563EB] text-white'
+                              : 'text-[#94A3B8] hover:text-white'
+                          }`}
+                        >
+                          {m === 'auto' ? 'Auto' : m === 'enabled' ? 'On' : 'Off'}
+                        </button>
+                      ))}
+                    </div>
+
                     <button
                       type="button"
                       onClick={() => updateFolderList(field.key, field.multiKey, [...dirs, ''])}
@@ -603,6 +900,382 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               </div>
             );
           })}
+        </div>
+
+        {/* Non-Folder Library Visibility Controls */}
+        <div className="space-y-3 rounded-lg border border-[#1E293B]/80 bg-[#0A0D14]/60 p-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h3 className="font-display text-sm font-semibold text-[#F1F5F9]">
+                Feature &amp; Stream Libraries (Auto Hides Empty)
+              </h3>
+              <p className="text-[11px] text-[#94A3B8]">
+                In <span className="text-[#F1F5F9]">Auto</span> mode, libraries with 0 files or feeds stay disabled and hidden until content is added, or force them On / Off anytime.
+              </p>
+            </div>
+          </div>
+          <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
+            {NON_FOLDER_LIBRARIES.map((lib) => {
+              const vis = getVisibilityMode(lib.id);
+              const count = libraryItemCounts?.[lib.id] ?? 0;
+              return (
+                <div
+                  key={lib.id}
+                  className="flex items-center justify-between gap-2 rounded-lg border border-[#1E293B] bg-[#111622]/80 px-3 py-2.5"
+                >
+                  <div className="min-w-0">
+                    <p className="truncate text-xs font-semibold text-[#F1F5F9]">{lib.label}</p>
+                    <p className="font-mono-data truncate text-[10px] text-[#94A3B8]">
+                      {count} active · {vis === 'disabled' ? 'Off' : vis === 'enabled' ? 'On' : count > 0 ? 'Auto On' : 'Auto Off'}
+                    </p>
+                  </div>
+                  <div className="inline-flex shrink-0 items-center rounded-md border border-[#1E293B] bg-[#0A0D14] p-0.5">
+                    {(['auto', 'enabled', 'disabled'] as const).map((m) => (
+                      <button
+                        key={m}
+                        type="button"
+                        onClick={() => setVisibilityMode(lib.id, m)}
+                        className={`rounded px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide whitespace-nowrap ${
+                          vis === m
+                            ? m === 'disabled'
+                              ? 'bg-slate-700 text-slate-200'
+                              : 'bg-[#2563EB] text-white'
+                            : 'text-[#94A3B8] hover:text-white'
+                        }`}
+                      >
+                        {m === 'auto' ? 'Auto' : m === 'enabled' ? 'On' : 'Off'}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+
+        {/* Auto-Detect Libraries Scanner */}
+        <div className="space-y-3 rounded-lg border border-[#1E293B]/80 bg-[#0A0D14]/60 p-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h3 className="flex items-center gap-2 font-display text-sm font-semibold text-[#F1F5F9]">
+                <FolderSearch size={15} className="text-[#38BDF8]" />
+                <span>Auto-Detect Libraries</span>
+              </h3>
+              <p className="text-[11px] text-[#94A3B8]">
+                Point to a drive or root folder (or leave blank to scan common server paths) to automatically discover and classify media folders into built-in or custom libraries.
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap gap-2">
+            <input
+              type="text"
+              value={discoverRootPath}
+              onChange={(e) => setDiscoverRootPath(e.target.value)}
+              placeholder={
+                isWindowsHost
+                  ? 'Optional root folder (e.g. D:\\Media or leave empty)'
+                  : 'Optional root folder (e.g. /media or leave empty)'
+              }
+              aria-label="Auto-detect root directory"
+              className="h-9 min-w-[200px] flex-1 rounded-lg border border-[#1E293B] bg-[#07090F] px-3 font-mono-data text-xs text-[#F1F5F9] placeholder:text-[#94A3B8]/50"
+            />
+            <button
+              type="button"
+              onClick={openDiscoverRootBrowser}
+              className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-[#1E293B] bg-[#111622] px-3 text-xs font-medium text-[#F1F5F9] hover:border-[#2563EB] whitespace-nowrap shrink-0"
+            >
+              <FolderOpen size={14} className="text-[#38BDF8]" />
+              Browse
+            </button>
+            <button
+              type="button"
+              disabled={discoveringLibs}
+              onClick={() => handleAutoDetectLibraries()}
+              className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-[#06B6D4] px-3.5 text-xs font-semibold text-[#07090F] hover:bg-[#22D3EE] disabled:opacity-50 whitespace-nowrap shrink-0"
+            >
+              <FolderSearch size={14} />
+              {discoveringLibs ? 'Scanning...' : 'Auto-Detect Libraries'}
+            </button>
+          </div>
+
+          {discoverError && <p className="text-xs text-amber-400">{discoverError}</p>}
+
+          {discoveredCandidates.length > 0 && (
+            <div className="space-y-2.5 pt-1">
+              <div className="max-h-72 space-y-2 overflow-y-auto pr-1">
+                {discoveredCandidates.map((cand, i) => (
+                  <div
+                    key={cand.path}
+                    className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[#1E293B] bg-[#111622] px-3 py-2"
+                  >
+                    <label className="flex min-w-0 flex-1 items-center gap-2.5 text-xs">
+                      <input
+                        type="checkbox"
+                        checked={cand.selected}
+                        onChange={(e) =>
+                          setDiscoveredCandidates((prev) =>
+                            prev.map((row, idx) =>
+                              idx === i ? { ...row, selected: e.target.checked } : row
+                            )
+                          )
+                        }
+                        className="h-4 w-4 shrink-0 accent-[#06B6D4]"
+                      />
+                      <div className="min-w-0 flex-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <input
+                            type="text"
+                            value={cand.customName}
+                            onChange={(e) =>
+                              setDiscoveredCandidates((prev) =>
+                                prev.map((row, idx) =>
+                                  idx === i ? { ...row, customName: e.target.value } : row
+                                )
+                              )
+                            }
+                            aria-label={`Library name for ${cand.path}`}
+                            className="h-7 w-40 rounded border border-[#1E293B] bg-[#07090F] px-2 text-xs font-semibold text-[#F1F5F9]"
+                          />
+                          <span className="font-mono-data text-[11px] text-emerald-400">
+                            {cand.fileCount} files
+                          </span>
+                          {cand.alreadyConfigured && (
+                            <span className="font-mono-data text-[10px] text-[#94A3B8]">
+                              Already added
+                            </span>
+                          )}
+                        </div>
+                        <p className="font-mono-data mt-0.5 truncate text-[11px] text-[#94A3B8]">
+                          {cand.path}
+                        </p>
+                      </div>
+                    </label>
+
+                    <select
+                      value={cand.targetKind}
+                      onChange={(e) =>
+                        setDiscoveredCandidates((prev) =>
+                          prev.map((row, idx) =>
+                            idx === i
+                              ? { ...row, targetKind: e.target.value as CustomLibraryKind }
+                              : row
+                          )
+                        )
+                      }
+                      aria-label={`Media type for ${cand.customName}`}
+                      className="h-8 rounded border border-[#1E293B] bg-[#07090F] px-2 text-xs text-[#F1F5F9]"
+                    >
+                      {CUSTOM_KIND_OPTIONS.map((opt) => (
+                        <option key={opt.value} value={opt.value}>
+                          {opt.label}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                ))}
+              </div>
+              <div className="flex items-center justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setDiscoveredCandidates([])}
+                  className="rounded-lg border border-[#1E293B] bg-[#111622] px-3 py-1.5 text-xs text-[#94A3B8] hover:text-white"
+                >
+                  Dismiss
+                </button>
+                <button
+                  type="button"
+                  disabled={!discoveredCandidates.some((c) => c.selected) || isSavingServerConfig}
+                  onClick={handleApplyDiscoveredLibraries}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-[#2563EB] px-4 py-1.5 text-xs font-semibold text-white hover:bg-[#1D4ED8] disabled:opacity-50 whitespace-nowrap"
+                >
+                  <Plus size={13} />
+                  Add Selected &amp; Scan
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+
+        {/* Custom User-Defined Libraries */}
+        <div className="space-y-3 rounded-lg border border-[#1E293B]/80 bg-[#0A0D14]/60 p-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h3 className="font-display text-sm font-semibold text-[#F1F5F9]">
+                Your Custom Libraries ({customLibrariesDraft.length})
+              </h3>
+              <p className="text-[11px] text-[#94A3B8]">
+                Create separate libraries like Anime, Documentaries, Stand-up, or 4K Remuxes with their own Sidebar entry and Home shelf.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={addBlankCustomLibrary}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-[#1E293B] bg-[#111622] px-3 py-1.5 text-xs font-medium text-[#38BDF8] hover:border-[#2563EB] hover:text-white whitespace-nowrap shrink-0"
+            >
+              <Plus size={13} />
+              Add Custom Library
+            </button>
+          </div>
+
+          {customLibrariesDraft.length > 0 && (
+            <div className="space-y-3">
+              {customLibrariesDraft.map((lib, cIdx) => {
+                const count = serverCustomCounts?.[lib.id] ?? 0;
+                const vis = lib.visibility || getVisibilityMode(`custom:${lib.id}`);
+                const folders = lib.dirs && lib.dirs.length > 0 ? lib.dirs : [''];
+                return (
+                  <div
+                    key={lib.id}
+                    className="space-y-2.5 rounded-lg border border-[#1E293B] bg-[#111622]/75 p-3.5"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <input
+                          type="text"
+                          value={lib.name}
+                          onChange={(e) =>
+                            updateCustomLibraries((list) =>
+                              list.map((row, idx) =>
+                                idx === cIdx ? { ...row, name: e.target.value } : row
+                              )
+                            )
+                          }
+                          placeholder="Library Name (e.g. Anime)"
+                          aria-label="Custom library name"
+                          className="h-8 w-44 rounded border border-[#1E293B] bg-[#07090F] px-2.5 text-xs font-semibold text-[#F1F5F9]"
+                        />
+                        <select
+                          value={lib.kind}
+                          onChange={(e) => {
+                            const nextKind = e.target.value as CustomLibraryKind;
+                            const nextAccent =
+                              CUSTOM_KIND_OPTIONS.find((k) => k.value === nextKind)?.accent ||
+                              lib.accentColor;
+                            updateCustomLibraries((list) =>
+                              list.map((row, idx) =>
+                                idx === cIdx ? { ...row, kind: nextKind, accentColor: nextAccent } : row
+                              )
+                            );
+                          }}
+                          aria-label="Custom library media type"
+                          className="h-8 rounded border border-[#1E293B] bg-[#07090F] px-2 text-xs text-[#F1F5F9]"
+                        >
+                          {CUSTOM_KIND_OPTIONS.map((opt) => (
+                            <option key={opt.value} value={opt.value}>
+                              {opt.label}
+                            </option>
+                          ))}
+                        </select>
+                        <span className="font-mono-data text-[11px] text-[#94A3B8]">
+                          {count} items
+                        </span>
+                      </div>
+
+                      <div className="flex items-center gap-2">
+                        <div className="inline-flex items-center rounded-md border border-[#1E293B] bg-[#0A0D14] p-0.5">
+                          {(['auto', 'enabled', 'disabled'] as const).map((m) => (
+                            <button
+                              key={m}
+                              type="button"
+                              onClick={() =>
+                                updateCustomLibraries((list) =>
+                                  list.map((row, idx) =>
+                                    idx === cIdx ? { ...row, visibility: m } : row
+                                  )
+                                )
+                              }
+                              className={`rounded px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide whitespace-nowrap ${
+                                vis === m
+                                  ? m === 'disabled'
+                                    ? 'bg-slate-700 text-slate-200'
+                                    : 'bg-[#2563EB] text-white'
+                                  : 'text-[#94A3B8] hover:text-white'
+                              }`}
+                            >
+                              {m === 'auto' ? 'Auto' : m === 'enabled' ? 'On' : 'Off'}
+                            </button>
+                          ))}
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            updateCustomLibraries((list) =>
+                              list.map((row, idx) =>
+                                idx === cIdx ? { ...row, dirs: [...folders, ''] } : row
+                              )
+                            )
+                          }
+                          className="inline-flex items-center gap-1 rounded border border-[#1E293B] bg-[#0A0D14] px-2 py-1 text-[11px] text-[#38BDF8] hover:border-[#2563EB] whitespace-nowrap"
+                        >
+                          <Plus size={11} />
+                          Folder
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            updateCustomLibraries((list) => list.filter((_, idx) => idx !== cIdx))
+                          }
+                          aria-label={`Delete custom library ${lib.name}`}
+                          className="flex h-7 w-7 items-center justify-center rounded border border-[#1E293B] bg-[#0A0D14] text-[#94A3B8] hover:border-red-500/40 hover:text-red-400"
+                        >
+                          <Trash2 size={13} />
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="space-y-2">
+                      {folders.map((dirVal, dIdx) => (
+                        <div key={`${lib.id}_${dIdx}`} className="flex gap-2">
+                          <input
+                            type="text"
+                            value={dirVal}
+                            onChange={(e) => {
+                              const nextDirs = [...folders];
+                              nextDirs[dIdx] = e.target.value;
+                              updateCustomLibraries((list) =>
+                                list.map((row, idx) =>
+                                  idx === cIdx ? { ...row, dirs: nextDirs } : row
+                                )
+                              );
+                            }}
+                            placeholder={isWindowsHost ? 'D:\\Media\\Custom' : '/media/Custom'}
+                            className="h-9 min-w-0 flex-1 rounded-lg border border-[#1E293B] bg-[#07090F] px-3 font-mono-data text-xs text-[#F1F5F9] placeholder:text-[#94A3B8]/50"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => openCustomDirectoryBrowser(cIdx, dIdx)}
+                            className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-[#1E293B] bg-[#0A0D14] px-3 text-xs font-medium text-[#F1F5F9] hover:border-[#2563EB] whitespace-nowrap shrink-0"
+                          >
+                            <FolderOpen size={14} className="text-[#38BDF8]" />
+                            Browse
+                          </button>
+                          {folders.length > 1 && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                updateCustomLibraries((list) =>
+                                  list.map((row, idx) =>
+                                    idx === cIdx
+                                      ? { ...row, dirs: folders.filter((_, k) => k !== dIdx) }
+                                      : row
+                                  )
+                                )
+                              }
+                              aria-label="Remove folder from custom library"
+                              className="flex h-9 w-9 items-center justify-center rounded-lg border border-[#1E293B] bg-[#0A0D14] text-[#94A3B8] hover:text-red-400 shrink-0"
+                            >
+                              <Trash2 size={14} />
+                            </button>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
         </div>
 
         {serverSaveMessage && (
@@ -1220,8 +1893,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   Select Server Directory
                 </h3>
                 <p className="text-xs text-[#94A3B8]">
-                  {DIRECTORY_FIELDS.find((f) => f.key === browsingTarget.key)?.label} · Folder #
-                  {browsingTarget.index + 1}
+                  {browsingTarget.mode === 'builtin'
+                    ? `${DIRECTORY_FIELDS.find((f) => f.key === browsingTarget.key)?.label} · Folder #${browsingTarget.index + 1}`
+                    : browsingTarget.mode === 'custom'
+                      ? `${customLibrariesDraft[browsingTarget.customIndex]?.name || 'Custom Library'} · Folder #${browsingTarget.dirIndex + 1}`
+                      : 'Root Directory for Auto-Detect Scan'}
                 </p>
               </div>
               <button
@@ -1310,20 +1986,34 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 disabled={!browseData?.currentDir}
                 onClick={() => {
                   if (browseData?.currentDir && browsingTarget) {
-                    const currentDirs = getDraftDirs(
-                      serverDraft,
-                      browsingTarget.key,
-                      browsingTarget.multiKey
-                    );
-                    const nextDirs = [...currentDirs];
-                    nextDirs[browsingTarget.index] = browseData.currentDir;
-                    updateFolderList(browsingTarget.key, browsingTarget.multiKey, nextDirs);
+                    if (browsingTarget.mode === 'builtin') {
+                      const currentDirs = getDraftDirs(
+                        serverDraft,
+                        browsingTarget.key,
+                        browsingTarget.multiKey
+                      );
+                      const nextDirs = [...currentDirs];
+                      nextDirs[browsingTarget.index] = browseData.currentDir;
+                      updateFolderList(browsingTarget.key, browsingTarget.multiKey, nextDirs);
+                    } else if (browsingTarget.mode === 'custom') {
+                      updateCustomLibraries((list) =>
+                        list.map((row, idx) => {
+                          if (idx !== browsingTarget.customIndex) return row;
+                          const nextDirs = [...(row.dirs || [])];
+                          nextDirs[browsingTarget.dirIndex] = browseData.currentDir;
+                          return { ...row, dirs: nextDirs };
+                        })
+                      );
+                    } else if (browsingTarget.mode === 'discoverRoot') {
+                      setDiscoverRootPath(browseData.currentDir);
+                      void handleAutoDetectLibraries(browseData.currentDir);
+                    }
                   }
                   setBrowsingTarget(null);
                 }}
                 className="rounded-lg bg-[#2563EB] px-4 py-2 text-xs font-semibold text-white hover:bg-[#1D4ED8] disabled:opacity-50"
               >
-                Select This Folder
+                {browsingTarget.mode === 'discoverRoot' ? 'Scan This Folder' : 'Select This Folder'}
               </button>
             </div>
           </div>

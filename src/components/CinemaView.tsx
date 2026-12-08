@@ -28,6 +28,7 @@ import { StreamingRail } from './StreamingRail';
 
 interface CinemaViewProps {
   mode?: 'movies' | 'tv' | 'all';
+  titleOverride?: string;
   items: MediaItem[];
   progressMap: Record<string, PlaybackProgress>;
   isRefreshingMetadata?: boolean;
@@ -42,6 +43,7 @@ interface CinemaViewProps {
 
 export const CinemaView: React.FC<CinemaViewProps> = ({
   mode = 'all',
+  titleOverride,
   items,
   progressMap,
   isRefreshingMetadata = false,
@@ -672,7 +674,7 @@ export const CinemaView: React.FC<CinemaViewProps> = ({
         <div className="flex flex-wrap items-center gap-4">
           <div>
             <h2 className="font-display text-xl font-bold text-[#F1F5F9]">
-              {mode === 'movies' ? 'Movies' : mode === 'tv' ? 'TV Shows' : 'Cinema & TV'}
+              {titleOverride || (mode === 'movies' ? 'Movies' : mode === 'tv' ? 'TV Shows' : 'Cinema & TV')}
             </h2>
             <p className="text-xs text-[#94A3B8]">
               {mode === 'tv'

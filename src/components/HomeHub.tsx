@@ -5,6 +5,7 @@ import {
   DownloadCloud,
   Film,
   FolderOpen,
+  FolderSearch,
   Headphones,
   Info,
   Layers,
@@ -19,6 +20,7 @@ import {
 } from 'lucide-react';
 import {
   BridgeVerifyResponse,
+  CustomLibraryConfig,
   LiveTvChannel,
   LiveTvProgram,
   MediaItem,
@@ -54,6 +56,8 @@ interface HomeHubProps {
   liveTvChannels: LiveTvChannel[];
   liveTvPrograms: LiveTvProgram[];
   progressList: PlaybackProgress[];
+  visibleLibraryIds?: Set<string>;
+  customLibraries?: Array<{ config: CustomLibraryConfig; items: MediaItem[]; visible: boolean }>;
   onNavigate: (pillar: PillarId) => void;
   onPlayCinema: (item: MediaItem) => void;
   onPlayMusic: (item: MediaItem) => void;
@@ -79,6 +83,8 @@ export const HomeHub: React.FC<HomeHubProps> = ({
   liveTvChannels,
   liveTvPrograms,
   progressList,
+  visibleLibraryIds,
+  customLibraries = [],
   onNavigate,
   onPlayCinema,
   onPlayMusic,
@@ -140,6 +146,18 @@ export const HomeHub: React.FC<HomeHubProps> = ({
     audiobookItems.forEach((item) =>
       tagged.set(item.id, { item, categoryLabel: 'Audiobook', accent: '#F59E0B' })
     );
+    customLibraries.forEach(({ config, items, visible }) => {
+      if (!visible) return;
+      items.slice(0, 12).forEach((item) => {
+        if (!tagged.has(item.id)) {
+          tagged.set(item.id, {
+            item,
+            categoryLabel: config.name,
+            accent: config.accentColor || '#10B981',
+          });
+        }
+      });
+    });
 
     return Array.from(tagged.values())
       .sort(
@@ -147,7 +165,7 @@ export const HomeHub: React.FC<HomeHubProps> = ({
           (Date.parse(b.item.modifiedAt) || 0) - (Date.parse(a.item.modifiedAt) || 0)
       )
       .slice(0, 18);
-  }, [movies, tvShows, youtubeVideos, musicItems, comics, ebooks, audiobookItems]);
+  }, [movies, tvShows, youtubeVideos, musicItems, comics, ebooks, audiobookItems, customLibraries]);
 
   const spotlightCandidates = useMemo(() => {
     const list: Array<
@@ -206,11 +224,17 @@ export const HomeHub: React.FC<HomeHubProps> = ({
 
   const allPlayableMap = useMemo(() => {
     const map = new Map<string, MediaItem>();
-    [...cinemaItems, ...musicItems, ...audiobookItems, ...bookItems].forEach((item) => {
+    [
+      ...cinemaItems,
+      ...musicItems,
+      ...audiobookItems,
+      ...bookItems,
+      ...customLibraries.flatMap((c) => c.items),
+    ].forEach((item) => {
       map.set(item.id, item);
     });
     return map;
-  }, [cinemaItems, musicItems, audiobookItems, bookItems]);
+  }, [cinemaItems, musicItems, audiobookItems, bookItems, customLibraries]);
 
   const resumableItems = useMemo(
     () =>
@@ -404,6 +428,48 @@ export const HomeHub: React.FC<HomeHubProps> = ({
     },
   ];
 
+  const isLibShown = (id: string) => !visibleLibraryIds || visibleLibraryIds.has(id);
+
+  const visibleMyMediaLibraries = [
+    ...myMediaLibraries.filter((lib) => isLibShown(lib.id)),
+    ...customLibraries
+      .filter((c) => c.visible)
+      .map((c) => {
+        const accent = c.config.accentColor || '#10B981';
+        const icon =
+          c.config.kind === 'music' ? (
+            <Music2 size={20} />
+          ) : c.config.kind === 'tv' ? (
+            <Tv size={20} />
+          ) : c.config.kind === 'youtube' ? (
+            <Youtube size={20} />
+          ) : c.config.kind === 'shorts' ? (
+            <Smartphone size={20} />
+          ) : c.config.kind === 'comics' ? (
+            <Layers size={20} />
+          ) : c.config.kind === 'books' ? (
+            <BookOpen size={20} />
+          ) : c.config.kind === 'audiobooks' ? (
+            <Headphones size={20} />
+          ) : (
+            <Film size={20} />
+          );
+        return {
+          id: `custom:${c.config.id}` as PillarId,
+          label: c.config.name,
+          count: c.items.length,
+          unit: c.items.length === 1 ? 'item' : 'items',
+          accent,
+          icon,
+          gradient: 'from-[#0F172A] via-[#111622] to-[#0A0D14]',
+          previewSrc:
+            c.items.find((i) => i.backdropUrl || i.thumbUrl || i.artworkUrl)?.backdropUrl ||
+            c.items.find((i) => i.thumbUrl || i.artworkUrl)?.thumbUrl ||
+            c.items.find((i) => i.artworkUrl)?.artworkUrl,
+        };
+      }),
+  ];
+
   const renderEmptyShelf = (
     formats: string,
     description: string,
@@ -557,44 +623,70 @@ export const HomeHub: React.FC<HomeHubProps> = ({
 
       {/* Jellyfin-Style "My Media" Libraries Row */}
       <section className="space-y-3">
-        <h2 className="font-display text-lg font-semibold tracking-tight text-[#F1F5F9] md:text-xl">
-          My Media
-        </h2>
-        <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5">
-          {myMediaLibraries.map((lib) => (
-            <button
-              key={lib.id}
-              type="button"
-              onClick={() => onNavigate(lib.id)}
-              className={`group relative overflow-hidden rounded-xl border border-[#1E293B] bg-gradient-to-br ${lib.gradient} p-4 text-left transition-all hover:-translate-y-0.5 hover:border-[#334155]`}
-            >
-              {lib.previewSrc && (
-                <>
-                  <img
-                    src={lib.previewSrc}
-                    alt=""
-                    loading="lazy"
-                    referrerPolicy="no-referrer"
-                    className="pointer-events-none absolute inset-0 h-full w-full object-cover opacity-25 transition-opacity duration-300 group-hover:opacity-40"
-                  />
-                  <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-[#0A0D14]/95 via-[#0A0D14]/60 to-[#0A0D14]/35" />
-                </>
-              )}
-              <div
-                className="relative z-10 flex h-10 w-10 items-center justify-center rounded-lg bg-black/45 backdrop-blur-sm"
-                style={{ color: lib.accent }}
-              >
-                {lib.icon}
-              </div>
-              <div className="relative z-10 mt-4">
-                <p className="font-display text-sm font-semibold text-[#F1F5F9]">{lib.label}</p>
-                <p className="font-mono-data mt-0.5 text-xs text-[#CBD5E1]">
-                  {lib.count} {lib.unit}
-                </p>
-              </div>
-            </button>
-          ))}
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h2 className="font-display text-lg font-semibold tracking-tight text-[#F1F5F9] md:text-xl">
+            My Media
+          </h2>
+          <button
+            type="button"
+            onClick={() => onNavigate('settings')}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-[#1E293B] bg-[#111622] px-3 py-1.5 text-xs font-medium text-[#38BDF8] hover:border-[#2563EB] hover:text-white whitespace-nowrap shrink-0"
+          >
+            <FolderSearch size={13} />
+            Add / Auto-Detect Libraries
+          </button>
         </div>
+
+        {visibleMyMediaLibraries.length > 0 ? (
+          <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5">
+            {visibleMyMediaLibraries.map((lib) => (
+              <button
+                key={lib.id}
+                type="button"
+                onClick={() => onNavigate(lib.id)}
+                className={`group relative overflow-hidden rounded-xl border border-[#1E293B] bg-gradient-to-br ${lib.gradient} p-4 text-left transition-all hover:-translate-y-0.5 hover:border-[#334155]`}
+              >
+                {lib.previewSrc && (
+                  <>
+                    <img
+                      src={lib.previewSrc}
+                      alt=""
+                      loading="lazy"
+                      referrerPolicy="no-referrer"
+                      className="pointer-events-none absolute inset-0 h-full w-full object-cover opacity-25 transition-opacity duration-300 group-hover:opacity-40"
+                    />
+                    <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-[#0A0D14]/95 via-[#0A0D14]/60 to-[#0A0D14]/35" />
+                  </>
+                )}
+                <div
+                  className="relative z-10 flex h-10 w-10 items-center justify-center rounded-lg bg-black/45 backdrop-blur-sm"
+                  style={{ color: lib.accent }}
+                >
+                  {lib.icon}
+                </div>
+                <div className="relative z-10 mt-4">
+                  <p className="font-display text-sm font-semibold text-[#F1F5F9]">{lib.label}</p>
+                  <p className="font-mono-data mt-0.5 text-xs text-[#CBD5E1]">
+                    {lib.count} {lib.unit}
+                  </p>
+                </div>
+              </button>
+            ))}
+          </div>
+        ) : (
+          <div className="flex flex-col justify-between gap-3 rounded-xl border border-dashed border-[#1E293B] bg-[#111622]/60 p-5 sm:flex-row sm:items-center">
+            <p className="text-xs text-[#94A3B8]">
+              Empty libraries stay hidden by default. Run Auto-Detect Libraries or toggle any library On in Settings.
+            </p>
+            <button
+              type="button"
+              onClick={() => onNavigate('settings')}
+              className="rounded-lg bg-[#2563EB] px-4 py-2 text-xs font-semibold text-white hover:bg-[#1D4ED8] whitespace-nowrap shrink-0"
+            >
+              Configure Libraries
+            </button>
+          </div>
+        )}
       </section>
 
       {/* Recently Added Across All Libraries (Excludes Live TV) */}
@@ -796,6 +888,7 @@ export const HomeHub: React.FC<HomeHubProps> = ({
       )}
 
       {/* 1. Movies Rail */}
+      {isLibShown('movies') && (
       <StreamingRail
         title="Movies"
         actionLabel="All Movies"
@@ -847,8 +940,10 @@ export const HomeHub: React.FC<HomeHubProps> = ({
               '#2563EB'
             )}
       </StreamingRail>
+      )}
 
       {/* 2. TV Shows Rail (Jellyfin-Style Series Cards) */}
+      {isLibShown('tv') && (
       <StreamingRail
         title="TV Shows"
         subtitle={`${tvSeriesGroups.length} ${tvSeriesGroups.length === 1 ? 'series' : 'series'} · ${tvShows.length} episodes`}
@@ -907,8 +1002,10 @@ export const HomeHub: React.FC<HomeHubProps> = ({
               '#3B82F6'
             )}
       </StreamingRail>
+      )}
 
       {/* 3. Live TV & EPG Rail */}
+      {isLibShown('livetv') && (
       <StreamingRail
         title="Live TV & On Now"
         subtitle="M3U IPTV tuners, XMLTV EPG guide & HLS streaming"
@@ -972,8 +1069,10 @@ export const HomeHub: React.FC<HomeHubProps> = ({
           </div>
         )}
       </StreamingRail>
+      )}
 
       {/* 4. YouTube Channels & Folder Rail */}
+      {isLibShown('youtube') && (
       <StreamingRail
         title="YouTube Channels & Live"
         subtitle={`Sourced from "${youtubeFolderHint}" folder & enriched with live YouTube profiles`}
@@ -1088,8 +1187,10 @@ export const HomeHub: React.FC<HomeHubProps> = ({
           </div>
         )}
       </StreamingRail>
+      )}
 
       {/* 4b. Shorts Video Feed Rail (Separated from Gallery Photos) */}
+      {isLibShown('shorts') && (
       <StreamingRail
         title="Shorts & TikTok Feed"
         subtitle={`${shortsVideosOnly.length} vertical 9:16 videos${galleryPhotosOnly.length > 0 ? ` · ${galleryPhotosOnly.length} gallery photos in Gallery tab` : ''}`}
@@ -1129,8 +1230,10 @@ export const HomeHub: React.FC<HomeHubProps> = ({
               '#EC4899'
             )}
       </StreamingRail>
+      )}
 
       {/* 5. Music Rail */}
+      {isLibShown('music') && (
       <StreamingRail
         title="Music"
         actionLabel="Open Music"
@@ -1171,8 +1274,10 @@ export const HomeHub: React.FC<HomeHubProps> = ({
               '#06B6D4'
             )}
       </StreamingRail>
+      )}
 
       {/* 6. Comics Rail */}
+      {isLibShown('comics') && (
       <StreamingRail
         title="Comics"
         actionLabel="All Comics"
@@ -1212,8 +1317,10 @@ export const HomeHub: React.FC<HomeHubProps> = ({
               '#A855F7'
             )}
       </StreamingRail>
+      )}
 
       {/* 7. Books & Audiobooks Rail */}
+      {isLibShown('books') && (
       <StreamingRail
         title="Books & Audiobooks"
         actionLabel="All Books"
@@ -1257,8 +1364,10 @@ export const HomeHub: React.FC<HomeHubProps> = ({
               '#8B5CF6'
             )}
       </StreamingRail>
+      )}
 
       {/* 8. Live Radio Rail */}
+      {isLibShown('radio') && (
       <StreamingRail
         title="Live Radio"
         subtitle="Dynamic ICY track art & CarPlay MediaSession sync"
@@ -1289,6 +1398,63 @@ export const HomeHub: React.FC<HomeHubProps> = ({
           </button>
         ))}
       </StreamingRail>
+      )}
+
+      {/* 9. Custom User-Defined Library Shelves */}
+      {customLibraries
+        .filter((c) => c.visible && c.items.length > 0)
+        .map(({ config, items }) => {
+          const isSquare = config.kind === 'music' || config.kind === 'audiobooks';
+          const isLandscape = config.kind === 'youtube';
+          const aspectClass = isSquare
+            ? 'aspect-square'
+            : isLandscape
+              ? 'aspect-video'
+              : 'aspect-[2/3]';
+          const widthClass = isLandscape ? 'w-64' : 'w-44';
+          return (
+            <StreamingRail
+              key={`custom_rail_${config.id}`}
+              title={config.name}
+              subtitle={`${items.length} ${items.length === 1 ? 'item' : 'items'}`}
+              actionLabel={`Open ${config.name}`}
+              onAction={() => onNavigate(`custom:${config.id}`)}
+            >
+              {items.slice(0, 14).map((item) => {
+                const displayTitle = getCleanMediaTitle(item);
+                const cardImg = isLandscape
+                  ? item.thumbUrl || item.backdropUrl || item.artworkUrl
+                  : item.artworkUrl || item.thumbUrl;
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => openMediaItem(item)}
+                    className={`group ${widthClass} shrink-0 text-left`}
+                  >
+                    <div className="relative overflow-hidden rounded-xl border border-[#1E293B] bg-[#111622]">
+                      <MediaArtwork
+                        src={cardImg}
+                        alt={displayTitle}
+                        kind={item.kind}
+                        aspectClass={aspectClass}
+                        className="transition-transform duration-300 group-hover:scale-105"
+                      />
+                    </div>
+                    <p className="mt-2 truncate text-sm font-medium text-[#F1F5F9] group-hover:text-white">
+                      {displayTitle}
+                    </p>
+                    <p className="font-mono-data truncate text-xs text-[#94A3B8]">
+                      {[item.artist, item.year ? String(item.year) : null, formatBytes(item.sizeBytes)]
+                        .filter(Boolean)
+                        .join(' · ')}
+                    </p>
+                  </button>
+                );
+              })}
+            </StreamingRail>
+          );
+        })}
     </div>
   );
 };

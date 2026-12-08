@@ -11,6 +11,7 @@ import {
   FolderHeart,
   FolderOpen,
   Gamepad2,
+  Headphones,
   Home,
   Inbox,
   Layers,
@@ -38,6 +39,8 @@ import {
   BridgeSettings,
   BridgeVerifyResponse,
   CatalogResponse,
+  CustomLibraryConfig,
+  LibraryVisibilityMode,
   LiveTvChannel,
   LiveTvProgram,
   MediaCollection,
@@ -105,10 +108,12 @@ import {
   saveLocalItemsToDb,
 } from './utils/localMedia';
 import {
+  extractYouTubeVideoId,
   getCleanMediaTitle,
   isShortOrVerticalItem,
   isTvEpisode,
   isYouTubeItem,
+  splitBooksAndComics,
   splitCinemaCategories,
 } from './utils/format';
 import {
@@ -667,7 +672,7 @@ export default function App() {
         const verify = await verifyBridge(settingsToUse);
         setConnectedServer(verify);
         const [cat, galleryList] = await Promise.all([
-          fetchCatalog(settingsToUse, 'all', 250),
+          fetchCatalog(settingsToUse, 'all', 10000),
           fetchBridgeGallery(settingsToUse),
         ]);
         setCatalog(cat);
@@ -719,6 +724,7 @@ export default function App() {
     try {
       const cat = await fetchServerCatalog(forceRefresh);
       setServerCatalog(cat);
+      const customTotal = Object.values(cat.customCounts || {}).reduce((s, n) => s + n, 0);
       const newTotal =
         cat.counts.movies +
         cat.counts.tvShows +
@@ -727,7 +733,8 @@ export default function App() {
         cat.counts.music +
         cat.counts.comics +
         cat.counts.books +
-        cat.counts.audiobooks;
+        cat.counts.audiobooks +
+        customTotal;
       if (prevMediaCountRef.current !== null && newTotal > prevMediaCountRef.current) {
         const added = newTotal - prevMediaCountRef.current;
         addNotification({
@@ -972,14 +979,20 @@ export default function App() {
           youtubeFolderName: res.config.youtubeDir,
         }));
       }
+      const customTotal = Object.values(res.catalog.customCounts || {}).reduce(
+        (s, n) => s + n,
+        0
+      );
       const total =
         res.catalog.counts.movies +
         res.catalog.counts.tvShows +
         res.catalog.counts.youtube +
+        (res.catalog.counts.gallery || 0) +
         res.catalog.counts.music +
         res.catalog.counts.comics +
         res.catalog.counts.books +
-        res.catalog.counts.audiobooks;
+        res.catalog.counts.audiobooks +
+        customTotal;
       setServerSaveMessage(
         `Saved persistently to ${res.configPath || serverConfigPath} & indexed ${total} media files.`
       );
@@ -1121,16 +1134,52 @@ export default function App() {
   );
 
   // Merge Server Directories + MediaGrabber catalog + Browser local files (applying profile kid-safe & parental filters)
+  const filteredBridgeCinema = useMemo(() => {
+    const raw = catalog?.cinema || [];
+    if (raw.length === 0) return [] as MediaItem[];
+    const serverCinemaList = [
+      ...(serverCatalog?.movies || []),
+      ...(serverCatalog?.tvShows || []),
+      ...(serverCatalog?.youtube || []),
+      ...(serverCatalog?.gallery || []),
+    ];
+    const seenYtIds = new Set<string>();
+    const seenRelPaths = new Set<string>();
+    const seenFileSig = new Set<string>();
+    for (const s of serverCinemaList) {
+      const ytId = extractYouTubeVideoId(`${s.filename} ${s.relativePath} ${s.title}`);
+      if (ytId) seenYtIds.add(ytId);
+      const rel = (s.relativePath || s.filename).replace(/\\/g, '/').toLowerCase();
+      if (rel) seenRelPaths.add(rel);
+      seenFileSig.add(`${s.filename.toLowerCase()}::${s.sizeBytes}`);
+    }
+    return raw.filter((item) => {
+      const ytId = extractYouTubeVideoId(`${item.filename} ${item.relativePath} ${item.title}`);
+      if (ytId && seenYtIds.has(ytId)) return false;
+      const rel = (item.relativePath || item.filename).replace(/\\/g, '/').toLowerCase();
+      if (rel && seenRelPaths.has(rel)) return false;
+      if (seenFileSig.has(`${item.filename.toLowerCase()}::${item.sizeBytes}`)) return false;
+      return true;
+    });
+  }, [catalog?.cinema, serverCatalog]);
+
   const cinemaItems = useMemo(
     () =>
       dedupeById([
         isLibraryAllowed('movies') ? serverCatalog?.movies || [] : [],
         isLibraryAllowed('tv') ? serverCatalog?.tvShows || [] : [],
         isLibraryAllowed('youtube') ? serverCatalog?.youtube || [] : [],
-        catalog?.cinema || [],
+        filteredBridgeCinema,
         localItems.filter((i) => i.kind === 'cinema'),
       ]).filter(isItemAllowedByParental),
-    [serverCatalog, catalog, localItems, dedupeById, isLibraryAllowed, isItemAllowedByParental]
+    [
+      serverCatalog,
+      filteredBridgeCinema,
+      localItems,
+      dedupeById,
+      isLibraryAllowed,
+      isItemAllowedByParental,
+    ]
   );
   const musicItems = useMemo(
     () =>
@@ -1171,10 +1220,47 @@ export default function App() {
     [serverCatalog, galleryBridgeItems, cinemaItems, dedupeById, isLibraryAllowed, isItemAllowedByParental]
   );
 
+  const customLibraryEntries = useMemo(() => {
+    const defs: CustomLibraryConfig[] = serverConfig.customLibraries || [];
+    return defs.map((config) => {
+      const raw = serverCatalog?.customLibraries?.[config.id] || [];
+      const items = dedupeById([raw]).filter(isItemAllowedByParental);
+      const visMode: LibraryVisibilityMode =
+        config.visibility || serverConfig.libraryStates?.[`custom:${config.id}`] || 'auto';
+      const allowed = isLibraryAllowed(`custom:${config.id}`);
+      const visible =
+        allowed &&
+        (visMode === 'enabled' ? true : visMode === 'disabled' ? false : items.length > 0);
+      return { config, items, visible };
+    });
+  }, [
+    serverConfig.customLibraries,
+    serverConfig.libraryStates,
+    serverCatalog?.customLibraries,
+    dedupeById,
+    isItemAllowedByParental,
+    isLibraryAllowed,
+  ]);
+
   const allCollectionMediaItems = useMemo(
     () =>
-      dedupeById([cinemaItems, shortsAndGalleryItems, musicItems, bookItems, audiobookItems]),
-    [cinemaItems, shortsAndGalleryItems, musicItems, bookItems, audiobookItems, dedupeById]
+      dedupeById([
+        cinemaItems,
+        shortsAndGalleryItems,
+        musicItems,
+        bookItems,
+        audiobookItems,
+        ...customLibraryEntries.map((c) => c.items),
+      ]),
+    [
+      cinemaItems,
+      shortsAndGalleryItems,
+      musicItems,
+      bookItems,
+      audiobookItems,
+      customLibraryEntries,
+      dedupeById,
+    ]
   );
 
   const handleToggleOfflineMedia = useCallback(
@@ -1241,7 +1327,8 @@ export default function App() {
       serverCatalog.counts.music +
       serverCatalog.counts.comics +
       serverCatalog.counts.books +
-      serverCatalog.counts.audiobooks
+      serverCatalog.counts.audiobooks +
+      Object.values(serverCatalog.customCounts || {}).reduce((s, n) => s + n, 0)
     : 0;
 
   const effectiveHiddenIds = useMemo(
@@ -1865,13 +1952,71 @@ export default function App() {
     [cinemaItems, effectiveYoutubeFolderHint]
   );
 
-  const navItems: Array<{
+  const { comics: comicBookItems, ebooks: ebookItems } = useMemo(
+    () => splitBooksAndComics(bookItems),
+    [bookItems]
+  );
+
+  const libraryItemCounts = useMemo<Record<string, number>>(
+    () => ({
+      movies: movieItems.length,
+      tv: tvShowItems.length,
+      livetv: liveTvChannels.length,
+      youtube: youtubeDownloadedItems.length + youtubeChannels.length,
+      shorts: shortsAndGalleryItems.length,
+      music: musicItems.length,
+      podcasts: podcastFeeds.length,
+      comics: comicBookItems.length,
+      books: ebookItems.length + audiobookItems.length,
+      collections: collections.length + Object.keys(offlineMedia.cachedItems).length,
+      radio: radioStations.length,
+      grab: connectedServer ? 1 : 0,
+    }),
+    [
+      movieItems.length,
+      tvShowItems.length,
+      liveTvChannels.length,
+      youtubeDownloadedItems.length,
+      youtubeChannels.length,
+      shortsAndGalleryItems.length,
+      musicItems.length,
+      podcastFeeds.length,
+      comicBookItems.length,
+      ebookItems.length,
+      audiobookItems.length,
+      collections.length,
+      offlineMedia.cachedItems,
+      radioStations.length,
+      connectedServer,
+    ]
+  );
+
+  const isBuiltInLibVisible = useCallback(
+    (id: string) => {
+      if (id === 'home' || id === 'admin' || id === 'settings') return true;
+      if (!isLibraryAllowed(id)) return false;
+      const mode: LibraryVisibilityMode = serverConfig.libraryStates?.[id] || 'auto';
+      if (mode === 'enabled') return true;
+      if (mode === 'disabled') return false;
+      return (libraryItemCounts[id] ?? 0) > 0;
+    },
+    [isLibraryAllowed, serverConfig.libraryStates, libraryItemCounts]
+  );
+
+  const visibleLibraryIds = useMemo(() => {
+    const set = new Set<string>();
+    for (const key of Object.keys(libraryItemCounts)) {
+      if (isBuiltInLibVisible(key)) set.add(key);
+    }
+    return set;
+  }, [libraryItemCounts, isBuiltInLibVisible]);
+
+  const builtInMediaNavItems: Array<{
     id: PillarId;
     label: string;
     icon: React.ReactNode;
     accent: string;
   }> = [
-    { id: 'home', label: 'Home', icon: <Home size={18} />, accent: '#2563EB' },
     { id: 'movies', label: 'Movies', icon: <Film size={18} />, accent: '#2563EB' },
     { id: 'tv', label: 'TV Shows', icon: <Tv size={18} />, accent: '#3B82F6' },
     { id: 'livetv', label: 'Live TV', icon: <Cast size={18} />, accent: '#38BDF8' },
@@ -1884,9 +2029,59 @@ export default function App() {
     { id: 'collections', label: 'Collections & Offline', icon: <FolderHeart size={18} />, accent: '#EC4899' },
     { id: 'radio', label: 'Live Radio', icon: <Radio size={18} />, accent: '#F59E0B' },
     { id: 'grab', label: 'Remote Grab', icon: <DownloadCloud size={18} />, accent: '#2563EB' },
+  ];
+
+  const hiddenBuiltInCount = builtInMediaNavItems.filter(
+    (item) => !isBuiltInLibVisible(item.id)
+  ).length;
+
+  const customNavItems: Array<{
+    id: PillarId;
+    label: string;
+    icon: React.ReactNode;
+    accent: string;
+  }> = customLibraryEntries
+    .filter((c) => c.visible)
+    .map(({ config }) => ({
+      id: `custom:${config.id}` as PillarId,
+      label: config.name,
+      accent: config.accentColor || '#10B981',
+      icon:
+        config.kind === 'music' ? (
+          <Music2 size={18} />
+        ) : config.kind === 'tv' ? (
+          <Tv size={18} />
+        ) : config.kind === 'youtube' ? (
+          <Youtube size={18} />
+        ) : config.kind === 'shorts' ? (
+          <Smartphone size={18} />
+        ) : config.kind === 'comics' ? (
+          <Layers size={18} />
+        ) : config.kind === 'books' ? (
+          <BookOpen size={18} />
+        ) : config.kind === 'audiobooks' ? (
+          <Headphones size={18} />
+        ) : (
+          <Film size={18} />
+        ),
+    }));
+
+  const navItems: Array<{
+    id: PillarId;
+    label: string;
+    icon: React.ReactNode;
+    accent: string;
+  }> = [
+    { id: 'home', label: 'Home', icon: <Home size={18} />, accent: '#2563EB' },
+    ...builtInMediaNavItems.filter((item) => isBuiltInLibVisible(item.id)),
+    ...customNavItems,
     { id: 'admin', label: 'Admin Dashboard', icon: <Shield size={18} />, accent: '#10B981' },
     { id: 'settings', label: 'Settings', icon: <Settings size={18} />, accent: '#94A3B8' },
   ];
+
+  const activeCustomLibrary = activePillar.startsWith('custom:')
+    ? customLibraryEntries.find((c) => `custom:${c.config.id}` === activePillar) || null
+    : null;
 
   const activeLyricsText =
     audioSession?.item?.id
@@ -1903,7 +2098,7 @@ export default function App() {
         liveTv: [] as LiveTvChannel[],
       };
     }
-    const media = [...cinemaItems, ...musicItems, ...bookItems, ...audiobookItems]
+    const media = allCollectionMediaItems
       .filter((i) => {
         const clean = getCleanMediaTitle(i).toLowerCase();
         return (
@@ -1930,10 +2125,7 @@ export default function App() {
     return { media, stations, channels, liveTv };
   }, [
     globalQuery,
-    cinemaItems,
-    musicItems,
-    bookItems,
-    audiobookItems,
+    allCollectionMediaItems,
     radioStations,
     youtubeChannels,
     liveTvChannels,
@@ -2117,10 +2309,23 @@ export default function App() {
                 }`}
               >
                 <span style={{ color: isActive ? item.accent : undefined }}>{item.icon}</span>
-                <span>{item.label}</span>
+                <span className="truncate">{item.label}</span>
               </button>
             );
           })}
+          {hiddenBuiltInCount > 0 && (
+            <button
+              type="button"
+              onClick={() => {
+                setActivePillar('settings');
+                setMobileNavOpen(false);
+              }}
+              className="mt-2 flex w-full items-center justify-between rounded-lg border border-dashed border-[#1E293B] px-3 py-2 text-[11px] text-[#64748B] hover:border-[#334155] hover:text-[#94A3B8]"
+            >
+              <span>{hiddenBuiltInCount} empty hidden</span>
+              <span className="text-[#38BDF8]">Manage</span>
+            </button>
+          )}
         </nav>
 
         {/* Mega-Suite Quick Launch Strip */}
@@ -2550,6 +2755,8 @@ export default function App() {
               liveTvChannels={liveTvChannels}
               liveTvPrograms={liveTvPrograms}
               progressList={Object.values(progressMap)}
+              visibleLibraryIds={visibleLibraryIds}
+              customLibraries={customLibraryEntries}
               onNavigate={setActivePillar}
               onPlayCinema={(item) => {
                 setPendingVideoQuality(undefined);
@@ -2901,6 +3108,158 @@ export default function App() {
             />
           )}
 
+          {activeCustomLibrary && (
+            <>
+              {(activeCustomLibrary.config.kind === 'movies' ||
+                activeCustomLibrary.config.kind === 'tv' ||
+                activeCustomLibrary.config.kind === 'mixed') && (
+                <CinemaView
+                  key={activeCustomLibrary.config.id}
+                  mode={activeCustomLibrary.config.kind === 'tv' ? 'tv' : 'movies'}
+                  titleOverride={activeCustomLibrary.config.name}
+                  items={activeCustomLibrary.items}
+                  progressMap={progressMap}
+                  isRefreshingMetadata={isRefreshingMetadata}
+                  hoverPreviews={hoverPreviews}
+                  onSelectVideo={(item) => setDetailMediaItem(item)}
+                  onQuickPlay={(item) => {
+                    setPendingVideoQuality(undefined);
+                    setActiveVideo(item);
+                  }}
+                  onEditMetadata={(item) => setEditingMetadataItem(item)}
+                  onOpenLocalFiles={() => fileInputRef.current?.click()}
+                  onGoToSettings={() => setActivePillar('settings')}
+                  onRefreshMetadata={handleRefreshAllMetadata}
+                />
+              )}
+
+              {activeCustomLibrary.config.kind === 'music' && (
+                <MusicView
+                  key={activeCustomLibrary.config.id}
+                  titleOverride={activeCustomLibrary.config.name}
+                  tracks={activeCustomLibrary.items}
+                  activeTrack={audioSession?.mode === 'music' ? audioSession.item || null : null}
+                  isPlaying={audioSession?.mode === 'music' && isAudioPlaying}
+                  currentTime={audioSession?.mode === 'music' ? audioCurrentTime : 0}
+                  lyricsText={activeLyricsText}
+                  isRefreshingMetadata={isRefreshingMetadata}
+                  isFetchingLyrics={isFetchingLyrics}
+                  requestedAlbumKey={requestedMusicAlbum}
+                  onClearRequestedAlbum={() => setRequestedMusicAlbum(null)}
+                  onOpenFullPlayer={() => setShowSpotifyPlayer(true)}
+                  onPlayTrack={(track, queue) => startTrack(track, queue)}
+                  onTogglePlay={toggleAudioPlay}
+                  onSeekTo={handleSeekAudio}
+                  onAttachLocalLyrics={(trackId, text) =>
+                    setLyricsCache((prev) => ({ ...prev, [trackId]: text }))
+                  }
+                  onFetchLyrics={handleFetchLyricsForTrack}
+                  onOpenLocalFiles={() => fileInputRef.current?.click()}
+                  onRefreshMetadata={handleRefreshAllMetadata}
+                  onOpenArtist={(name) => setArtistModalName(name)}
+                />
+              )}
+
+              {activeCustomLibrary.config.kind === 'youtube' && (
+                <YouTubeView
+                  key={activeCustomLibrary.config.id}
+                  channels={youtubeChannels}
+                  downloadedVideos={activeCustomLibrary.items}
+                  youtubeFolderHint={activeCustomLibrary.config.name}
+                  serverYoutubeDir={activeCustomLibrary.config.dirs.join(' · ')}
+                  bridgeSettings={bridgeSettings}
+                  connectedServer={connectedServer}
+                  onAddChannel={(channel) =>
+                    setYoutubeChannels((prev) => [
+                      channel,
+                      ...prev.filter((c) => c.channelId !== channel.channelId),
+                    ])
+                  }
+                  onRemoveChannel={(channelId) =>
+                    setYoutubeChannels((prev) => prev.filter((c) => c.channelId !== channelId))
+                  }
+                  onRefreshChannel={async () => {}}
+                  onGoToSettings={() => setActivePillar('settings')}
+                  onOpenLocalVideos={() => fileInputRef.current?.click()}
+                  onPlayDownloadedVideo={(item) => setDetailMediaItem(item)}
+                  onRefreshCatalog={() => syncAllCatalogs(bridgeSettings)}
+                />
+              )}
+
+              {activeCustomLibrary.config.kind === 'shorts' && (
+                <ShortsView
+                  key={activeCustomLibrary.config.id}
+                  items={activeCustomLibrary.items}
+                  hasGalleryDir={activeCustomLibrary.config.dirs.length > 0}
+                  youtubeShortsCount={0}
+                  creatorFeeds={shortsCreatorFeeds}
+                  youtubeChannels={youtubeChannels}
+                  isRefreshing={isSyncing}
+                  onAddCreatorFeed={(feed) =>
+                    setShortsCreatorFeeds((prev) => [
+                      feed,
+                      ...prev.filter((f) => f.id !== feed.id),
+                    ])
+                  }
+                  onRemoveCreatorFeed={(id) =>
+                    setShortsCreatorFeeds((prev) => prev.filter((f) => f.id !== id))
+                  }
+                  onRefreshCreatorFeed={async () => {}}
+                  onOpenDetail={(item) => setDetailMediaItem(item)}
+                  onEditMetadata={(item) => setEditingMetadataItem(item)}
+                  onOpenTheater={(item) => {
+                    setPendingVideoQuality(undefined);
+                    setActiveVideo(item);
+                  }}
+                  onRefresh={() => syncAllCatalogs(bridgeSettings)}
+                  onGoToSettings={() => setActivePillar('settings')}
+                  onOpenLocalFiles={() => fileInputRef.current?.click()}
+                />
+              )}
+
+              {(activeCustomLibrary.config.kind === 'comics' ||
+                activeCustomLibrary.config.kind === 'books' ||
+                activeCustomLibrary.config.kind === 'audiobooks') && (
+                <LibraryView
+                  key={activeCustomLibrary.config.id}
+                  initialFilter={
+                    activeCustomLibrary.config.kind === 'comics'
+                      ? 'comics'
+                      : activeCustomLibrary.config.kind === 'audiobooks'
+                        ? 'audiobooks'
+                        : 'ebooks'
+                  }
+                  books={
+                    activeCustomLibrary.config.kind === 'audiobooks'
+                      ? []
+                      : activeCustomLibrary.items
+                  }
+                  audiobooks={
+                    activeCustomLibrary.config.kind === 'audiobooks'
+                      ? activeCustomLibrary.items
+                      : []
+                  }
+                  bridgeSettings={bridgeSettings}
+                  activeAudiobook={
+                    audioSession?.mode === 'audiobook' ? audioSession.item || null : null
+                  }
+                  isPlaying={audioSession?.mode === 'audiobook' && isAudioPlaying}
+                  progressMap={progressMap}
+                  readingProgressMap={readingProgressMap}
+                  onPlayAudiobook={(book) => startTrack(book, activeCustomLibrary.items)}
+                  onTogglePlay={toggleAudioPlay}
+                  onSaveReadingProgress={handleSaveReadingProgress}
+                  onOpenLocalFiles={() => fileInputRef.current?.click()}
+                  externalOpenBook={externalOpenBook}
+                  onClearExternalOpenBook={() => setExternalOpenBook(null)}
+                  isOfflinePinned={offlineMedia.isOfflinePinned}
+                  offlineDownloadingIds={downloadingIdsSet}
+                  onToggleOffline={handleToggleOfflineMedia}
+                />
+              )}
+            </>
+          )}
+
           {activePillar === 'settings' && (
             <SettingsView
               settings={bridgeSettings}
@@ -2910,6 +3269,8 @@ export default function App() {
               serverConfigPath={serverConfigPath}
               serverCatalogCounts={serverCatalog?.counts}
               serverCatalogErrors={serverCatalog?.errors}
+              serverCustomCounts={serverCatalog?.customCounts}
+              libraryItemCounts={libraryItemCounts}
               connectedServer={connectedServer}
               connectionError={connectionError}
               isConnecting={isSyncing}
@@ -2969,7 +3330,7 @@ export default function App() {
       {/* Jellyfin-Style Media Detail Page */}
       <MediaDetailModal
         item={detailMediaItem}
-        allItems={[...cinemaItems, ...shortsAndGalleryItems, ...bookItems, ...audiobookItems]}
+        allItems={allCollectionMediaItems}
         progressMap={progressMap}
         transcodingConfig={transcodingConfig}
         collections={collections}
@@ -3038,7 +3399,7 @@ export default function App() {
       {/* Global Video Theater Modal (Movies, TV, YouTube Folder, Home Recently Added & Search) */}
       <VideoTheaterModal
         activeVideo={activeVideo}
-        playlistItems={cinemaItems}
+        playlistItems={allCollectionMediaItems.filter((i) => i.kind === 'cinema')}
         progressMap={progressMap}
         transcodingConfig={transcodingConfig}
         initialQuality={pendingVideoQuality}
@@ -3281,31 +3642,43 @@ export default function App() {
         aria-label="Mobile Quick Navigation"
         className="fixed inset-x-0 bottom-0 z-40 flex h-16 items-center justify-around border-t border-[#1E293B] bg-[#07090F]/95 px-2 pb-safe backdrop-blur-xl lg:hidden"
       >
-        {(
-          [
-            { id: 'home', label: 'Home', icon: <Home size={19} />, accent: '#2563EB' },
+        {(() => {
+          const baseMobileCandidates: Array<{
+            id: PillarId;
+            label: string;
+            icon: React.ReactNode;
+            accent: string;
+          }> = [
             { id: 'movies', label: 'Movies', icon: <Film size={19} />, accent: '#2563EB' },
+            { id: 'tv', label: 'TV Shows', icon: <Tv size={19} />, accent: '#3B82F6' },
+            { id: 'youtube', label: 'YouTube', icon: <Youtube size={19} />, accent: '#EF4444' },
             { id: 'shorts', label: 'Shorts', icon: <Smartphone size={19} />, accent: '#EC4899' },
             { id: 'music', label: 'Music', icon: <Music2 size={19} />, accent: '#06B6D4' },
-          ] as const
-        ).map((tabItem) => {
-          const isActive = activePillar === tabItem.id;
-          return (
-            <button
-              key={tabItem.id}
-              type="button"
-              onClick={() => {
-                setActivePillar(tabItem.id);
-                setMobileNavOpen(false);
-              }}
-              className="flex min-h-[48px] flex-1 flex-col items-center justify-center gap-0.5 rounded-lg text-[11px] font-medium transition-colors"
-              style={{ color: isActive ? tabItem.accent : '#94A3B8' }}
-            >
-              {tabItem.icon}
-              <span>{tabItem.label}</span>
-            </button>
-          );
-        })}
+          ];
+          const mobileCandidates = baseMobileCandidates.filter((tab) => isBuiltInLibVisible(tab.id));
+          const tabs = [
+            { id: 'home' as PillarId, label: 'Home', icon: <Home size={19} />, accent: '#2563EB' },
+            ...mobileCandidates.slice(0, 3),
+          ];
+          return tabs.map((tabItem) => {
+            const isActive = activePillar === tabItem.id;
+            return (
+              <button
+                key={tabItem.id}
+                type="button"
+                onClick={() => {
+                  setActivePillar(tabItem.id);
+                  setMobileNavOpen(false);
+                }}
+                className="flex min-h-[48px] flex-1 flex-col items-center justify-center gap-0.5 rounded-lg text-[11px] font-medium transition-colors"
+                style={{ color: isActive ? tabItem.accent : '#94A3B8' }}
+              >
+                {tabItem.icon}
+                <span>{tabItem.label}</span>
+              </button>
+            );
+          });
+        })()}
         <button
           type="button"
           onClick={() => setMobileNavOpen(true)}

@@ -1442,6 +1442,28 @@ async function startServer() {
     isCustom?: boolean;
   }
 
+  type LibraryVisibilityMode = 'auto' | 'enabled' | 'disabled';
+  type CustomLibraryKind =
+    | 'movies'
+    | 'tv'
+    | 'youtube'
+    | 'shorts'
+    | 'music'
+    | 'comics'
+    | 'books'
+    | 'audiobooks'
+    | 'mixed';
+
+  interface CustomLibraryConfig {
+    id: string;
+    name: string;
+    kind: CustomLibraryKind;
+    dirs: string[];
+    enabled: boolean;
+    visibility?: LibraryVisibilityMode;
+    accentColor?: string;
+  }
+
   interface ServerDirectoryConfig {
     moviesDir: string;
     tvDir: string;
@@ -1459,6 +1481,8 @@ async function startServer() {
     comicsDirs?: string[];
     booksDirs?: string[];
     audiobooksDirs?: string[];
+    libraryStates?: Record<string, LibraryVisibilityMode>;
+    customLibraries?: CustomLibraryConfig[];
     liveTvM3uUrl: string;
     liveTvEpgUrl: string;
     bridgeUrl?: string;
@@ -1943,6 +1967,70 @@ async function startServer() {
     return out;
   }
 
+  const VALID_CUSTOM_KINDS = new Set<CustomLibraryKind>([
+    'movies',
+    'tv',
+    'youtube',
+    'shorts',
+    'music',
+    'comics',
+    'books',
+    'audiobooks',
+    'mixed',
+  ]);
+
+  function normalizeLibraryStates(raw: unknown): Record<string, LibraryVisibilityMode> {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+    const out: Record<string, LibraryVisibilityMode> = {};
+    for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+      if (v === 'auto' || v === 'enabled' || v === 'disabled') {
+        out[String(k)] = v;
+      }
+    }
+    return out;
+  }
+
+  function normalizeCustomLibraries(raw: unknown): CustomLibraryConfig[] {
+    if (!Array.isArray(raw)) return [];
+    const seen = new Set<string>();
+    const out: CustomLibraryConfig[] = [];
+    for (let idx = 0; idx < raw.length; idx++) {
+      const entry = raw[idx] as Record<string, unknown> | null;
+      if (!entry || typeof entry !== 'object') continue;
+      const name = String(entry.name || '').trim();
+      if (!name) continue;
+      const rawKind = String(entry.kind || 'movies') as CustomLibraryKind;
+      const kind: CustomLibraryKind = VALID_CUSTOM_KINDS.has(rawKind) ? rawKind : 'movies';
+      const id =
+        String(entry.id || '')
+          .trim()
+          .replace(/[^a-zA-Z0-9_-]/g, '') ||
+        `lib_${crypto.createHash('sha1').update(`${name}_${idx}`).digest('hex').slice(0, 8)}`;
+      if (seen.has(id)) continue;
+      seen.add(id);
+      const dirs = normalizeDirList(undefined, entry.dirs);
+      const visRaw = entry.visibility;
+      const visibility: LibraryVisibilityMode =
+        visRaw === 'auto' || visRaw === 'enabled' || visRaw === 'disabled'
+          ? visRaw
+          : entry.enabled === false
+            ? 'disabled'
+            : 'auto';
+      out.push({
+        id,
+        name,
+        kind,
+        dirs,
+        enabled: visibility !== 'disabled',
+        visibility,
+        accentColor: typeof entry.accentColor === 'string' && entry.accentColor.trim()
+          ? entry.accentColor.trim()
+          : undefined,
+      });
+    }
+    return out;
+  }
+
   function getDefaultServerConfig(): ServerDirectoryConfig {
     const moviesDirs = normalizeDirList(process.env.OMNIGRID_MOVIES_DIR);
     const tvDirs = normalizeDirList(process.env.OMNIGRID_TV_DIR);
@@ -1969,6 +2057,8 @@ async function startServer() {
       comicsDirs,
       booksDirs,
       audiobooksDirs,
+      libraryStates: {},
+      customLibraries: [],
       liveTvM3uUrl: (process.env.OMNIGRID_LIVETV_M3U || '').trim(),
       liveTvEpgUrl: (process.env.OMNIGRID_LIVETV_EPG || '').trim(),
       bridgeUrl: (process.env.MEDIAGRABBER_URL || '').trim(),
@@ -2038,6 +2128,8 @@ async function startServer() {
       comicsDirs,
       booksDirs,
       audiobooksDirs,
+      libraryStates: normalizeLibraryStates(parsed.libraryStates),
+      customLibraries: normalizeCustomLibraries(parsed.customLibraries),
       liveTvM3uUrl:
         parsed.liveTvM3uUrl !== undefined
           ? String(parsed.liveTvM3uUrl).trim()
@@ -2129,6 +2221,14 @@ async function startServer() {
       comicsDirs,
       booksDirs,
       audiobooksDirs,
+      libraryStates:
+        next.libraryStates !== undefined
+          ? normalizeLibraryStates(next.libraryStates)
+          : current.libraryStates || {},
+      customLibraries:
+        next.customLibraries !== undefined
+          ? normalizeCustomLibraries(next.customLibraries)
+          : current.customLibraries || [],
       liveTvM3uUrl: pickStr(next.liveTvM3uUrl, current.liveTvM3uUrl),
       liveTvEpgUrl: pickStr(next.liveTvEpgUrl, current.liveTvEpgUrl),
       bridgeUrl:
@@ -2218,12 +2318,16 @@ async function startServer() {
     let candidate = '';
     if (parts.length >= 3) {
       const parent = parts[parts.length - 2];
-      if (/^(season|s\d+|specials|extras)/i.test(parent)) {
+      if (/^(season|s\d+|specials|extras)/i.test(parent) || /^(19\d{2}|20\d{2})$/.test(parent.trim())) {
         candidate = parts[parts.length - 3];
       } else {
         candidate = parent;
       }
-    } else if (parts.length === 2 && !/^(season|s\d+|specials)/i.test(parts[0])) {
+    } else if (
+      parts.length === 2 &&
+      !/^(season|s\d+|specials)/i.test(parts[0]) &&
+      !/^(19\d{2}|20\d{2})$/.test(parts[0].trim())
+    ) {
       candidate = parts[0];
     } else {
       candidate = title.replace(/\b(s\d{1,2}[\s._-]*e\d{1,3}|\d{1,2}x\d{2,3}).*$/i, '').trim();
@@ -2317,6 +2421,7 @@ async function startServer() {
     libraryKey?: string;
     title: string;
     artist?: string;
+    albumArtist?: string;
     album?: string;
     year?: string | number;
     relativePath?: string;
@@ -2326,10 +2431,11 @@ async function startServer() {
       return `tv::${show.toLowerCase()}`;
     }
     if (params.kind === 'music' || params.libraryKey === 'music') {
+      const albumArtist = (params.albumArtist || params.artist || '').trim().toLowerCase();
       const artist = (params.artist || '').trim().toLowerCase();
       const album = (params.album || '').trim().toLowerCase();
       if (album && album !== 'singles' && album !== 'single') {
-        return `music_album::${artist}::${album}`;
+        return `music_album::${albumArtist}::${album}`;
       }
       return `music_track::${artist}::${params.title.toLowerCase()}`;
     }
@@ -3560,12 +3666,53 @@ async function startServer() {
     });
   }
 
+  const MIXED_CUSTOM_EXTS = new Set([
+    ...VIDEO_EXTS,
+    ...AUDIO_EXTS,
+    ...COMIC_EXTS,
+    ...BOOK_EXTS,
+    ...AUDIOBOOK_EXTS,
+    ...GALLERY_IMAGE_EXTS,
+  ]);
+
+  function getScanConfigForCustomKind(kind: CustomLibraryKind): {
+    allowedExts: Set<string>;
+    scanKind: 'cinema' | 'music' | 'book' | 'audiobook' | 'mixed';
+    parserMode: CustomLibraryKind;
+  } {
+    switch (kind) {
+      case 'tv':
+        return { allowedExts: VIDEO_EXTS, scanKind: 'cinema', parserMode: 'tv' };
+      case 'youtube':
+        return { allowedExts: VIDEO_EXTS, scanKind: 'cinema', parserMode: 'youtube' };
+      case 'shorts':
+        return { allowedExts: GALLERY_EXTS, scanKind: 'cinema', parserMode: 'shorts' };
+      case 'music':
+        return { allowedExts: AUDIO_EXTS, scanKind: 'music', parserMode: 'music' };
+      case 'comics':
+        return { allowedExts: COMIC_EXTS, scanKind: 'book', parserMode: 'comics' };
+      case 'books':
+        return { allowedExts: BOOK_EXTS, scanKind: 'book', parserMode: 'books' };
+      case 'audiobooks':
+        return { allowedExts: AUDIOBOOK_EXTS, scanKind: 'audiobook', parserMode: 'audiobooks' };
+      case 'mixed':
+        return { allowedExts: MIXED_CUSTOM_EXTS, scanKind: 'mixed', parserMode: 'mixed' };
+      case 'movies':
+      default:
+        return { allowedExts: VIDEO_EXTS, scanKind: 'cinema', parserMode: 'movies' };
+    }
+  }
+
   async function scanDirectoryLibrary(
     rootDir: string,
-    libraryKey: 'movies' | 'tv' | 'youtube' | 'gallery' | 'music' | 'comics' | 'books' | 'audiobooks',
+    libraryKey: string,
     allowedExts: Set<string>,
-    kind: 'cinema' | 'music' | 'book' | 'audiobook',
-    config: ServerDirectoryConfig
+    kind: 'cinema' | 'music' | 'book' | 'audiobook' | 'mixed',
+    config: ServerDirectoryConfig,
+    options?: {
+      parserMode?: CustomLibraryKind | 'gallery';
+      excludeDirs?: string[];
+    }
   ) {
     const items: Array<{
       id: string;
@@ -3634,13 +3781,23 @@ async function startServer() {
       return { items, error: `Not a directory: ${resolvedRoot}` };
     }
 
+    const excludeSet = new Set(
+      (options?.excludeDirs || [])
+        .map((d) => d.trim())
+        .filter(Boolean)
+        .map((d) => path.resolve(d))
+        .filter((d) => d !== resolvedRoot)
+    );
+    const effectiveMode = options?.parserMode || (libraryKey as CustomLibraryKind | 'gallery');
     const useEmbeddedTags = Boolean(isPluginEnabled(config, 'embedded-tags'));
     const rootFolderName = path.basename(resolvedRoot) || libraryKey;
     const queue: string[] = [resolvedRoot];
-    const MAX_ITEMS = 1500;
+    const MAX_ITEMS = kind === 'music' || kind === 'audiobook' ? 100000 : 25000;
 
     while (queue.length > 0 && items.length < MAX_ITEMS) {
       const currentDir = queue.shift()!;
+      if (excludeSet.has(path.resolve(currentDir))) continue;
+
       let entries: fs.Dirent[] = [];
       try {
         entries = fs.readdirSync(currentDir, { withFileTypes: true });
@@ -3654,6 +3811,7 @@ async function startServer() {
 
         const fullPath = path.join(currentDir, entry.name);
         if (entry.isDirectory()) {
+          if (excludeSet.has(path.resolve(fullPath))) continue;
           if (!SKIP_DIRS.has(entry.name.toLowerCase())) {
             queue.push(fullPath);
           }
@@ -3671,40 +3829,72 @@ async function startServer() {
           continue;
         }
 
+        let itemKind: 'cinema' | 'music' | 'book' | 'audiobook';
+        if (kind === 'mixed') {
+          if (AUDIO_EXTS.has(ext)) itemKind = 'music';
+          else if (ext === '.m4b') itemKind = 'audiobook';
+          else if (COMIC_EXTS.has(ext) || BOOK_EXTS.has(ext)) itemKind = 'book';
+          else itemKind = 'cinema';
+        } else {
+          itemKind = kind;
+        }
+
         const baseName = entry.name.slice(0, entry.name.length - ext.length);
         const relFromRoot = path.relative(resolvedRoot, fullPath).replace(/\\/g, '/');
-        const relativePath =
-          libraryKey === 'youtube' || libraryKey === 'gallery'
-            ? `${rootFolderName}/${relFromRoot}`
-            : relFromRoot;
+        const isYtMode = effectiveMode === 'youtube' || effectiveMode === 'gallery' || effectiveMode === 'shorts';
+        const relativePath = isYtMode ? `${rootFolderName}/${relFromRoot}` : relFromRoot;
         const relParts = relFromRoot.split('/').filter(Boolean);
         const parentFolder = relParts.length > 1 ? relParts[relParts.length - 2] : undefined;
         const grandparentFolder = relParts.length > 2 ? relParts[relParts.length - 3] : undefined;
 
+        // Guard TV Scans against picking up nested YouTube/yt-dlp downloads inside shared folders
+        if (effectiveMode === 'tv') {
+          const pathLowerCheck = relFromRoot.toLowerCase();
+          const hasYtTag =
+            /\[[A-Za-z0-9_-]{11}\]/.test(baseName) ||
+            pathLowerCheck.includes('/youtube/') ||
+            pathLowerCheck.includes('yt-dlp') ||
+            fs.existsSync(path.join(currentDir, `${baseName}.info.json`));
+          const isYearDateSocial =
+            Boolean(parentFolder && /^(19\d{2}|20\d{2})$/.test(parentFolder)) &&
+            /^(19\d{2}|20\d{2})(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])[\s._-]/.test(baseName);
+          if (hasYtTag || isYearDateSocial) {
+            continue;
+          }
+        }
+
         const id = makeServerFileId(fullPath, libraryKey);
-        const isGalleryImage = libraryKey === 'gallery' && GALLERY_IMAGE_EXTS.has(ext);
+        const isGalleryImage =
+          (effectiveMode === 'gallery' || effectiveMode === 'shorts' || effectiveMode === 'mixed') &&
+          GALLERY_IMAGE_EXTS.has(ext);
         const mediaType: 'video' | 'image' | undefined =
-          libraryKey === 'gallery' ? (isGalleryImage ? 'image' : 'video') : undefined;
+          effectiveMode === 'gallery' || effectiveMode === 'shorts' || isGalleryImage
+            ? isGalleryImage
+              ? 'image'
+              : 'video'
+            : undefined;
+        const artworkLibHint =
+          effectiveMode === 'tv' ? 'tv' : effectiveMode === 'youtube' ? 'youtube' : libraryKey;
         const artworkPath = isGalleryImage
           ? fullPath
-          : findSidecarArtwork(currentDir, baseName, libraryKey);
+          : findSidecarArtwork(currentDir, baseName, artworkLibHint);
         const thumbPath =
-          libraryKey === 'tv' && !isGalleryImage
+          effectiveMode === 'tv' && !isGalleryImage
             ? findEpisodeThumbSidecar(currentDir, baseName)
             : undefined;
         const backdropPath =
-          kind === 'cinema' && !isGalleryImage
-            ? findSidecarBackdrop(currentDir, baseName, libraryKey)
+          itemKind === 'cinema' && !isGalleryImage
+            ? findSidecarBackdrop(currentDir, baseName, artworkLibHint)
             : undefined;
         const logoPath =
-          kind === 'cinema' && !isGalleryImage
-            ? findSidecarLogo(currentDir, baseName, libraryKey)
+          itemKind === 'cinema' && !isGalleryImage
+            ? findSidecarLogo(currentDir, baseName, artworkLibHint)
             : undefined;
         const subtitlePath =
-          kind === 'cinema' && !isGalleryImage
+          itemKind === 'cinema' && !isGalleryImage
             ? findSidecarSubtitle(currentDir, baseName)
             : undefined;
-        const lyricsPath = kind === 'music' ? findSidecarLyrics(currentDir, baseName) : undefined;
+        const lyricsPath = itemKind === 'music' ? findSidecarLyrics(currentDir, baseName) : undefined;
 
         let title = baseName;
         let seriesName: string | undefined;
@@ -3727,19 +3917,23 @@ async function startServer() {
         let rating: string | undefined;
         let hasEmbeddedCover = false;
 
-        if (kind === 'music' || kind === 'audiobook') {
-          const folderSplit = parentFolder?.includes(' - ')
-            ? parentFolder.split(' - ').map((s) => s.trim())
+        if (itemKind === 'music' || itemKind === 'audiobook') {
+          const isDiscDir = Boolean(
+            parentFolder && /^(?:cd|disc|disk|vol|volume)\s*0*\d+$/i.test(parentFolder)
+          );
+          const effectiveAlbumFolder = isDiscDir && grandparentFolder ? grandparentFolder : parentFolder;
+          const folderSplit = effectiveAlbumFolder?.includes(' - ')
+            ? effectiveAlbumFolder.split(' - ').map((s) => s.trim())
             : null;
           artist =
-            grandparentFolder ||
+            (isDiscDir ? relParts[relParts.length - 4] : grandparentFolder) ||
             (folderSplit && folderSplit[0]) ||
             undefined;
-          album = (folderSplit && folderSplit.slice(1).join(' - ')) || parentFolder || 'Single';
+          album = (folderSplit && folderSplit.slice(1).join(' - ')) || effectiveAlbumFolder || 'Single';
 
           if (useEmbeddedTags) {
             try {
-              const meta = await parseFile(fullPath, { skipCovers: items.length >= 1000 });
+              const meta = await parseFile(fullPath, { skipCovers: items.length >= 2500 });
               if (meta.common.title) title = meta.common.title.trim();
               if (meta.common.artist) artist = meta.common.artist.trim();
               else if (meta.common.albumArtist) artist = meta.common.albumArtist.trim();
@@ -3781,13 +3975,13 @@ async function startServer() {
             }
           }
           if (!albumArtist && artist) albumArtist = artist;
-        } else if (libraryKey === 'youtube' || libraryKey === 'gallery') {
+        } else if (isYtMode) {
           artist = parentFolder;
           title = baseName.replace(/\s*\[[A-Za-z0-9_-]{11}\]\s*$/g, '').trim() || baseName;
-        } else if (kind === 'cinema') {
+        } else if (itemKind === 'cinema') {
           const parsed = parseTitleAndYear(baseName);
           year = parsed.year;
-          if (libraryKey === 'tv') {
+          if (effectiveMode === 'tv') {
             const tvParsed = parseTvEpisodeServer(relativePath, baseName);
             seriesName = tvParsed.seriesName;
             seasonNumber = tvParsed.seasonNumber;
@@ -3798,9 +3992,9 @@ async function startServer() {
             title = parsed.cleanTitle || baseName;
           }
           if (useEmbeddedTags) {
-            const nfo = findSidecarNfo(currentDir, baseName, libraryKey);
+            const nfo = findSidecarNfo(currentDir, baseName, artworkLibHint);
             if (nfo) {
-              if (libraryKey === 'tv') {
+              if (effectiveMode === 'tv') {
                 if (nfo.title && episodeTitle === seriesName) episodeTitle = nfo.title;
               } else if (nfo.title) {
                 title = nfo.title;
@@ -3814,10 +4008,11 @@ async function startServer() {
         }
 
         const cacheKey = makeMetadataCacheKey({
-          kind,
-          libraryKey,
+          kind: itemKind,
+          libraryKey: effectiveMode === 'tv' ? 'tv' : artworkLibHint,
           title,
           artist,
+          albumArtist,
           album,
           year,
           relativePath,
@@ -3825,7 +4020,7 @@ async function startServer() {
         const idOverride = metadataCache.get(`id::${id}`);
         const cachedMeta = idOverride || metadataCache.get(cacheKey);
         const epCacheKey =
-          libraryKey === 'tv' && seriesName
+          effectiveMode === 'tv' && seriesName
             ? makeTvEpisodeCacheKey(seriesName, seasonNumber, episodeNumber)
             : null;
         const cachedEpMeta = epCacheKey ? metadataCache.get(epCacheKey) : undefined;
@@ -3843,10 +4038,10 @@ async function startServer() {
           if (idOverride.genres !== undefined) genres = idOverride.genres;
           if (idOverride.rating !== undefined) rating = idOverride.rating || undefined;
         } else if (cachedMeta) {
-          if (libraryKey === 'movies' && cachedMeta.title) {
+          if (effectiveMode === 'movies' && cachedMeta.title) {
             title = cachedMeta.title;
           }
-          if (libraryKey === 'tv' && cachedMeta.seriesName) {
+          if (effectiveMode === 'tv' && cachedMeta.seriesName) {
             seriesName = cachedMeta.seriesName;
           }
           if (!artist && cachedMeta.artist) artist = cachedMeta.artist;
@@ -3860,7 +4055,7 @@ async function startServer() {
           if (!rating && cachedMeta.rating) rating = cachedMeta.rating;
         }
 
-        if (libraryKey === 'tv' && cachedEpMeta) {
+        if (effectiveMode === 'tv' && cachedEpMeta) {
           if (cachedEpMeta.episodeTitle) {
             episodeTitle = cachedEpMeta.episodeTitle;
             const code =
@@ -3882,14 +4077,9 @@ async function startServer() {
         const manualLogo = Boolean(idOverride?.logoUrl);
 
         const hayLower = `${title} ${entry.name} ${relativePath}`.toLowerCase();
-        const dimRecord =
-          libraryKey === 'youtube' || libraryKey === 'gallery'
-            ? metadataCache.get(`dim::${id}`)
-            : undefined;
+        const dimRecord = isYtMode ? metadataCache.get(`dim::${id}`) : undefined;
         const infoMeta =
-          (libraryKey === 'youtube' || libraryKey === 'gallery') && !isGalleryImage
-            ? inspectYtdlpInfoJson(currentDir, baseName)
-            : null;
+          isYtMode && !isGalleryImage ? inspectYtdlpInfoJson(currentDir, baseName) : null;
         if (infoMeta?.cleanTitle && !idOverride) {
           title = infoMeta.cleanTitle;
         }
@@ -3903,7 +4093,7 @@ async function startServer() {
 
         const aspectRatio = dimRecord?.aspectRatio ?? infoMeta?.aspectRatio;
         const isShort =
-          (libraryKey === 'gallery' && !isGalleryImage) ||
+          ((effectiveMode === 'gallery' || effectiveMode === 'shorts') && !isGalleryImage) ||
           Boolean(dimRecord?.isShort) ||
           Boolean(infoMeta?.isShort) ||
           (typeof aspectRatio === 'number' && aspectRatio > 0 && aspectRatio < 0.88) ||
@@ -3917,7 +4107,7 @@ async function startServer() {
           id,
           filePath: fullPath,
           libraryKey,
-          kind,
+          kind: itemKind,
           title,
           seriesName,
           seasonNumber,
@@ -3961,9 +4151,14 @@ async function startServer() {
         });
 
         const stamp = cachedMeta?.updatedAt ? `&v=${cachedMeta.updatedAt}` : '';
-        const hasVideoThumbCapability = kind === 'cinema' && !isGalleryImage && VIDEO_EXTS.has(ext);
+        const hasVideoThumbCapability = itemKind === 'cinema' && !isGalleryImage && VIDEO_EXTS.has(ext);
         const resolvedArtworkUrl =
-          artworkPath || hasEmbeddedCover || posterUrl || hasVideoThumbCapability
+          artworkPath ||
+          hasEmbeddedCover ||
+          posterUrl ||
+          hasVideoThumbCapability ||
+          itemKind === 'music' ||
+          itemKind === 'audiobook'
             ? `/api/server/artwork?id=${encodeURIComponent(id)}${stamp}`
             : undefined;
         const resolvedThumbUrl = hasVideoThumbCapability
@@ -3980,7 +4175,7 @@ async function startServer() {
 
         items.push({
           id,
-          kind,
+          kind: itemKind,
           sourceLibrary: libraryKey,
           filename: entry.name,
           extension: ext,
@@ -3992,9 +4187,9 @@ async function startServer() {
           seasonNumber,
           episodeNumber,
           episodeTitle,
-          artist: artist || (kind === 'music' ? 'Unknown Artist' : undefined),
-          albumArtist: albumArtist || (kind === 'music' ? artist || 'Unknown Artist' : undefined),
-          album: kind === 'music' ? album || 'Single' : undefined,
+          artist: artist || (itemKind === 'music' ? 'Unknown Artist' : undefined),
+          albumArtist: albumArtist || (itemKind === 'music' ? artist || 'Unknown Artist' : undefined),
+          album: itemKind === 'music' ? album || 'Single' : undefined,
           albumSort,
           trackNumber,
           discNumber,
@@ -4023,7 +4218,7 @@ async function startServer() {
             ? `/api/server/subtitle?id=${encodeURIComponent(id)}`
             : undefined,
           lyricsUrl:
-            kind === 'music' || lyricsPath
+            itemKind === 'music' || lyricsPath
               ? `/api/server/lyrics?id=${encodeURIComponent(id)}`
               : undefined,
           chaptersUrl:
@@ -4091,16 +4286,20 @@ async function startServer() {
 
   async function scanMultipleDirectoriesLibrary(
     dirs: string[],
-    libraryKey: 'movies' | 'tv' | 'youtube' | 'gallery' | 'music' | 'comics' | 'books' | 'audiobooks',
+    libraryKey: string,
     allowedExts: Set<string>,
-    kind: 'cinema' | 'music' | 'book' | 'audiobook',
-    config: ServerDirectoryConfig
+    kind: 'cinema' | 'music' | 'book' | 'audiobook' | 'mixed',
+    config: ServerDirectoryConfig,
+    options?: {
+      parserMode?: CustomLibraryKind | 'gallery';
+      excludeDirs?: string[];
+    }
   ) {
     if (!dirs || dirs.length === 0) {
       return { items: [], error: undefined as string | undefined };
     }
     const results = await Promise.all(
-      dirs.map((d) => scanDirectoryLibrary(d, libraryKey, allowedExts, kind, config))
+      dirs.map((d) => scanDirectoryLibrary(d, libraryKey, allowedExts, kind, config, options))
     );
     const deduped = new Map<string, (typeof results)[number]['items'][number]>();
     const errs: string[] = [];
@@ -4150,16 +4349,28 @@ async function startServer() {
       multi?: string[]
     ) => (multi && multi.length > 0 ? multi : normalizeDirList(single));
 
-    const [moviesRes, tvRes, ytRes, galleryRes, musicRes, comicsRes, booksRes, audioRes] =
+    const ytDirs = getDirs(config.youtubeDir, config.youtubeDirs);
+    const galleryDirs = getDirs(config.galleryDir || '', config.galleryDirs);
+    const ytAndGalleryExclude = [...ytDirs, ...galleryDirs];
+
+    const customLibs = config.customLibraries || [];
+
+    const [moviesRes, tvRes, ytRes, galleryRes, musicRes, comicsRes, booksRes, audioRes, ...customScanResults] =
       await Promise.all([
-        scanMultipleDirectoriesLibrary(getDirs(config.moviesDir, config.moviesDirs), 'movies', VIDEO_EXTS, 'cinema', config),
-        scanMultipleDirectoriesLibrary(getDirs(config.tvDir, config.tvDirs), 'tv', VIDEO_EXTS, 'cinema', config),
-        scanMultipleDirectoriesLibrary(getDirs(config.youtubeDir, config.youtubeDirs), 'youtube', VIDEO_EXTS, 'cinema', config),
-        scanMultipleDirectoriesLibrary(getDirs(config.galleryDir || '', config.galleryDirs), 'gallery', GALLERY_EXTS, 'cinema', config),
+        scanMultipleDirectoriesLibrary(getDirs(config.moviesDir, config.moviesDirs), 'movies', VIDEO_EXTS, 'cinema', config, { excludeDirs: ytAndGalleryExclude }),
+        scanMultipleDirectoriesLibrary(getDirs(config.tvDir, config.tvDirs), 'tv', VIDEO_EXTS, 'cinema', config, { excludeDirs: ytAndGalleryExclude }),
+        scanMultipleDirectoriesLibrary(ytDirs, 'youtube', VIDEO_EXTS, 'cinema', config),
+        scanMultipleDirectoriesLibrary(galleryDirs, 'gallery', GALLERY_EXTS, 'cinema', config),
         scanMultipleDirectoriesLibrary(getDirs(config.musicDir, config.musicDirs), 'music', AUDIO_EXTS, 'music', config),
         scanMultipleDirectoriesLibrary(getDirs(config.comicsDir, config.comicsDirs), 'comics', COMIC_EXTS, 'book', config),
         scanMultipleDirectoriesLibrary(getDirs(config.booksDir, config.booksDirs), 'books', BOOK_EXTS, 'book', config),
         scanMultipleDirectoriesLibrary(getDirs(config.audiobooksDir, config.audiobooksDirs), 'audiobooks', AUDIOBOOK_EXTS, 'audiobook', config),
+        ...customLibs.map((lib) => {
+          const cfg = getScanConfigForCustomKind(lib.kind);
+          return scanMultipleDirectoriesLibrary(lib.dirs || [], lib.id, cfg.allowedExts, cfg.scanKind, config, {
+            parserMode: cfg.parserMode,
+          });
+        }),
       ]);
 
     const errors: Record<string, string> = {};
@@ -4172,6 +4383,16 @@ async function startServer() {
     if (booksRes.error) errors.booksDir = booksRes.error;
     if (audioRes.error) errors.audiobooksDir = audioRes.error;
 
+    const customRawItems: typeof moviesRes.items = [];
+    customLibs.forEach((lib, idx) => {
+      const r = customScanResults[idx];
+      if (!r) return;
+      if (r.error) errors[`custom_${lib.id}`] = r.error;
+      if (lib.kind !== 'youtube' && lib.kind !== 'shorts') {
+        customRawItems.push(...r.items);
+      }
+    });
+
     // Kick off non-blocking online metadata enrichment for items not yet cached
     const bgCandidates = [
       ...moviesRes.items,
@@ -4180,6 +4401,7 @@ async function startServer() {
       ...comicsRes.items,
       ...booksRes.items,
       ...audioRes.items,
+      ...customRawItems,
     ]
       .filter((i) => Boolean(i._cacheKey))
       .map((i) => ({
@@ -4207,6 +4429,15 @@ async function startServer() {
     const stripInternal = <T extends { _cacheKey?: string; _fullPath?: string; _rootDir?: string }>(arr: T[]) =>
       arr.map(({ _cacheKey: _unused, _fullPath: _fp, _rootDir: _rd, ...rest }) => rest);
 
+    const customLibrariesPayload: Record<string, ReturnType<typeof stripInternal>> = {};
+    const customCounts: Record<string, number> = {};
+    customLibs.forEach((lib, idx) => {
+      const r = customScanResults[idx];
+      const stripped = r ? stripInternal(r.items) : [];
+      customLibrariesPayload[lib.id] = stripped;
+      customCounts[lib.id] = stripped.length;
+    });
+
     const catalogResult = {
       generatedAt: new Date().toISOString(),
       movies: stripInternal(moviesRes.items),
@@ -4217,6 +4448,8 @@ async function startServer() {
       comics: stripInternal(comicsRes.items),
       books: stripInternal(booksRes.items),
       audiobooks: stripInternal(audioRes.items),
+      customLibraries: customLibrariesPayload,
+      customCounts,
       counts: {
         movies: moviesRes.items.length,
         tvShows: tvRes.items.length,
@@ -4507,6 +4740,12 @@ async function startServer() {
         patch[key] = (body[key] as unknown[]).filter((v): v is string => typeof v === 'string');
       }
     }
+    if (body.libraryStates !== undefined) {
+      patch.libraryStates = normalizeLibraryStates(body.libraryStates);
+    }
+    if (body.customLibraries !== undefined) {
+      patch.customLibraries = normalizeCustomLibraries(body.customLibraries);
+    }
     const saved = saveServerConfig(patch);
     const catalog = await scanAllServerLibraries(saved);
     res.json({
@@ -4515,6 +4754,237 @@ async function startServer() {
       configPath: CONFIG_FILE_PATH,
       catalog,
     });
+  });
+
+  app.post('/api/server/libraries/discover', (req: Request, res: Response) => {
+    const rawRoot = String((req.body as { rootDir?: string } | undefined)?.rootDir || '').trim();
+    const config = loadServerConfig();
+
+    const existingPaths = new Set<string>();
+    const pushExisting = (arr?: string[]) => {
+      for (const p of arr || []) {
+        if (p.trim()) existingPaths.add(path.resolve(p.trim()));
+      }
+    };
+    pushExisting(config.moviesDirs);
+    pushExisting(config.tvDirs);
+    pushExisting(config.youtubeDirs);
+    pushExisting(config.galleryDirs);
+    pushExisting(config.musicDirs);
+    pushExisting(config.comicsDirs);
+    pushExisting(config.booksDirs);
+    pushExisting(config.audiobooksDirs);
+    for (const cl of config.customLibraries || []) {
+      pushExisting(cl.dirs);
+    }
+
+    const home = os.homedir();
+    const scanRoots: string[] = [];
+    if (rawRoot) {
+      const resolved = path.resolve(rawRoot);
+      if (!fs.existsSync(resolved) || !fs.statSync(resolved).isDirectory()) {
+        res.status(400).json({ error: `Directory not found: ${resolved}`, scannedRoots: [], candidates: [] });
+        return;
+      }
+      scanRoots.push(resolved);
+    } else {
+      const defaultRoots = [
+        home,
+        path.join(home, 'Downloads'),
+        path.join(home, 'Media'),
+        path.join(home, 'MediaGrabber'),
+        '/media',
+        '/mnt',
+        '/srv',
+        '/Volumes',
+      ];
+      if (process.platform === 'win32') {
+        for (const letter of ['C', 'D', 'E', 'F', 'G', 'H', 'M', 'S', 'V']) {
+          defaultRoots.push(`${letter}:\\`);
+          defaultRoots.push(`${letter}:\\Media`);
+        }
+      }
+      for (const r of defaultRoots) {
+        try {
+          if (fs.existsSync(r) && fs.statSync(r).isDirectory()) {
+            const abs = path.resolve(r);
+            if (!scanRoots.includes(abs)) scanRoots.push(abs);
+          }
+        } catch {
+          // ignore inaccessible mounts
+        }
+      }
+    }
+
+    const quickInspectMediaDir = (dirPath: string) => {
+      const counts = { video: 0, audio: 0, comic: 0, book: 0, audiobook: 0, image: 0 };
+      const q: Array<{ dir: string; depth: number }> = [{ dir: dirPath, depth: 0 }];
+      let visited = 0;
+      let totalMatched = 0;
+      while (q.length > 0 && visited < 120 && totalMatched < 400) {
+        const cur = q.shift()!;
+        visited++;
+        let entries: fs.Dirent[] = [];
+        try {
+          entries = fs.readdirSync(cur.dir, { withFileTypes: true });
+        } catch {
+          continue;
+        }
+        for (const e of entries) {
+          if (e.name.startsWith('.')) continue;
+          const full = path.join(cur.dir, e.name);
+          if (e.isDirectory()) {
+            if (cur.depth < 3 && !SKIP_DIRS.has(e.name.toLowerCase())) {
+              q.push({ dir: full, depth: cur.depth + 1 });
+            }
+          } else if (e.isFile()) {
+            const ext = path.extname(e.name).toLowerCase();
+            if (VIDEO_EXTS.has(ext)) {
+              counts.video++;
+              totalMatched++;
+            } else if (ext === '.m4b') {
+              counts.audiobook++;
+              totalMatched++;
+            } else if (AUDIO_EXTS.has(ext)) {
+              counts.audio++;
+              totalMatched++;
+            } else if (COMIC_EXTS.has(ext)) {
+              counts.comic++;
+              totalMatched++;
+            } else if (BOOK_EXTS.has(ext)) {
+              counts.book++;
+              totalMatched++;
+            } else if (GALLERY_IMAGE_EXTS.has(ext)) {
+              counts.image++;
+            }
+          }
+        }
+      }
+      return { counts, totalMatched: totalMatched + (counts.image > 3 ? counts.image : 0) };
+    };
+
+    const classifyFolderCandidate = (folderName: string, counts: ReturnType<typeof quickInspectMediaDir>['counts']) => {
+      const lower = folderName.toLowerCase().trim();
+      if (/^(movies?|films?|cinema|4k movies|uhd movies)$/i.test(lower)) {
+        return {
+          suggestedName: 'Movies',
+          suggestedKind: 'movies' as const,
+          builtInField: lower === 'movies' || lower === 'movie' || lower === 'films' ? ('moviesDir' as const) : undefined,
+        };
+      }
+      if (/^(tv|tv shows?|shows?|series|television)$/i.test(lower)) {
+        return { suggestedName: 'TV Shows', suggestedKind: 'tv' as const, builtInField: 'tvDir' as const };
+      }
+      if (/^(youtube|yt-dlp|yt)$/i.test(lower)) {
+        return { suggestedName: 'YouTube', suggestedKind: 'youtube' as const, builtInField: 'youtubeDir' as const };
+      }
+      if (/^(shorts|tiktok|reels|gallery)$/i.test(lower)) {
+        return { suggestedName: 'Shorts & Gallery', suggestedKind: 'shorts' as const, builtInField: 'galleryDir' as const };
+      }
+      if (/^(music|songs?|mp3|flac|audio|albums?)$/i.test(lower)) {
+        return { suggestedName: 'Music', suggestedKind: 'music' as const, builtInField: 'musicDir' as const };
+      }
+      if (/^(comics?|comic books?)$/i.test(lower)) {
+        return { suggestedName: 'Comics', suggestedKind: 'comics' as const, builtInField: 'comicsDir' as const };
+      }
+      if (/^(books?|ebooks?|e-books?|library|pdfs?)$/i.test(lower)) {
+        return { suggestedName: 'Books', suggestedKind: 'books' as const, builtInField: 'booksDir' as const };
+      }
+      if (/^(audiobooks?|audio books?)$/i.test(lower)) {
+        return { suggestedName: 'Audiobooks', suggestedKind: 'audiobooks' as const, builtInField: 'audiobooksDir' as const };
+      }
+      // Custom named libraries! (e.g. Anime, Documentaries, Concerts, Manga, Workout, etc.)
+      let suggestedKind: CustomLibraryKind = 'movies';
+      if (/anime|cartoons|sitcom|kdrama|drama/i.test(lower)) suggestedKind = 'tv';
+      else if (/manga/i.test(lower)) suggestedKind = 'comics';
+      else if (/podcast|soundtrack|ost|mixes|dj/i.test(lower)) suggestedKind = 'music';
+      else if (counts.audio > counts.video && counts.audio >= counts.book) suggestedKind = 'music';
+      else if (counts.audiobook > 0 && counts.audiobook >= counts.audio) suggestedKind = 'audiobooks';
+      else if (counts.comic > 0 && counts.comic >= counts.video) suggestedKind = 'comics';
+      else if (counts.book > 0 && counts.book >= counts.video) suggestedKind = 'books';
+      else if (counts.image > 5 && counts.video > 0) suggestedKind = 'shorts';
+
+      return { suggestedName: folderName, suggestedKind, builtInField: undefined };
+    };
+
+    const candidatesMap = new Map<
+      string,
+      {
+        id: string;
+        suggestedName: string;
+        suggestedKind: CustomLibraryKind;
+        builtInField?: string;
+        path: string;
+        fileCount: number;
+        alreadyConfigured: boolean;
+      }
+    >();
+
+    const checkDirCandidate = (dirPath: string) => {
+      const resolved = path.resolve(dirPath);
+      if (candidatesMap.has(resolved)) return;
+      const folderName = path.basename(resolved);
+      if (!folderName || folderName.startsWith('.') || SKIP_DIRS.has(folderName.toLowerCase())) return;
+      // Ignore system/non-media directories when scanning home dir
+      if (
+        ['appdata', 'library', 'node_modules', '.cache', '.config', '.local', 'desktop', 'documents'].includes(
+          folderName.toLowerCase()
+        ) &&
+        !rawRoot
+      ) {
+        return;
+      }
+
+      const { counts, totalMatched } = quickInspectMediaDir(resolved);
+      if (totalMatched === 0) return;
+
+      const classified = classifyFolderCandidate(folderName, counts);
+      const id = `disc_${crypto.createHash('sha1').update(resolved).digest('hex').slice(0, 10)}`;
+      candidatesMap.set(resolved, {
+        id,
+        suggestedName: classified.suggestedName,
+        suggestedKind: classified.suggestedKind,
+        builtInField: classified.builtInField,
+        path: resolved,
+        fileCount: totalMatched,
+        alreadyConfigured: existingPaths.has(resolved),
+      });
+    };
+
+    for (const root of scanRoots) {
+      let entries: fs.Dirent[] = [];
+      try {
+        entries = fs.readdirSync(root, { withFileTypes: true });
+      } catch {
+        continue;
+      }
+      for (const e of entries) {
+        if (!e.isDirectory() || e.name.startsWith('.') || SKIP_DIRS.has(e.name.toLowerCase())) continue;
+        const subPath = path.join(root, e.name);
+        checkDirCandidate(subPath);
+        // If scanning an explicit rootDir (or container mount like /media, /mnt, MediaGrabber), inspect 1 level deeper too
+        if (
+          rawRoot ||
+          ['media', 'mediagrabber', 'videos', 'mnt', 'storage', 'data'].includes(e.name.toLowerCase())
+        ) {
+          try {
+            const subEntries = fs.readdirSync(subPath, { withFileTypes: true });
+            for (const sub of subEntries) {
+              if (!sub.isDirectory() || sub.name.startsWith('.') || SKIP_DIRS.has(sub.name.toLowerCase())) continue;
+              checkDirCandidate(path.join(subPath, sub.name));
+            }
+          } catch {
+            // ignore permission errors
+          }
+        }
+      }
+    }
+
+    const candidates = Array.from(candidatesMap.values()).sort((a, b) => {
+      if (a.alreadyConfigured !== b.alreadyConfigured) return a.alreadyConfigured ? 1 : -1;
+      return b.fileCount - a.fileCount;
+    });
+    res.json({ scannedRoots: scanRoots, candidates });
   });
 
   app.get('/api/server/browse', (req: Request, res: Response) => {
@@ -4581,6 +5051,10 @@ async function startServer() {
     const catalog = cachedServerCatalog || (await scanAllServerLibraries(config));
     persistServerMediaSnapshot(catalog);
     const c = catalog.counts || {};
+    const customTotal = Object.values((catalog.customCounts || {}) as Record<string, number>).reduce(
+      (sum, v) => sum + Number(v || 0),
+      0
+    );
     const totalItems =
       Number(c.movies || 0) +
       Number(c.tvShows || 0) +
@@ -4589,7 +5063,8 @@ async function startServer() {
       Number(c.music || 0) +
       Number(c.comics || 0) +
       Number(c.books || 0) +
-      Number(c.audiobooks || 0);
+      Number(c.audiobooks || 0) +
+      customTotal;
     res.json({
       ok: true,
       savedAt: new Date().toISOString(),

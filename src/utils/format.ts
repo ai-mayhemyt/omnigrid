@@ -117,40 +117,130 @@ export function compareLibraryTracksByMetadata(a: MediaItem, b: MediaItem): numb
   return compareMusicTracksByMetadata(a, b);
 }
 
+function getAlbumFolderKey(item: MediaItem): string {
+  const rel = (item.relativePath || '').replace(/\\/g, '/');
+  const parts = rel.split('/').filter(Boolean);
+  if (parts.length <= 1) return '';
+  const dirParts = parts.slice(0, -1);
+  const lastDir = dirParts[dirParts.length - 1] || '';
+  if (/^(?:cd|disc|disk|vol|volume)\s*0*\d+$/i.test(lastDir) && dirParts.length >= 2) {
+    return dirParts.slice(0, -1).join('/').toLowerCase();
+  }
+  return dirParts.join('/').toLowerCase();
+}
+
+function getArtistTokens(raw?: string): string[] {
+  if (!raw) return [];
+  const lower = raw
+    .toLowerCase()
+    .replace(/\((?:feat|ft|with)\.?\s+[^)]+\)/gi, '')
+    .trim();
+  if (!lower || lower === 'unknown artist' || lower === 'various artists') return [];
+  const parts = lower
+    .split(/\s*(?:,|&|;|\band\b|\bfeat\.?\b|\bft\.?\b|\bx\b|\/)\s*/i)
+    .map((s) => s.trim())
+    .filter((s) => s.length >= 2);
+  return Array.from(new Set([lower, ...parts]));
+}
+
 export function groupMusicByAlbum(items: MediaItem[]): AlbumGroup[] {
-  const map = new Map<string, AlbumGroup>();
+  interface InternalGroup {
+    group: AlbumGroup;
+    albumLower: string;
+    folderKeys: Set<string>;
+    artistTokens: Set<string>;
+  }
+
+  const bucketsByAlbum = new Map<string, InternalGroup[]>();
+
   for (const item of items) {
     const albumName =
       item.album?.trim() || getParentFolder(item.relativePath || item.filename) || 'Singles';
-    const artistName = (item.albumArtist || item.artist)?.trim() || 'Unknown Artist';
-    const key = `${albumName.toLowerCase()}::${artistName.toLowerCase()}`;
-    const existing = map.get(key);
-    if (existing) {
-      existing.tracks.push(item);
-      if (!existing.artworkUrl && item.artworkUrl) {
-        existing.artworkUrl = item.artworkUrl;
+    const albumLower = albumName.toLowerCase();
+    const isGenericSingle = albumLower === 'single' || albumLower === 'singles';
+    const rawArtist = (item.albumArtist || item.artist)?.trim() || 'Unknown Artist';
+    const folderKey = getAlbumFolderKey(item);
+    const tokens = getArtistTokens(item.albumArtist || item.artist);
+
+    const candidates = bucketsByAlbum.get(albumLower) || [];
+    let matched: InternalGroup | undefined;
+
+    for (const cand of candidates) {
+      if (isGenericSingle) {
+        if (cand.group.artist.toLowerCase() === rawArtist.toLowerCase()) {
+          matched = cand;
+          break;
+        }
+        continue;
       }
-      if (!existing.year && item.year !== undefined) {
-        existing.year = item.year;
+
+      // 1. Exact artist/albumArtist match
+      if (cand.group.artist.toLowerCase() === rawArtist.toLowerCase()) {
+        matched = cand;
+        break;
       }
-      if (!existing.albumSort && item.albumSort) {
-        existing.albumSort = item.albumSort;
+      // 2. Shared non-root album directory folder (including CD1 / Disc 1 stripping)
+      if (folderKey && cand.folderKeys.has(folderKey)) {
+        matched = cand;
+        break;
+      }
+      // 3. Shared primary/featured artist token or placeholder artist
+      if (
+        rawArtist === 'Unknown Artist' ||
+        cand.group.artist === 'Unknown Artist' ||
+        tokens.some((t) => cand.artistTokens.has(t))
+      ) {
+        matched = cand;
+        break;
+      }
+    }
+
+    if (matched) {
+      matched.group.tracks.push(item);
+      if (folderKey) matched.folderKeys.add(folderKey);
+      for (const t of tokens) matched.artistTokens.add(t);
+      if (matched.group.artist === 'Unknown Artist' && rawArtist !== 'Unknown Artist') {
+        matched.group.artist = rawArtist;
+      } else if (item.albumArtist?.trim() && item.albumArtist.trim().length < matched.group.artist.length && matched.group.artist.toLowerCase().includes(item.albumArtist.trim().toLowerCase())) {
+        // Prefer concise primary albumArtist (e.g., "Bruno Mars" or "Silk Sonic" over featured credits)
+        matched.group.artist = item.albumArtist.trim();
+      }
+      if (!matched.group.artworkUrl && item.artworkUrl) {
+        matched.group.artworkUrl = item.artworkUrl;
+      }
+      if (!matched.group.year && item.year !== undefined) {
+        matched.group.year = item.year;
+      }
+      if (!matched.group.albumSort && item.albumSort) {
+        matched.group.albumSort = item.albumSort;
       }
     } else {
-      map.set(key, {
-        album: albumName,
-        albumSort: item.albumSort,
-        artist: artistName,
-        artworkUrl: item.artworkUrl,
-        year: item.year,
-        tracks: [item],
-      });
+      const created: InternalGroup = {
+        group: {
+          album: albumName,
+          albumSort: item.albumSort,
+          artist: rawArtist,
+          artworkUrl: item.artworkUrl,
+          year: item.year,
+          tracks: [item],
+        },
+        albumLower,
+        folderKeys: new Set(folderKey ? [folderKey] : []),
+        artistTokens: new Set(tokens),
+      };
+      candidates.push(created);
+      bucketsByAlbum.set(albumLower, candidates);
     }
   }
-  const groups = Array.from(map.values());
-  for (const group of groups) {
-    group.tracks.sort(compareMusicTracksByMetadata);
+
+  const groups: AlbumGroup[] = [];
+  for (const list of bucketsByAlbum.values()) {
+    for (const entry of list) {
+      entry.group.tracks.sort(compareMusicTracksByMetadata);
+      groups.push(entry.group);
+    }
   }
+
   return groups.sort((a, b) =>
     (a.albumSort || a.album).localeCompare(b.albumSort || b.album, undefined, {
       numeric: true,
@@ -159,21 +249,69 @@ export function groupMusicByAlbum(items: MediaItem[]): AlbumGroup[] {
   );
 }
 
+export function findMatchingAlbumForTrack(albums: AlbumGroup[], track: MediaItem): AlbumGroup | null {
+  const byTrackId = albums.find((a) => a.tracks.some((t) => t.id === track.id));
+  if (byTrackId) return byTrackId;
+  const albumLower = (track.album?.trim() || getParentFolder(track.relativePath || track.filename) || 'Singles').toLowerCase();
+  const artistLower = ((track.albumArtist || track.artist)?.trim() || 'Unknown Artist').toLowerCase();
+  return (
+    albums.find((a) => a.album.toLowerCase() === albumLower && a.artist.toLowerCase() === artistLower) ||
+    albums.find((a) => a.album.toLowerCase() === albumLower) ||
+    null
+  );
+}
+
 const TV_EPISODE_PATTERN = /\b(s\d{1,2}e\d{1,3}|\d{1,2}x\d{2}|season\s*\d+|episode\s*\d+|ep\s*\d+)\b/i;
+const YT_ID_PATTERN = /\[([A-Za-z0-9_-]{11})\]/;
+const YT_DATE_FILENAME_PATTERN = /^(19\d{2}|20\d{2})(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])[\s._-]/;
+const YEAR_FOLDER_PATTERN = /^(19\d{2}|20\d{2})$/;
+
+export function isYouTubeDatePattern(item: MediaItem): boolean {
+  const baseName = stripExtension(item.filename || '');
+  const parts = (item.relativePath || item.filename || '').replace(/\\/g, '/').split('/').filter(Boolean);
+  const parentFolder = parts.length >= 2 ? parts[parts.length - 2] : '';
+  if (YT_DATE_FILENAME_PATTERN.test(baseName) || YT_DATE_FILENAME_PATTERN.test(item.title || '')) {
+    return true;
+  }
+  if (YEAR_FOLDER_PATTERN.test(parentFolder) && !TV_EPISODE_PATTERN.test(baseName)) {
+    // e.g. Channel/2016/Video Title.mp4 or 2009/20090228...
+    return parts.length >= 3 || YT_DATE_FILENAME_PATTERN.test(baseName);
+  }
+  return false;
+}
 
 export function isTvEpisode(item: MediaItem): boolean {
+  if (item.sourceLibrary === 'youtube' || item.sourceLibrary === 'gallery' || item.sourceLibrary === 'movies') {
+    return false;
+  }
+  if (item.sourceLibrary === 'tv') return true;
+
+  const pathLower = (item.relativePath || '').replace(/\\/g, '/').toLowerCase();
+  if (
+    pathLower.includes('youtube') ||
+    pathLower.includes('yt-dlp') ||
+    YT_ID_PATTERN.test(item.filename || '') ||
+    YT_ID_PATTERN.test(item.relativePath || '') ||
+    Boolean(item.creatorChannelId || item.creatorUrl || item.creatorHandle) ||
+    isYouTubeDatePattern(item)
+  ) {
+    return false;
+  }
+
   const normalized = (item.relativePath || item.filename).replace(/\\/g, '/');
   const parts = normalized.split('/').filter(Boolean);
   // If nested inside a series/season subfolder or filename matches S01E01 / Episode patterns
   if (parts.length >= 2) {
-    const folderStr = parts.slice(0, -1).join('/').toLowerCase();
+    const folderParts = parts.slice(0, -1);
+    const folderStr = folderParts.join('/').toLowerCase();
+    const hasYearFolder = folderParts.some((p) => YEAR_FOLDER_PATTERN.test(p.trim()));
     if (
       folderStr.includes('tv') ||
       folderStr.includes('show') ||
       folderStr.includes('series') ||
       folderStr.includes('season') ||
       folderStr.includes('anime') ||
-      parts.length >= 3
+      (parts.length >= 3 && !hasYearFolder)
     ) {
       return true;
     }
@@ -208,8 +346,6 @@ export function splitBooksAndComics(bookItems: MediaItem[]): {
   return { comics, ebooks };
 }
 
-const YT_ID_PATTERN = /\[([A-Za-z0-9_-]{11})\]/;
-
 export function isYouTubeItem(item: MediaItem, youtubeFolderHint = 'YouTube'): boolean {
   if (item.sourceLibrary === 'youtube') return true;
   if (item.sourceLibrary === 'movies' || item.sourceLibrary === 'tv') return false;
@@ -222,7 +358,10 @@ export function isYouTubeItem(item: MediaItem, youtubeFolderHint = 'YouTube'): b
     pathLower.includes(`/${folderBasename}/`) ||
     pathLower.startsWith(`${folderBasename}/`) ||
     pathLower.includes('youtube') ||
-    pathLower.includes('yt-dlp')
+    pathLower.includes('yt-dlp') ||
+    pathLower.includes('/@') ||
+    Boolean(item.creatorChannelId || item.creatorUrl || item.creatorHandle) ||
+    isYouTubeDatePattern(item)
   ) {
     return true;
   }
@@ -430,12 +569,17 @@ export function parseTvEpisodeInfo(
 
   if (!inferredSeries && parts.length >= 3) {
     const parent = parts[parts.length - 2];
-    if (/^(season|s\d+|specials|extras)/i.test(parent)) {
+    if (/^(season|s\d+|specials|extras)/i.test(parent) || YEAR_FOLDER_PATTERN.test(parent.trim())) {
       inferredSeries = parts[parts.length - 3];
     } else {
       inferredSeries = parent;
     }
-  } else if (!inferredSeries && parts.length === 2 && !/^(season|s\d+|specials)/i.test(parts[0])) {
+  } else if (
+    !inferredSeries &&
+    parts.length === 2 &&
+    !/^(season|s\d+|specials)/i.test(parts[0]) &&
+    !YEAR_FOLDER_PATTERN.test(parts[0].trim())
+  ) {
     inferredSeries = parts[0];
   }
 

@@ -6,6 +6,7 @@ import {
   BridgeVerifyResponse,
   CatalogResponse,
   CbzPagesResponse,
+  DiscoveredLibraryCandidate,
   DvrRecording,
   EpubChaptersResponse,
   GrabRequest,
@@ -61,6 +62,8 @@ export const DEFAULT_SERVER_CONFIG: ServerDirectoryConfig = {
   comicsDirs: [],
   booksDirs: [],
   audiobooksDirs: [],
+  libraryStates: {},
+  customLibraries: [],
   liveTvM3uUrl: '',
   liveTvEpgUrl: '',
 };
@@ -266,6 +269,31 @@ export async function browseServerDirectory(dir?: string): Promise<ServerBrowseR
   return data;
 }
 
+export async function discoverServerLibraries(rootDir?: string): Promise<{
+  scannedRoots: string[];
+  candidates: DiscoveredLibraryCandidate[];
+}> {
+  const res = await fetch('/api/server/libraries/discover', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ rootDir: rootDir?.trim() || '' }),
+  });
+  if (!res.ok) {
+    let msg = `Auto-detect failed (${res.status})`;
+    try {
+      const err = (await res.json()) as { error?: string };
+      if (err.error) msg = err.error;
+    } catch {
+      // keep default
+    }
+    throw new Error(msg);
+  }
+  return (await res.json()) as {
+    scannedRoots: string[];
+    candidates: DiscoveredLibraryCandidate[];
+  };
+}
+
 export async function verifyBridge(settings: BridgeSettings): Promise<BridgeVerifyResponse> {
   return bridgeFetch<BridgeVerifyResponse>(settings, '/api/omnigrid/verify');
 }
@@ -298,10 +326,12 @@ function hydrateMediaItem(settings: BridgeSettings, item: MediaItem): MediaItem 
   };
 }
 
+const BRIDGE_TV_SIGNAL_REGEX = /\b(s\d{1,2}e\d{1,3}|\d{1,2}x\d{2}|season\s*\d+|episode\s*\d+)\b/i;
+
 export async function fetchCatalog(
   settings: BridgeSettings,
   library: 'all' | 'cinema' | 'music' | 'audiobooks' | 'books' | 'radio' = 'all',
-  limit = 250
+  limit = 10000
 ): Promise<CatalogResponse> {
   const raw = await bridgeFetch<CatalogResponse>(
     settings,
@@ -309,7 +339,16 @@ export async function fetchCatalog(
   );
   return {
     ...raw,
-    cinema: (raw.cinema || []).map((i) => hydrateMediaItem(settings, i)),
+    cinema: (raw.cinema || []).map((i) => {
+      const hydrated = hydrateMediaItem(settings, i);
+      if (!hydrated.sourceLibrary) {
+        const hasTvPattern =
+          BRIDGE_TV_SIGNAL_REGEX.test(hydrated.filename || '') ||
+          BRIDGE_TV_SIGNAL_REGEX.test(hydrated.relativePath || '');
+        hydrated.sourceLibrary = hasTvPattern ? 'tv' : 'youtube';
+      }
+      return hydrated;
+    }),
     music: (raw.music || []).map((i) => hydrateMediaItem(settings, i)),
     audiobooks: (raw.audiobooks || []).map((i) => hydrateMediaItem(settings, i)),
     books: (raw.books || []).map((i) => hydrateMediaItem(settings, i)),

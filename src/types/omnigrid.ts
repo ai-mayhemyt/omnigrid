@@ -13,7 +13,8 @@ export type PillarId =
   | 'collections'
   | 'grab'
   | 'admin'
-  | 'settings';
+  | 'settings'
+  | `custom:${string}`;
 
 export type MediaKind = 'cinema' | 'music' | 'audiobook' | 'book';
 
@@ -263,6 +264,47 @@ export interface MetadataRecord {
   updatedAt: number;
 }
 
+export type LibraryVisibilityMode = 'auto' | 'enabled' | 'disabled';
+
+export type CustomLibraryKind =
+  | 'movies'
+  | 'tv'
+  | 'youtube'
+  | 'shorts'
+  | 'music'
+  | 'comics'
+  | 'books'
+  | 'audiobooks'
+  | 'mixed';
+
+export interface CustomLibraryConfig {
+  id: string;
+  name: string;
+  kind: CustomLibraryKind;
+  dirs: string[];
+  enabled: boolean;
+  visibility?: LibraryVisibilityMode;
+  accentColor?: string;
+}
+
+export interface DiscoveredLibraryCandidate {
+  id: string;
+  suggestedName: string;
+  suggestedKind: CustomLibraryKind;
+  builtInField?:
+    | 'moviesDir'
+    | 'tvDir'
+    | 'youtubeDir'
+    | 'galleryDir'
+    | 'musicDir'
+    | 'comicsDir'
+    | 'booksDir'
+    | 'audiobooksDir';
+  path: string;
+  fileCount: number;
+  alreadyConfigured: boolean;
+}
+
 export interface ServerDirectoryConfig {
   moviesDir: string;
   tvDir: string;
@@ -280,6 +322,8 @@ export interface ServerDirectoryConfig {
   comicsDirs?: string[];
   booksDirs?: string[];
   audiobooksDirs?: string[];
+  libraryStates?: Record<string, LibraryVisibilityMode>;
+  customLibraries?: CustomLibraryConfig[];
   liveTvM3uUrl: string;
   liveTvEpgUrl: string;
   bridgeUrl?: string;
@@ -310,6 +354,8 @@ export interface ServerCatalogResponse {
   comics: MediaItem[];
   books: MediaItem[];
   audiobooks: MediaItem[];
+  customLibraries?: Record<string, MediaItem[]>;
+  customCounts?: Record<string, number>;
   counts: {
     movies: number;
     tvShows: number;
