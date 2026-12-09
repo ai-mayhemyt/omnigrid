@@ -5,6 +5,7 @@ import {
   Film,
   FolderOpen,
   Info,
+  Layers,
   Play,
   RefreshCw,
   Search,
@@ -18,8 +19,10 @@ import {
   formatDuration,
   getCleanMediaTitle,
   groupCinemaByFolder,
+  groupMoviesByBoxset,
   groupTvShowsBySeries,
   isYouTubeItem,
+  MovieBoxsetGroup,
   parseTvEpisodeInfo,
   TvSeriesGroup,
 } from '../utils/format';
@@ -64,6 +67,7 @@ export const CinemaView: React.FC<CinemaViewProps> = ({
   );
   const [selectedSeriesKey, setSelectedSeriesKey] = useState<string | null>(null);
   const [selectedSeasonNum, setSelectedSeasonNum] = useState<number | null>(null);
+  const [selectedBoxsetKey, setSelectedBoxsetKey] = useState<string | null>(null);
   const [logoFailed, setLogoFailed] = useState(false);
 
   const filteredItems = useMemo(() => {
@@ -75,6 +79,7 @@ export const CinemaView: React.FC<CinemaViewProps> = ({
       return (
         clean.includes(q) ||
         series.includes(q) ||
+        (i.collectionName || '').toLowerCase().includes(q) ||
         i.title.toLowerCase().includes(q) ||
         i.relativePath.toLowerCase().includes(q) ||
         i.filename.toLowerCase().includes(q) ||
@@ -82,6 +87,16 @@ export const CinemaView: React.FC<CinemaViewProps> = ({
       );
     });
   }, [items, search, mode]);
+
+  const movieBoxsets = useMemo<MovieBoxsetGroup[]>(
+    () => (mode === 'movies' || mode === 'all' ? groupMoviesByBoxset(filteredItems) : []),
+    [mode, filteredItems]
+  );
+
+  const activeBoxset = useMemo(
+    () => (selectedBoxsetKey ? movieBoxsets.find((b) => b.key === selectedBoxsetKey) || null : null),
+    [movieBoxsets, selectedBoxsetKey]
+  );
 
   const tvSeriesGroups = useMemo(
     () => (mode === 'tv' ? groupTvShowsBySeries(filteredItems) : []),
@@ -870,6 +885,46 @@ export const CinemaView: React.FC<CinemaViewProps> = ({
             </StreamingRail>
           ))}
         </div>
+      ) : activeBoxset ? (
+        <div className="space-y-6">
+          <div className="flex flex-wrap items-center justify-between gap-4 rounded-2xl border border-[#1E293B] bg-[#111622] p-5">
+            <div className="flex items-center gap-4">
+              <button
+                type="button"
+                onClick={() => setSelectedBoxsetKey(null)}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-[#1E293B] bg-[#0A0D14] px-3 py-1.5 text-xs font-medium text-[#CBD5E1] hover:text-white"
+              >
+                <ArrowLeft size={14} />
+                All Movies
+              </button>
+              <div>
+                <h3 className="font-display text-lg font-bold text-white">{activeBoxset.name}</h3>
+                <p className="text-xs text-[#94A3B8]">
+                  {activeBoxset.items.length} films · Chronological franchise order
+                </p>
+              </div>
+            </div>
+            {onQuickPlay && activeBoxset.items[0] && (
+              <button
+                type="button"
+                onClick={() => onQuickPlay(activeBoxset.items[0])}
+                className="inline-flex items-center gap-2 rounded-lg bg-[#2563EB] px-4 py-2 text-xs font-semibold text-white hover:bg-[#1D4ED8]"
+              >
+                <Play size={14} fill="currentColor" />
+                Start Marathon
+              </button>
+            )}
+          </div>
+          <div
+            className={
+              thumbLayout === 'landscape'
+                ? 'grid grid-cols-1 gap-5 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4'
+                : 'grid grid-cols-2 gap-5 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5'
+            }
+          >
+            {activeBoxset.items.map((item) => renderVideoCard(item))}
+          </div>
+        </div>
       ) : filteredItems.length === 0 ? (
         <div className="rounded-xl border border-[#1E293B] bg-[#111622] p-10 text-center text-sm text-[#94A3B8]">
           No videos match &ldquo;{search}&rdquo;.
@@ -886,6 +941,39 @@ export const CinemaView: React.FC<CinemaViewProps> = ({
         </div>
       ) : viewMode === 'rails' ? (
         <div className="space-y-8">
+          {movieBoxsets.length > 0 && (
+            <StreamingRail
+              title="Franchise Boxsets"
+              subtitle="Auto-grouped from TMDB Collections & sequels"
+            >
+              {movieBoxsets.map((box) => (
+                <button
+                  key={box.key}
+                  type="button"
+                  onClick={() => setSelectedBoxsetKey(box.key)}
+                  className="group w-48 shrink-0 text-left"
+                >
+                  <div className="relative overflow-hidden rounded-xl border border-[#1E293B] bg-[#111622]">
+                    <MediaArtwork
+                      src={box.artworkUrl || box.backdropUrl}
+                      alt={box.name}
+                      kind="cinema"
+                      aspectClass="aspect-[2/3]"
+                      className="transition-transform duration-300 group-hover:scale-105"
+                    />
+                    <div className="pointer-events-none absolute inset-x-0 bottom-0 h-1/2 bg-gradient-to-t from-black/85 to-transparent" />
+                    <span className="font-mono-data absolute bottom-2.5 left-3 flex items-center gap-1 text-[11px] font-semibold text-[#38BDF8]">
+                      <Layers size={11} />
+                      {box.items.length} films
+                    </span>
+                  </div>
+                  <p className="mt-2 truncate text-sm font-medium text-[#F1F5F9] group-hover:text-white">
+                    {box.name}
+                  </p>
+                </button>
+              ))}
+            </StreamingRail>
+          )}
           {folderGroups.map((group) => (
             <StreamingRail
               key={group.folder}
@@ -897,14 +985,49 @@ export const CinemaView: React.FC<CinemaViewProps> = ({
           ))}
         </div>
       ) : (
-        <div
-          className={
-            thumbLayout === 'landscape'
-              ? 'grid grid-cols-1 gap-5 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4'
-              : 'grid grid-cols-2 gap-5 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5'
-          }
-        >
-          {filteredItems.map((item) => renderVideoCard(item))}
+        <div className="space-y-8">
+          {movieBoxsets.length > 0 && !search.trim() && (
+            <StreamingRail
+              title="Franchise Boxsets"
+              subtitle="Auto-grouped from TMDB Collections & sequels"
+            >
+              {movieBoxsets.map((box) => (
+                <button
+                  key={box.key}
+                  type="button"
+                  onClick={() => setSelectedBoxsetKey(box.key)}
+                  className="group w-44 shrink-0 text-left"
+                >
+                  <div className="relative overflow-hidden rounded-xl border border-[#1E293B] bg-[#111622]">
+                    <MediaArtwork
+                      src={box.artworkUrl || box.backdropUrl}
+                      alt={box.name}
+                      kind="cinema"
+                      aspectClass="aspect-[2/3]"
+                      className="transition-transform duration-300 group-hover:scale-105"
+                    />
+                    <div className="pointer-events-none absolute inset-x-0 bottom-0 h-1/2 bg-gradient-to-t from-black/85 to-transparent" />
+                    <span className="font-mono-data absolute bottom-2.5 left-3 flex items-center gap-1 text-[11px] font-semibold text-[#38BDF8]">
+                      <Layers size={11} />
+                      {box.items.length} films
+                    </span>
+                  </div>
+                  <p className="mt-2 truncate text-sm font-medium text-[#F1F5F9] group-hover:text-white">
+                    {box.name}
+                  </p>
+                </button>
+              ))}
+            </StreamingRail>
+          )}
+          <div
+            className={
+              thumbLayout === 'landscape'
+                ? 'grid grid-cols-1 gap-5 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4'
+                : 'grid grid-cols-2 gap-5 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5'
+            }
+          >
+            {filteredItems.map((item) => renderVideoCard(item))}
+          </div>
         </div>
       )}
     </div>

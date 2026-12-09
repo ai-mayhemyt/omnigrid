@@ -547,6 +547,103 @@ async function startServer() {
     return `https://www.youtube.com/@${q.replace(/^@/, '')}`;
   }
 
+  interface ExtractedShortItem {
+    videoId: string;
+    title: string;
+    publishedAt?: string;
+    thumbnailUrl: string;
+    url: string;
+    viewsText?: string;
+    platform: string;
+  }
+
+  function extractYouTubeShortsFromData(
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    data: any
+  ): ExtractedShortItem[] {
+    const shorts: ExtractedShortItem[] = [];
+    const seenVid = new Set<string>();
+    const collect = (node: unknown) => {
+      if (!node || typeof node !== 'object') return;
+      if (Array.isArray(node)) {
+        for (const el of node) collect(el);
+        return;
+      }
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const obj = node as Record<string, any>;
+      if (obj.shortsLockupViewModel) {
+        const vm = obj.shortsLockupViewModel;
+        const vidId =
+          vm?.onTap?.innertubeCommand?.reelWatchEndpoint?.videoId ||
+          vm?.entityId?.replace(/^shorts-shelf-item-/, '') ||
+          '';
+        const shortTitle =
+          vm?.overlayMetadata?.primaryText?.content ||
+          vm?.accessibilityText?.split(',')[0] ||
+          'YouTube Short';
+        const viewsText = vm?.overlayMetadata?.secondaryText?.content || undefined;
+        const thumbList = vm?.thumbnail?.sources || [];
+        const thumb =
+          (Array.isArray(thumbList) && thumbList[thumbList.length - 1]?.url) ||
+          (vidId ? `https://i.ytimg.com/vi/${vidId}/oar2.jpg` : '');
+        if (vidId && !seenVid.has(vidId)) {
+          seenVid.add(vidId);
+          shorts.push({
+            videoId: vidId,
+            title: shortTitle,
+            thumbnailUrl: thumb,
+            url: `https://www.youtube.com/shorts/${vidId}`,
+            viewsText,
+            platform: 'youtube',
+          });
+        }
+      } else if (obj.reelItemRenderer) {
+        const r = obj.reelItemRenderer;
+        const vidId = r?.videoId || r?.navigationEndpoint?.reelWatchEndpoint?.videoId || '';
+        const shortTitle = r?.headline?.simpleText || 'YouTube Short';
+        const viewsText = r?.viewCountText?.simpleText || undefined;
+        const thumbs = r?.thumbnail?.thumbnails || [];
+        const thumb =
+          (Array.isArray(thumbs) && thumbs[thumbs.length - 1]?.url) ||
+          (vidId ? `https://i.ytimg.com/vi/${vidId}/oar2.jpg` : '');
+        if (vidId && !seenVid.has(vidId)) {
+          seenVid.add(vidId);
+          shorts.push({
+            videoId: vidId,
+            title: shortTitle,
+            thumbnailUrl: thumb,
+            url: `https://www.youtube.com/shorts/${vidId}`,
+            viewsText,
+            platform: 'youtube',
+          });
+        }
+      }
+      for (const val of Object.values(obj)) {
+        if (val && typeof val === 'object') collect(val);
+      }
+    };
+    if (data?.contents) collect(data.contents);
+    return shorts;
+  }
+
+  async function fetchChannelShortsList(
+    baseChannelUrl: string,
+    ytHeaders: Record<string, string>
+  ): Promise<ExtractedShortItem[]> {
+    try {
+      const shortsTabUrl = `${baseChannelUrl.replace(/\/+$/, '')}/shorts`;
+      const res = await fetch(shortsTabUrl, { headers: ytHeaders, signal: AbortSignal.timeout(7000) });
+      if (!res.ok) return [];
+      const html = await res.text();
+      const initialData =
+        extractJsonBlock(html, 'var ytInitialData = ') ||
+        extractJsonBlock(html, 'window["ytInitialData"] = ');
+      return extractYouTubeShortsFromData(initialData).slice(0, 30);
+    } catch {
+      return [];
+    }
+  }
+
   app.get('/api/youtube/channel', async (req: Request, res: Response) => {
     const rawQuery = String(req.query.q || '').trim();
     const forceRefresh = String(req.query.refresh || '') === '1';
@@ -748,6 +845,12 @@ async function startServer() {
         // Ignore live probe error
       }
 
+      // Fetch Shorts tab concurrently for this channel
+      const channelShorts = await fetchChannelShortsList(
+        `https://www.youtube.com/channel/${channelId}`,
+        ytHeaders
+      );
+
       const payload = {
         channelId,
         handle: handle || `@${title.replace(/\s+/g, '')}`,
@@ -761,6 +864,7 @@ async function startServer() {
         isLive,
         liveStream,
         videos,
+        shorts: channelShorts,
         updatedAt: new Date().toISOString(),
       };
 
@@ -1515,6 +1619,9 @@ async function startServer() {
     posterUrl?: string;
     backdropUrl?: string;
     logoUrl?: string;
+    collectionName?: string;
+    trailerKey?: string;
+    trailerUrl?: string;
     width?: number;
     height?: number;
     aspectRatio?: number;
@@ -1578,6 +1685,9 @@ async function startServer() {
     creatorChannelId?: string;
     creatorUrl?: string;
     creatorPlatform?: string;
+    collectionName?: string;
+    trailerKey?: string;
+    trailerUrl?: string;
   }
 
   const DEFAULT_TRANSCODING_CONFIG: TranscodingConfig = {
@@ -2656,6 +2766,7 @@ async function startServer() {
                 let cast: string[] | undefined;
                 let tagline: string | undefined;
                 let runtimeMin: number | undefined;
+                let tvTrailerKey: string | undefined;
                 let bestBackdrop = hit.backdrop_path
                   ? `https://image.tmdb.org/t/p/w1280${hit.backdrop_path}`
                   : undefined;
@@ -2663,7 +2774,7 @@ async function startServer() {
                 if (hit.id) {
                   try {
                     const detRes = await fetch(
-                      `https://api.themoviedb.org/3/tv/${hit.id}?api_key=${encodeURIComponent(tmdbPlugin.apiKey)}&append_to_response=images,credits&include_image_language=en,null`,
+                      `https://api.themoviedb.org/3/tv/${hit.id}?api_key=${encodeURIComponent(tmdbPlugin.apiKey)}&append_to_response=images,credits,videos&include_image_language=en,null`,
                       { signal: AbortSignal.timeout(5000) }
                     );
                     if (detRes.ok) {
@@ -2676,6 +2787,14 @@ async function startServer() {
                           backdrops?: Array<{ file_path?: string }>;
                         };
                         credits?: { cast?: Array<{ name?: string }> };
+                        videos?: {
+                          results?: Array<{
+                            site?: string;
+                            type?: string;
+                            key?: string;
+                            official?: boolean;
+                          }>;
+                        };
                       };
                       const logos = det.images?.logos || [];
                       const bestLogo =
@@ -2692,6 +2811,17 @@ async function startServer() {
                       cast = det.credits?.cast?.slice(0, 8).map((c) => c.name || '').filter(Boolean);
                       tagline = det.tagline || undefined;
                       runtimeMin = det.episode_run_time?.[0];
+                      const ytVideos = (det.videos?.results || []).filter(
+                        (v) => v.site === 'YouTube' && Boolean(v.key)
+                      );
+                      const bestTrailer =
+                        ytVideos.find((v) => v.type === 'Trailer' && v.official) ||
+                        ytVideos.find((v) => v.type === 'Trailer') ||
+                        ytVideos.find((v) => v.type === 'Teaser') ||
+                        ytVideos[0];
+                      if (bestTrailer?.key) {
+                        tvTrailerKey = bestTrailer.key;
+                      }
                     }
                   } catch {
                     // Keep search hit data
@@ -2704,6 +2834,7 @@ async function startServer() {
                   if (!bestBackdrop && fanart.backdropUrl) bestBackdrop = fanart.backdropUrl;
                 }
 
+                const resolvedTvTrailerKey = tvTrailerKey;
                 const record: MetadataRecord = {
                   cacheKey: params.cacheKey,
                   title: hit.name || seriesName,
@@ -2721,6 +2852,10 @@ async function startServer() {
                     : undefined,
                   backdropUrl: bestBackdrop,
                   logoUrl,
+                  trailerKey: resolvedTvTrailerKey,
+                  trailerUrl: resolvedTvTrailerKey
+                    ? `https://www.youtube.com/watch?v=${resolvedTvTrailerKey}`
+                    : undefined,
                   provider: 'TMDB TV',
                   updatedAt: Date.now(),
                 };
@@ -2877,22 +3012,33 @@ async function startServer() {
                   ? `https://image.tmdb.org/t/p/w1280${hit.backdrop_path}`
                   : undefined;
 
+                let movieCollectionName: string | undefined;
+                let movieTrailerKey: string | undefined;
                 if (hit.id) {
                   try {
                     const detRes = await fetch(
-                      `https://api.themoviedb.org/3/movie/${hit.id}?api_key=${encodeURIComponent(tmdbPlugin.apiKey)}&append_to_response=images,credits&include_image_language=en,null`,
+                      `https://api.themoviedb.org/3/movie/${hit.id}?api_key=${encodeURIComponent(tmdbPlugin.apiKey)}&append_to_response=images,credits,videos&include_image_language=en,null`,
                       { signal: AbortSignal.timeout(5000) }
                     );
                     if (detRes.ok) {
                       const det = (await detRes.json()) as {
                         tagline?: string;
                         runtime?: number;
+                        belongs_to_collection?: { id?: number; name?: string } | null;
                         genres?: Array<{ name?: string }>;
                         images?: {
                           logos?: Array<{ file_path?: string; iso_639_1?: string | null }>;
                           backdrops?: Array<{ file_path?: string }>;
                         };
                         credits?: { cast?: Array<{ name?: string }> };
+                        videos?: {
+                          results?: Array<{
+                            site?: string;
+                            type?: string;
+                            key?: string;
+                            official?: boolean;
+                          }>;
+                        };
                       };
                       const logos = det.images?.logos || [];
                       const bestLogo =
@@ -2909,6 +3055,20 @@ async function startServer() {
                       cast = det.credits?.cast?.slice(0, 8).map((c) => c.name || '').filter(Boolean);
                       tagline = det.tagline || undefined;
                       runtimeMin = det.runtime || undefined;
+                      if (det.belongs_to_collection?.name) {
+                        movieCollectionName = det.belongs_to_collection.name.trim();
+                      }
+                      const ytVideos = (det.videos?.results || []).filter(
+                        (v) => v.site === 'YouTube' && Boolean(v.key)
+                      );
+                      const bestTrailer =
+                        ytVideos.find((v) => v.type === 'Trailer' && v.official) ||
+                        ytVideos.find((v) => v.type === 'Trailer') ||
+                        ytVideos.find((v) => v.type === 'Teaser') ||
+                        ytVideos[0];
+                      if (bestTrailer?.key) {
+                        movieTrailerKey = bestTrailer.key;
+                      }
                     }
                   } catch {
                     // Keep search hit data
@@ -2936,6 +3096,11 @@ async function startServer() {
                     : undefined,
                   backdropUrl: bestBackdrop,
                   logoUrl,
+                  collectionName: movieCollectionName,
+                  trailerKey: movieTrailerKey,
+                  trailerUrl: movieTrailerKey
+                    ? `https://www.youtube.com/watch?v=${movieTrailerKey}`
+                    : undefined,
                   provider: 'TMDB',
                   updatedAt: Date.now(),
                 };
@@ -3749,6 +3914,9 @@ async function startServer() {
       creatorChannelId?: string;
       creatorUrl?: string;
       creatorPlatform?: string;
+      collectionName?: string;
+      trailerKey?: string;
+      trailerUrl?: string;
       streamUrl: string;
       downloadUrl: string;
       artworkUrl?: string;
@@ -4090,6 +4258,9 @@ async function startServer() {
         const creatorChannelId = infoMeta?.creatorChannelId;
         const creatorUrl = infoMeta?.creatorUrl;
         const creatorPlatform = infoMeta?.creatorPlatform;
+        const collectionName = cachedMeta?.collectionName;
+        const trailerKey = cachedMeta?.trailerKey;
+        const trailerUrl = cachedMeta?.trailerUrl;
 
         const aspectRatio = dimRecord?.aspectRatio ?? infoMeta?.aspectRatio;
         const isShort =
@@ -4148,6 +4319,9 @@ async function startServer() {
           creatorChannelId,
           creatorUrl,
           creatorPlatform,
+          collectionName,
+          trailerKey,
+          trailerUrl,
         });
 
         const stamp = cachedMeta?.updatedAt ? `&v=${cachedMeta.updatedAt}` : '';
@@ -4208,6 +4382,9 @@ async function startServer() {
           creatorChannelId,
           creatorUrl,
           creatorPlatform,
+          collectionName,
+          trailerKey,
+          trailerUrl,
           streamUrl: `/api/server/stream?id=${encodeURIComponent(id)}`,
           downloadUrl: `/api/server/stream?id=${encodeURIComponent(id)}&download=1`,
           artworkUrl: resolvedArtworkUrl,
@@ -5601,8 +5778,24 @@ async function startServer() {
       res.setHeader('Content-Type', 'audio/mpeg');
     } else {
       args.push('-map', '0:v:0', '-map', audioMapArg, '-sn', '-max_muxing_queue_size', '2048');
-      const maxHeight = quality === '1080p' ? 1080 : quality === '480p' ? 480 : quality === '720p' ? 720 : 0;
-      const videoBitrate = quality === '1080p' ? '8000k' : quality === '480p' ? '2000k' : '4000k';
+      const maxHeight =
+        quality === '1080p'
+          ? 1080
+          : quality === '720p'
+          ? 720
+          : quality === '480p'
+          ? 480
+          : quality === '360p'
+          ? 360
+          : 0;
+      const videoBitrate =
+        quality === '1080p'
+          ? '8000k'
+          : quality === '480p'
+          ? '2000k'
+          : quality === '360p'
+          ? '700k'
+          : '4000k';
 
       if (quality === 'remux') {
         args.push('-c:v', 'copy');
@@ -5835,8 +6028,24 @@ async function startServer() {
       const jobDir = path.join(HLS_ROOT_DIR, sessionKey);
       fs.mkdirSync(jobDir, { recursive: true });
       const segPattern = path.join(jobDir, 'seg_%04d.ts');
-      const maxHeight = quality === '1080p' ? 1080 : quality === '480p' ? 480 : quality === '720p' ? 720 : 0;
-      const videoBitrate = quality === '1080p' ? '8000k' : quality === '480p' ? '2000k' : '4000k';
+      const maxHeight =
+        quality === '1080p'
+          ? 1080
+          : quality === '720p'
+          ? 720
+          : quality === '480p'
+          ? 480
+          : quality === '360p'
+          ? 360
+          : 0;
+      const videoBitrate =
+        quality === '1080p'
+          ? '8000k'
+          : quality === '480p'
+          ? '2000k'
+          : quality === '360p'
+          ? '700k'
+          : '4000k';
       const sessionId = `hls_${sessionKey}`;
 
       const launchFfmpeg = (hwMode: TranscodingConfig['hwAccel'], effectiveQuality: string) => {

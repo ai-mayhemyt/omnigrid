@@ -7,6 +7,7 @@ import {
   ChevronDown,
   Disc3,
   FileText,
+  Heart,
   ListChecks,
   ListMusic,
   Pause,
@@ -77,6 +78,8 @@ interface SpotifyFullPlayerModalProps {
   onToggleVocalReducer?: () => void;
   biasLighting?: boolean;
   sleepRemainingSec?: number | null;
+  isFavorite?: boolean;
+  onToggleFavorite?: (item: MediaItem) => void;
   onOpenAudioControls?: () => void;
 }
 
@@ -116,6 +119,8 @@ export const SpotifyFullPlayerModal: React.FC<SpotifyFullPlayerModalProps> = ({
   onToggleVocalReducer,
   biasLighting = true,
   sleepRemainingSec = null,
+  isFavorite = false,
+  onToggleFavorite,
   onOpenAudioControls,
 }) => {
   const [rightPanel, setRightPanel] = useState<'queue' | 'lyrics' | 'chapters'>('queue');
@@ -239,7 +244,7 @@ export const SpotifyFullPlayerModal: React.FC<SpotifyFullPlayerModalProps> = ({
       <div className="pointer-events-none absolute inset-0 bg-gradient-to-b from-[#07090F]/75 via-[#07090F]/90 to-[#06090F]" />
 
       {/* Header Bar */}
-      <header className="relative z-10 flex items-center justify-between gap-4 border-b border-white/10 px-5 py-3.5 lg:px-10">
+      <header className="relative z-10 flex items-center justify-between gap-4 border-b border-white/10 px-5 pt-[max(0.875rem,env(safe-area-inset-top))] pb-3.5 lg:px-10">
         <button
           type="button"
           onClick={onClose}
@@ -435,6 +440,21 @@ export const SpotifyFullPlayerModal: React.FC<SpotifyFullPlayerModalProps> = ({
               </div>
 
               <div className="flex flex-wrap items-center gap-2 shrink-0">
+                {onToggleFavorite && !isAudiobook && (
+                  <button
+                    type="button"
+                    onClick={() => onToggleFavorite(track)}
+                    aria-label={isFavorite ? 'Remove from Favorites' : 'Favorite Track'}
+                    className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1.5 text-xs font-medium transition-colors ${
+                      isFavorite
+                        ? 'border-[#EC4899]/60 bg-[#EC4899]/20 text-[#F9A8D4]'
+                        : 'border-white/15 bg-white/5 text-[#F1F5F9] hover:bg-white/15'
+                    }`}
+                  >
+                    <Heart size={13} fill={isFavorite ? 'currentColor' : 'none'} />
+                    {isFavorite ? 'Liked' : 'Like'}
+                  </button>
+                )}
                 {!track.isLocal && (
                   <button
                     type="button"

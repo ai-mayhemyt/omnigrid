@@ -2,6 +2,7 @@ import React from 'react';
 import {
   Disc3,
   FileText,
+  Heart,
   Maximize2,
   Pause,
   Play,
@@ -33,6 +34,8 @@ interface PersistentAudioDockProps {
   playbackRate: number;
   eqActive?: boolean;
   sleepRemainingSec?: number | null;
+  isFavorite?: boolean;
+  onToggleFavorite?: (item: MediaItem) => void;
   onTogglePlay: () => void;
   onNext: () => void;
   onPrev: () => void;
@@ -64,6 +67,8 @@ export const PersistentAudioDock: React.FC<PersistentAudioDockProps> = ({
   playbackRate,
   eqActive = false,
   sleepRemainingSec = null,
+  isFavorite = false,
+  onToggleFavorite,
   onTogglePlay,
   onNext,
   onPrev,
@@ -264,6 +269,21 @@ export const PersistentAudioDock: React.FC<PersistentAudioDockProps> = ({
               <option value={1.75}>1.75x</option>
               <option value={2}>2.0x</option>
             </select>
+          )}
+
+          {session.mode === 'music' && session.item && onToggleFavorite && (
+            <button
+              type="button"
+              onClick={() => onToggleFavorite(session.item!)}
+              aria-label={isFavorite ? 'Remove from Favorites' : 'Add to Favorites'}
+              className={`flex h-8 w-8 items-center justify-center rounded-lg border transition-colors ${
+                isFavorite
+                  ? 'border-[#EC4899]/50 bg-[#EC4899]/15 text-[#EC4899]'
+                  : 'border-[#1E293B] bg-[#111622] text-[#94A3B8] hover:text-white'
+              }`}
+            >
+              <Heart size={14} fill={isFavorite ? 'currentColor' : 'none'} />
+            </button>
           )}
 
           {session.mode === 'music' && session.item && onGoToAlbum && (

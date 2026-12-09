@@ -27,12 +27,14 @@ import {
   Sliders,
   Sparkles,
   Trash2,
+  Tv,
   Users,
   Volume2,
   VolumeX,
   X,
 } from 'lucide-react';
 import {
+  CastDeviceInfo,
   MediaBookmark,
   MediaChapter,
   MediaItem,
@@ -55,11 +57,16 @@ import {
   searchRemoteSubtitles,
 } from '../services/bridge';
 import {
+  castToLanDevice,
   createBookmark,
   deleteBookmark,
+  deleteIntroMarker,
   fetchBookmarks,
+  fetchCastDevices,
+  fetchIntroMarkers,
   fetchMediaChapters,
   fetchThumbnailCues,
+  saveIntroMarker,
   ThumbnailCue,
 } from '../services/bridge-pro';
 import { exportMediaClip, saveSubtitleSidecar } from '../services/bridge-mega';
@@ -266,6 +273,11 @@ export const VideoTheaterModal: React.FC<VideoTheaterModalProps> = ({
   const [chatDraft, setChatDraft] = useState('');
   const [joinCodeInput, setJoinCodeInput] = useState('');
   const [castNotice, setCastNotice] = useState<string | null>(null);
+  const [showCastDrawer, setShowCastDrawer] = useState(false);
+  const [castDevices, setCastDevices] = useState<CastDeviceInfo[]>([]);
+  const [scanningCast, setScanningCast] = useState(false);
+  const [castingDeviceId, setCastingDeviceId] = useState<string | null>(null);
+  const [castError, setCastError] = useState<string | null>(null);
 
   // FFmpeg HLS / fMP4 Transcode & Probe state
   const [streamMode, setStreamMode] = useState<TranscodeQuality>('direct');
@@ -281,6 +293,30 @@ export const VideoTheaterModal: React.FC<VideoTheaterModalProps> = ({
   );
   const [introDismissedForId, setIntroDismissedForId] = useState<string | null>(null);
   const [introSavedNotice, setIntroSavedNotice] = useState<string | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    fetchIntroMarkers().then((serverMarkers) => {
+      if (cancelled || !serverMarkers || Object.keys(serverMarkers).length === 0) return;
+      setSavedIntroMarkers((prev) => {
+        const merged: Record<string, SavedSeriesIntro> = { ...prev };
+        for (const [key, val] of Object.entries(serverMarkers)) {
+          if (val && Number.isFinite(val.endSec)) {
+            merged[key] = { startSec: val.startSec ?? 2, endSec: val.endSec };
+          }
+        }
+        try {
+          localStorage.setItem(TV_INTRO_STORAGE_KEY, JSON.stringify(merged));
+        } catch {
+          // Ignore storage quota errors
+        }
+        return merged;
+      });
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   // Jellyfin-style Identify / Fix Match state
   const [showIdentify, setShowIdentify] = useState(false);
@@ -339,6 +375,8 @@ export const VideoTheaterModal: React.FC<VideoTheaterModalProps> = ({
     setSubResults([]);
     setSubStatusMsg(null);
     setCastNotice(null);
+    setShowCastDrawer(false);
+    setCastError(null);
     setPlaybackError(null);
     setAutoFallbackAttempted(false);
     setProbeInfo(null);
@@ -773,8 +811,24 @@ export const VideoTheaterModal: React.FC<VideoTheaterModalProps> = ({
     } catch {
       // Ignore storage quota errors
     }
+    saveIntroMarker(seriesKey, marker.startSec, marker.endSec).catch(() => {});
     setIntroDismissedForId(activeVideo.id);
     setIntroSavedNotice(`Saved ${formatDuration(marker.endSec)} intro end for this series`);
+    window.setTimeout(() => setIntroSavedNotice(null), 3500);
+  };
+
+  const handleResetIntroMarker = () => {
+    if (!seriesKey) return;
+    const next = { ...savedIntroMarkers };
+    delete next[seriesKey];
+    setSavedIntroMarkers(next);
+    try {
+      localStorage.setItem(TV_INTRO_STORAGE_KEY, JSON.stringify(next));
+    } catch {
+      // Ignore storage quota errors
+    }
+    deleteIntroMarker(seriesKey).catch(() => {});
+    setIntroSavedNotice('Cleared custom intro marker for this series');
     window.setTimeout(() => setIntroSavedNotice(null), 3500);
   };
 
@@ -957,6 +1011,36 @@ export const VideoTheaterModal: React.FC<VideoTheaterModalProps> = ({
     }
   };
 
+  const handleScanLanCastDevices = async () => {
+    setScanningCast(true);
+    setCastError(null);
+    try {
+      const devices = await fetchCastDevices();
+      setCastDevices(devices);
+      if (devices.length === 0) {
+        setCastError('No UPnP / DLNA renderers responded on LAN. Ensure TV & OmniGrid share the same subnet.');
+      }
+    } catch (err) {
+      setCastError(err instanceof Error ? err.message : 'LAN Smart TV scan failed.');
+    } finally {
+      setScanningCast(false);
+    }
+  };
+
+  const handleCastToLanDevice = async (dev: CastDeviceInfo) => {
+    setCastingDeviceId(dev.id);
+    setCastError(null);
+    try {
+      const res = await castToLanDevice(dev.id, activeVideo.id, activeVideo.title);
+      setCastNotice(`Casting "${activeVideo.title}" to ${res.deviceName} over LAN DLNA.`);
+      setShowCastDrawer(false);
+    } catch (err) {
+      setCastError(err instanceof Error ? err.message : `Failed to cast to ${dev.name}`);
+    } finally {
+      setCastingDeviceId(null);
+    }
+  };
+
   const handleCastTrigger = () => {
     const el = videoRef.current as (HTMLVideoElement & {
       webkitShowPlaybackTargetPicker?: () => void;
@@ -1037,7 +1121,7 @@ export const VideoTheaterModal: React.FC<VideoTheaterModalProps> = ({
       aria-label={`Playing ${activeVideo.title}`}
     >
       {/* Top Player Bar */}
-      <div className="flex flex-wrap items-center justify-between gap-4 border-b border-[#1E293B] px-5 py-3">
+      <div className="flex flex-wrap items-center justify-between gap-4 border-b border-[#1E293B] px-5 pt-[max(0.75rem,env(safe-area-inset-top))] pb-3">
         <div className="min-w-0 flex-1">
           <div className="flex items-center gap-2.5">
             <p className="truncate font-display text-base font-semibold text-[#F1F5F9]">
@@ -1090,6 +1174,7 @@ export const VideoTheaterModal: React.FC<VideoTheaterModalProps> = ({
                 <option value="1080p">Transcode 1080p (HLS)</option>
                 <option value="720p">Transcode 720p (HLS)</option>
                 <option value="480p">Transcode 480p (HLS)</option>
+                <option value="360p">Transcode 360p (Data Saver · HLS)</option>
                 <option value="original">Original Transcode (HLS)</option>
               </select>
             </div>
@@ -1240,12 +1325,23 @@ export const VideoTheaterModal: React.FC<VideoTheaterModalProps> = ({
 
           <button
             type="button"
-            onClick={handleCastTrigger}
-            aria-label="Cast or AirPlay"
-            title="Cast / AirPlay"
-            className="flex h-8 w-8 items-center justify-center rounded-lg border border-[#1E293B] bg-[#111622] text-[#94A3B8] hover:text-[#F1F5F9]"
+            onClick={() => {
+              const next = !showCastDrawer;
+              setShowCastDrawer(next);
+              if (next && castDevices.length === 0) {
+                void handleScanLanCastDevices();
+              }
+            }}
+            aria-label="Cast to TV or AirPlay"
+            title="Cast to LAN Smart TV or AirPlay"
+            className={`inline-flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium whitespace-nowrap shrink-0 ${
+              showCastDrawer
+                ? 'border-[#38BDF8] bg-[#38BDF8]/20 text-[#38BDF8]'
+                : 'border-[#1E293B] bg-[#111622] text-[#94A3B8] hover:text-[#F1F5F9]'
+            }`}
           >
-            <Cast size={15} />
+            <Cast size={14} />
+            <span className="hidden sm:inline">Cast</span>
           </button>
 
           {!activeVideo.isLocal && activeVideo.streamUrl.startsWith('/api/server/') && (
@@ -1876,6 +1972,81 @@ export const VideoTheaterModal: React.FC<VideoTheaterModalProps> = ({
         </div>
       )}
 
+      {showCastDrawer && (
+        <div className="space-y-2.5 border-b border-[#1E293B] bg-[#0B0F18] px-5 py-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <Tv size={15} className="text-[#38BDF8]" />
+              <span className="text-xs font-semibold text-[#F1F5F9]">
+                Cast to TV (LAN Smart TVs &amp; AirPlay)
+              </span>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={handleCastTrigger}
+                className="inline-flex h-7 items-center gap-1.5 rounded-lg border border-[#1E293B] bg-[#111622] px-2.5 text-xs font-medium text-[#F1F5F9] hover:border-[#38BDF8]"
+              >
+                <Cast size={12} />
+                Browser AirPlay / Cast
+              </button>
+              <button
+                type="button"
+                onClick={handleScanLanCastDevices}
+                disabled={scanningCast}
+                className="inline-flex h-7 items-center gap-1.5 rounded-lg bg-[#2563EB] px-2.5 text-xs font-medium text-white hover:bg-[#1D4ED8] disabled:opacity-50"
+              >
+                <RefreshCw size={12} className={scanningCast ? 'animate-spin' : ''} />
+                {scanningCast ? 'Scanning LAN...' : 'Scan LAN Smart TVs'}
+              </button>
+              <button
+                type="button"
+                onClick={() => setShowCastDrawer(false)}
+                className="inline-flex h-7 items-center rounded-lg border border-[#1E293B] px-2 text-xs text-[#94A3B8] hover:text-white"
+              >
+                Close
+              </button>
+            </div>
+          </div>
+
+          {castDevices.length > 0 && (
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
+              {castDevices.map((dev) => {
+                const isCasting = castingDeviceId === dev.id;
+                return (
+                  <button
+                    key={dev.id}
+                    type="button"
+                    disabled={isCasting || activeVideo.isLocal}
+                    onClick={() => handleCastToLanDevice(dev)}
+                    className="flex items-center justify-between gap-2 rounded-lg border border-[#1E293B] bg-[#111622] px-3 py-2 text-left transition-colors hover:border-[#38BDF8] disabled:opacity-50"
+                  >
+                    <div className="min-w-0">
+                      <p className="truncate text-xs font-semibold text-[#F1F5F9]">
+                        {dev.name}
+                      </p>
+                      <p className="truncate font-mono-data text-[11px] text-[#94A3B8]">
+                        {[dev.manufacturer, dev.host].filter(Boolean).join(' · ')}
+                      </p>
+                    </div>
+                    <span className="shrink-0 rounded bg-[#2563EB] px-2 py-1 text-[11px] font-semibold text-white">
+                      {isCasting ? 'Sending...' : 'Cast'}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+
+          {castError && <p className="text-xs text-amber-300">{castError}</p>}
+          {activeVideo.isLocal && (
+            <p className="text-xs text-[#94A3B8]">
+              Browser-local files must use Browser AirPlay / Cast instead of server LAN DLNA.
+            </p>
+          )}
+        </div>
+      )}
+
       {castNotice && (
         <div className="border-b border-[#1E293B] bg-[#0B0F18] px-5 py-2 text-xs text-[#38BDF8]">
           {castNotice}
@@ -2099,6 +2270,16 @@ export const VideoTheaterModal: React.FC<VideoTheaterModalProps> = ({
             {/* Floating TV Skip Intro / Save Intro End / Next Episode */}
             {(showSkipIntro || showSetIntroEnd || showNextEpisode || chapters.some((c) => c.kind === 'intro' && currentTimeSec >= c.startSec && currentTimeSec < c.endSec)) && (
               <div className="pointer-events-none absolute right-5 bottom-14 z-20 flex flex-wrap items-center justify-end gap-2">
+                {savedSeriesIntro && !probeInfo?.introChapter && (
+                  <button
+                    type="button"
+                    onClick={handleResetIntroMarker}
+                    className="pointer-events-auto rounded-lg border border-white/15 bg-black/75 px-2.5 py-2 text-xs font-medium text-[#94A3B8] backdrop-blur-md transition-colors hover:border-red-400/50 hover:text-red-300"
+                  >
+                    Reset Intro
+                  </button>
+                )}
+
                 {showSetIntroEnd && (
                   <button
                     type="button"

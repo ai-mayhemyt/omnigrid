@@ -8,6 +8,7 @@ import {
   Cpu,
   Download,
   Edit3,
+  Film,
   FolderPlus,
   HardDriveDownload,
   Headphones,
@@ -42,6 +43,7 @@ import {
   revokeShareLink,
 } from '../services/bridge-pro';
 import {
+  extractYouTubeVideoId,
   formatBytes,
   formatDuration,
   getCleanMediaTitle,
@@ -103,6 +105,7 @@ export const MediaDetailModal: React.FC<MediaDetailModalProps> = ({
   const [shareLinks, setShareLinks] = useState<GuestShareLink[]>([]);
   const [copiedShareToken, setCopiedShareToken] = useState<string | null>(null);
   const [watchlistAdded, setWatchlistAdded] = useState(false);
+  const [showTrailer, setShowTrailer] = useState(false);
 
   useEffect(() => {
     setLogoFailed(false);
@@ -111,6 +114,7 @@ export const MediaDetailModal: React.FC<MediaDetailModalProps> = ({
     setProbeInfo(null);
     setShowSharePanel(false);
     setWatchlistAdded(false);
+    setShowTrailer(false);
 
     if (!item) return;
     setIdentifyQuery(getCleanMediaTitle(item));
@@ -291,7 +295,7 @@ export const MediaDetailModal: React.FC<MediaDetailModalProps> = ({
         <div className="absolute inset-0 bg-gradient-to-t from-[#07090F] via-transparent to-[#07090F]/55" />
 
         {/* Top Bar */}
-        <div className="relative z-10 mx-auto flex max-w-7xl items-center justify-between gap-4 px-5 py-4 lg:px-10">
+        <div className="relative z-10 mx-auto flex max-w-7xl items-center justify-between gap-4 px-5 pt-[max(1rem,env(safe-area-inset-top))] pb-4 lg:px-10">
           <button
             type="button"
             onClick={onClose}
@@ -351,6 +355,7 @@ export const MediaDetailModal: React.FC<MediaDetailModalProps> = ({
                 item.year ? String(item.year) : null,
                 runtimeLabel,
                 item.rating ? `★ ${item.rating}` : null,
+                item.collectionName || null,
                 item.genres?.slice(0, 3).join(', ') || null,
                 item.extension.replace('.', '').toUpperCase(),
                 formatBytes(item.sizeBytes),
@@ -404,6 +409,17 @@ export const MediaDetailModal: React.FC<MediaDetailModalProps> = ({
                   : 'Open Reader'}
               </button>
 
+              {isVideo && (item.trailerKey || item.trailerUrl) && (
+                <button
+                  type="button"
+                  onClick={() => setShowTrailer(true)}
+                  className="inline-flex h-11 items-center gap-1.5 rounded-lg border border-[#38BDF8]/40 bg-[#38BDF8]/15 px-4 text-xs font-semibold text-[#38BDF8] backdrop-blur-md hover:bg-[#38BDF8]/25 whitespace-nowrap shrink-0"
+                >
+                  <Film size={14} />
+                  Watch Trailer
+                </button>
+              )}
+
               {isVideo && !item.isLocal && (
                 <div className="flex h-11 items-center gap-2 rounded-lg border border-white/15 bg-black/45 px-3 backdrop-blur-md">
                   <Cpu size={14} className="text-[#38BDF8]" />
@@ -427,6 +443,9 @@ export const MediaDetailModal: React.FC<MediaDetailModalProps> = ({
                     </option>
                     <option value="480p" className="bg-[#0A0D14]">
                       HLS Transcode 480p
+                    </option>
+                    <option value="360p" className="bg-[#0A0D14]">
+                      HLS Transcode 360p (Data Saver)
                     </option>
                   </select>
                 </div>
@@ -897,6 +916,47 @@ export const MediaDetailModal: React.FC<MediaDetailModalProps> = ({
           </section>
         )}
       </div>
+
+      {/* Inline Trailer Modal Overlay */}
+      {showTrailer && (() => {
+        const ytKey =
+          item.trailerKey ||
+          (item.trailerUrl ? extractYouTubeVideoId(item.trailerUrl) : null);
+        if (!ytKey) return null;
+        return (
+          <div
+            className="fixed inset-0 z-[60] flex items-center justify-center bg-black/90 p-4 backdrop-blur-md"
+            role="dialog"
+            aria-modal="true"
+            aria-label={`${item.title} Trailer`}
+          >
+            <div className="w-full max-w-4xl space-y-3">
+              <div className="flex items-center justify-between">
+                <p className="font-display text-sm font-bold text-white">
+                  {getCleanMediaTitle(item)} · Official Trailer
+                </p>
+                <button
+                  type="button"
+                  onClick={() => setShowTrailer(false)}
+                  aria-label="Close Trailer"
+                  className="flex h-9 w-9 items-center justify-center rounded-full border border-white/15 bg-[#111622] text-white hover:bg-[#1E293B]"
+                >
+                  <X size={16} />
+                </button>
+              </div>
+              <div className="aspect-video w-full overflow-hidden rounded-2xl border border-[#1E293B] bg-black shadow-2xl">
+                <iframe
+                  src={`https://www.youtube-nocookie.com/embed/${encodeURIComponent(ytKey)}?autoplay=1&rel=0`}
+                  title={`${item.title} Trailer`}
+                  allow="autoplay; encrypted-media; picture-in-picture"
+                  allowFullScreen
+                  className="h-full w-full border-0"
+                />
+              </div>
+            </div>
+          </div>
+        );
+      })()}
     </div>
   );
 };

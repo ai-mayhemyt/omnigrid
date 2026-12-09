@@ -85,6 +85,7 @@ import {
   fetchServerConfig,
   fetchServerProfiles,
   fetchServerRadio,
+  fetchServerYouTubeChannels,
   fetchShortsCreatorFeed,
   organizeShortsToGallery,
   refreshAllMetadata,
@@ -95,6 +96,7 @@ import {
   saveServerCatalogSnapshot,
   saveServerConfig,
   saveServerRadioStation,
+  syncServerYouTubeChannels,
   updateServerRadioStation,
   verifyBridge,
   verifyServerProfilePin,
@@ -314,6 +316,7 @@ export default function App() {
   const [readingProgressMap, setReadingProgressMap] = useState<Record<string, ReadingProgress>>(() =>
     loadJsonStorage(STORAGE_KEYS.READING, {})
   );
+  const [profileFavorites, setProfileFavorites] = useState<string[]>([]);
 
   // Notifications & Reminders hook
   const {
@@ -639,6 +642,9 @@ export default function App() {
           artworkUrl: rec.posterUrl,
           backdropUrl: rec.backdropUrl,
           logoUrl: rec.logoUrl,
+          collectionName: rec.collectionName,
+          trailerKey: rec.trailerKey,
+          trailerUrl: rec.trailerUrl,
         };
       }
       return next;
@@ -849,6 +855,36 @@ export default function App() {
       })
       .catch(() => {});
 
+    fetchServerYouTubeChannels()
+      .then((srvChannels) => {
+        if (cancelled || srvChannels.length === 0) return;
+        setYoutubeChannels((prev) => {
+          const map = new Map<string, YouTubeChannel>();
+          for (const ch of prev) {
+            map.set(ch.channelId, ch);
+          }
+          for (const srv of srvChannels) {
+            const existing = map.get(srv.channelId);
+            if (existing) {
+              map.set(srv.channelId, {
+                ...existing,
+                isFavorite: srv.isFavorite ?? existing.isFavorite,
+                isFollowing: srv.isFollowing ?? existing.isFollowing,
+                autoGrab: srv.autoGrab ?? existing.autoGrab,
+              });
+            } else {
+              map.set(srv.channelId, {
+                ...srv,
+                videos: srv.videos || [],
+                shorts: srv.shorts || [],
+              });
+            }
+          }
+          return Array.from(map.values());
+        });
+      })
+      .catch(() => {});
+
     let sse: EventSource | null = null;
     try {
       sse = new EventSource('/api/server/events');
@@ -924,6 +960,7 @@ export default function App() {
         if (Object.keys(st.readingProgressMap || {}).length > 0 || activeProfile.id !== 'default') {
           setReadingProgressMap(st.readingProgressMap || {});
         }
+        setProfileFavorites(Array.isArray(st.favorites) ? st.favorites : []);
       })
       .catch(() => {
         profileLoadedRef.current = activeProfile.id;
@@ -944,10 +981,11 @@ export default function App() {
       saveProfileState(activeProfile.id, {
         progressMap,
         readingProgressMap,
+        favorites: profileFavorites,
       }).catch(() => {});
     }, 1500);
     return () => window.clearTimeout(timer);
-  }, [activeProfile.id, progressMap, readingProgressMap]);
+  }, [activeProfile.id, progressMap, readingProgressMap, profileFavorites]);
 
   const handleRefreshAllMetadata = useCallback(async () => {
     setIsRefreshingMetadata(true);
@@ -1121,6 +1159,9 @@ export default function App() {
                 artworkUrl: item.artworkUrl || patch.artworkUrl,
                 backdropUrl: item.backdropUrl || patch.backdropUrl,
                 logoUrl: item.logoUrl || patch.logoUrl,
+                collectionName: item.collectionName || patch.collectionName,
+                trailerKey: item.trailerKey || patch.trailerKey,
+                trailerUrl: item.trailerUrl || patch.trailerUrl,
               });
             } else {
               map.set(item.id, item);
@@ -1289,6 +1330,72 @@ export default function App() {
     },
     [collections]
   );
+
+  const handleToggleFavoriteMedia = useCallback((item: MediaItem) => {
+    setProfileFavorites((prev) =>
+      prev.includes(item.id) ? prev.filter((id) => id !== item.id) : [item.id, ...prev]
+    );
+  }, []);
+
+  const handleAddYouTubeChannel = useCallback((channel: YouTubeChannel) => {
+    setYoutubeChannels((prev) => {
+      const existing = prev.find((c) => c.channelId === channel.channelId);
+      const merged: YouTubeChannel = {
+        ...channel,
+        isFavorite: channel.isFavorite ?? existing?.isFavorite ?? false,
+        isFollowing: channel.isFollowing ?? existing?.isFollowing ?? true,
+        autoGrab: channel.autoGrab ?? existing?.autoGrab ?? false,
+      };
+      const next = [merged, ...prev.filter((c) => c.channelId !== channel.channelId)];
+      void syncServerYouTubeChannels(next);
+      return next;
+    });
+  }, []);
+
+  const handleUpdateYouTubeChannel = useCallback(
+    (channelId: string, patch: Partial<YouTubeChannel>) => {
+      setYoutubeChannels((prev) => {
+        const next = prev.map((c) => (c.channelId === channelId ? { ...c, ...patch } : c));
+        void syncServerYouTubeChannels(next);
+        return next;
+      });
+    },
+    []
+  );
+
+  const handleRemoveYouTubeChannel = useCallback((channelId: string) => {
+    setYoutubeChannels((prev) => {
+      const next = prev.filter((c) => c.channelId !== channelId);
+      void syncServerYouTubeChannels(next);
+      return next;
+    });
+  }, []);
+
+  const handleRefreshYouTubeChannel = useCallback(async (channel: YouTubeChannel) => {
+    try {
+      const res = await fetch(
+        `/api/youtube/channel?q=${encodeURIComponent(channel.url)}&refresh=1`
+      );
+      if (!res.ok) return;
+      const updated = (await res.json()) as YouTubeChannel;
+      setYoutubeChannels((prev) => {
+        const next = prev.map((c) =>
+          c.channelId === updated.channelId
+            ? {
+                ...updated,
+                isFavorite: c.isFavorite,
+                isFollowing: c.isFollowing,
+                autoGrab: c.autoGrab,
+              }
+            : c
+        );
+        void syncServerYouTubeChannels(next);
+        return next;
+      });
+    } catch {
+      // Ignore refresh error
+    }
+  }, []);
 
   const youtubeSourceShortsCount = useMemo(
     () => shortsAndGalleryItems.filter((i) => i.sourceLibrary === 'youtube').length,
@@ -2262,7 +2369,7 @@ export default function App() {
           mobileNavOpen ? 'translate-x-0' : '-translate-x-full'
         }`}
       >
-        <div className="flex items-center justify-between border-b border-[#1E293B] px-5 py-4">
+        <div className="flex items-center justify-between border-b border-[#1E293B] px-5 pt-[max(1rem,env(safe-area-inset-top))] pb-4">
           <button
             type="button"
             onClick={() => {
@@ -2440,7 +2547,7 @@ export default function App() {
       {/* Main Content Shell */}
       <div className="flex min-w-0 flex-1 flex-col">
         {/* Floating Translucent Streaming Top Bar */}
-        <header className="sticky top-0 z-30 flex items-center justify-between gap-2 border-b border-[#1E293B]/80 bg-[#0A0D14]/90 px-3 py-2.5 backdrop-blur-xl sm:px-4 lg:px-6">
+        <header className="sticky top-0 z-30 flex items-center justify-between gap-2 border-b border-[#1E293B]/80 bg-[#0A0D14]/95 px-3 pt-[max(0.625rem,env(safe-area-inset-top))] pb-2.5 backdrop-blur-xl sm:px-4 lg:px-6">
           <div className="flex min-w-0 flex-1 items-center gap-2">
             <button
               type="button"
@@ -2848,29 +2955,10 @@ export default function App() {
               }
               bridgeSettings={bridgeSettings}
               connectedServer={connectedServer}
-              onAddChannel={(channel) =>
-                setYoutubeChannels((prev) => {
-                  const filtered = prev.filter((c) => c.channelId !== channel.channelId);
-                  return [channel, ...filtered];
-                })
-              }
-              onRemoveChannel={(channelId) =>
-                setYoutubeChannels((prev) => prev.filter((c) => c.channelId !== channelId))
-              }
-              onRefreshChannel={async (channel) => {
-                try {
-                  const res = await fetch(
-                    `/api/youtube/channel?q=${encodeURIComponent(channel.url)}&refresh=1`
-                  );
-                  if (!res.ok) return;
-                  const updated = (await res.json()) as YouTubeChannel;
-                  setYoutubeChannels((prev) =>
-                    prev.map((c) => (c.channelId === updated.channelId ? updated : c))
-                  );
-                } catch {
-                  // Ignore refresh error
-                }
-              }}
+              onAddChannel={handleAddYouTubeChannel}
+              onUpdateChannel={handleUpdateYouTubeChannel}
+              onRemoveChannel={handleRemoveYouTubeChannel}
+              onRefreshChannel={handleRefreshYouTubeChannel}
               onGoToSettings={() => setActivePillar('settings')}
               onOpenLocalVideos={() => fileInputRef.current?.click()}
               onPlayDownloadedVideo={(item) => setDetailMediaItem(item)}
@@ -2951,6 +3039,18 @@ export default function App() {
               isRefreshingMetadata={isRefreshingMetadata}
               isFetchingLyrics={isFetchingLyrics}
               requestedAlbumKey={requestedMusicAlbum}
+              favoriteIds={profileFavorites}
+              playlists={collections}
+              onToggleFavorite={handleToggleFavoriteMedia}
+              onSavePlaylist={async (payload) => {
+                const next = await saveCollection(payload);
+                setCollections(next);
+              }}
+              onDeletePlaylist={async (id) => {
+                const next = await deleteCollection(id);
+                setCollections(next);
+              }}
+              onAddToPlaylist={handleAddToCollection}
               onClearRequestedAlbum={() => setRequestedMusicAlbum(null)}
               onOpenFullPlayer={() => setShowSpotifyPlayer(true)}
               onPlayTrack={(track, queue) => startTrack(track, queue)}
@@ -3145,6 +3245,18 @@ export default function App() {
                   isRefreshingMetadata={isRefreshingMetadata}
                   isFetchingLyrics={isFetchingLyrics}
                   requestedAlbumKey={requestedMusicAlbum}
+                  favoriteIds={profileFavorites}
+                  playlists={collections}
+                  onToggleFavorite={handleToggleFavoriteMedia}
+                  onSavePlaylist={async (payload) => {
+                    const next = await saveCollection(payload);
+                    setCollections(next);
+                  }}
+                  onDeletePlaylist={async (id) => {
+                    const next = await deleteCollection(id);
+                    setCollections(next);
+                  }}
+                  onAddToPlaylist={handleAddToCollection}
                   onClearRequestedAlbum={() => setRequestedMusicAlbum(null)}
                   onOpenFullPlayer={() => setShowSpotifyPlayer(true)}
                   onPlayTrack={(track, queue) => startTrack(track, queue)}
@@ -3169,16 +3281,10 @@ export default function App() {
                   serverYoutubeDir={activeCustomLibrary.config.dirs.join(' · ')}
                   bridgeSettings={bridgeSettings}
                   connectedServer={connectedServer}
-                  onAddChannel={(channel) =>
-                    setYoutubeChannels((prev) => [
-                      channel,
-                      ...prev.filter((c) => c.channelId !== channel.channelId),
-                    ])
-                  }
-                  onRemoveChannel={(channelId) =>
-                    setYoutubeChannels((prev) => prev.filter((c) => c.channelId !== channelId))
-                  }
-                  onRefreshChannel={async () => {}}
+                  onAddChannel={handleAddYouTubeChannel}
+                  onUpdateChannel={handleUpdateYouTubeChannel}
+                  onRemoveChannel={handleRemoveYouTubeChannel}
+                  onRefreshChannel={handleRefreshYouTubeChannel}
                   onGoToSettings={() => setActivePillar('settings')}
                   onOpenLocalVideos={() => fileInputRef.current?.click()}
                   onPlayDownloadedVideo={(item) => setDetailMediaItem(item)}
@@ -3558,6 +3664,8 @@ export default function App() {
         onToggleVocalReducer={audioDsp.toggleVocalReducer}
         biasLighting={biasLighting}
         sleepRemainingSec={audioDsp.sleepRemainingSec}
+        isFavorite={Boolean(audioSession?.item && profileFavorites.includes(audioSession.item.id))}
+        onToggleFavorite={handleToggleFavoriteMedia}
         onOpenAudioControls={() => setShowAudioControls(true)}
         onClose={() => setShowSpotifyPlayer(false)}
         onTogglePlay={toggleAudioPlay}
@@ -3598,6 +3706,8 @@ export default function App() {
         playbackRate={audiobookRate}
         eqActive={audioDsp.eqSettings.enabled}
         sleepRemainingSec={audioDsp.sleepRemainingSec}
+        isFavorite={Boolean(audioSession?.item && profileFavorites.includes(audioSession.item.id))}
+        onToggleFavorite={handleToggleFavoriteMedia}
         onOpenAudioControls={() => setShowAudioControls(true)}
         onTogglePlay={toggleAudioPlay}
         onNext={handleNextTrack}

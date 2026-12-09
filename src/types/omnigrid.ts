@@ -96,6 +96,10 @@ export interface MediaItem {
   creatorChannelId?: string;
   creatorUrl?: string;
   creatorPlatform?: string;
+  // Movie Boxsets & TMDB Trailers
+  collectionName?: string;
+  trailerKey?: string;
+  trailerUrl?: string;
   // Local file support
   isLocal?: boolean;
   localFile?: File;
@@ -104,7 +108,7 @@ export interface MediaItem {
 }
 
 export type HwAccelMode = 'none' | 'vaapi' | 'amf' | 'nvenc' | 'qsv' | 'videotoolbox';
-export type TranscodeQuality = 'direct' | 'remux' | 'original' | '1080p' | '720p' | '480p';
+export type TranscodeQuality = 'direct' | 'remux' | 'original' | '1080p' | '720p' | '480p' | '360p';
 
 export interface TranscodingConfig {
   enabled: boolean;
@@ -260,6 +264,9 @@ export interface MetadataRecord {
   posterUrl?: string;
   backdropUrl?: string;
   logoUrl?: string;
+  collectionName?: string;
+  trailerKey?: string;
+  trailerUrl?: string;
   provider?: string;
   updatedAt: number;
 }
@@ -529,6 +536,10 @@ export interface YouTubeChannel {
     watchingText?: string;
   } | null;
   videos: YouTubeVideo[];
+  shorts?: ShortsFeedVideo[];
+  isFavorite?: boolean;
+  isFollowing?: boolean;
+  autoGrab?: boolean;
   updatedAt: string;
 }
 
@@ -1189,3 +1200,12 @@ export interface ShortsCreatorFeed {
   shorts: ShortsFeedVideo[];
   updatedAt: string;
 }
+
+export interface CastDeviceInfo {
+  id: string;
+  name: string;
+  manufacturer?: string;
+  modelName?: string;
+  host?: string;
+}
+

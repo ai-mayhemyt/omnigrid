@@ -2,9 +2,11 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   ArrowLeft,
+  Bell,
   Check,
   DownloadCloud,
   ExternalLink,
+  Film,
   Folder,
   FolderOpen,
   Play,
@@ -12,13 +14,17 @@ import {
   Radio,
   RefreshCw,
   Settings,
+  Star,
   Trash2,
+  UserCheck,
+  UserPlus,
   Youtube,
 } from 'lucide-react';
 import {
   BridgeSettings,
   BridgeVerifyResponse,
   MediaItem,
+  ShortsFeedVideo,
   YouTubeChannel,
   YouTubeVideo,
 } from '../types/omnigrid';
@@ -41,6 +47,7 @@ interface YouTubeViewProps {
   bridgeSettings: BridgeSettings;
   connectedServer: BridgeVerifyResponse | null;
   onAddChannel: (channel: YouTubeChannel) => void;
+  onUpdateChannel?: (channelId: string, patch: Partial<YouTubeChannel>) => void;
   onRemoveChannel: (channelId: string) => void;
   onRefreshChannel: (channel: YouTubeChannel) => Promise<void>;
   onGoToSettings: () => void;
@@ -57,6 +64,7 @@ interface ActiveEmbed {
   channelTitle: string;
   url: string;
   isLive?: boolean;
+  isShort?: boolean;
 }
 
 const GENERIC_FOLDER_NAMES = new Set([
@@ -96,6 +104,7 @@ export const YouTubeView: React.FC<YouTubeViewProps> = ({
   bridgeSettings,
   connectedServer,
   onAddChannel,
+  onUpdateChannel,
   onRemoveChannel,
   onRefreshChannel,
   onGoToSettings,
@@ -105,12 +114,13 @@ export const YouTubeView: React.FC<YouTubeViewProps> = ({
   requestedChannelQuery,
   onClearRequestedChannel,
 }) => {
-  const [tab, setTab] = useState<'recent' | 'channels' | 'videos' | 'live'>('recent');
+  const [tab, setTab] = useState<'recent' | 'channels' | 'videos' | 'shorts' | 'live'>('recent');
+  const [channelFilter, setChannelFilter] = useState<'all' | 'favorites' | 'following'>('all');
   const [selectedChannelId, setSelectedChannelId] = useState<string | null>(null);
   const [selectedFolderOnly, setSelectedFolderOnly] = useState<YouTubeFolderGroup | null>(null);
-  const [channelSubTab, setChannelSubTab] = useState<'downloaded' | 'videos' | 'live' | 'about'>(
-    'downloaded'
-  );
+  const [channelSubTab, setChannelSubTab] = useState<
+    'downloaded' | 'videos' | 'shorts' | 'live' | 'about'
+  >('downloaded');
 
   const [channelQuery, setChannelQuery] = useState('');
   const [addingChannel, setAddingChannel] = useState(false);
@@ -195,15 +205,52 @@ export const YouTubeView: React.FC<YouTubeViewProps> = ({
 
   const liveChannels = useMemo(() => channels.filter((c) => c.isLive && c.liveStream), [channels]);
 
+  const sortedChannels = useMemo(
+    () =>
+      [...channels].sort((a, b) => {
+        const favDiff = Number(Boolean(b.isFavorite)) - Number(Boolean(a.isFavorite));
+        if (favDiff !== 0) return favDiff;
+        const folDiff = Number(b.isFollowing !== false) - Number(a.isFollowing !== false);
+        if (folDiff !== 0) return folDiff;
+        return a.title.localeCompare(b.title);
+      }),
+    [channels]
+  );
+
   const allLatestVideos = useMemo(() => {
     const combined: Array<{ channel: YouTubeChannel; video: YouTubeVideo }> = [];
-    for (const ch of channels) {
+    for (const ch of sortedChannels) {
+      if (ch.isFollowing === false) continue;
       for (const vid of ch.videos || []) {
         combined.push({ channel: ch, video: vid });
       }
     }
     return combined.sort((a, b) => b.video.publishedAt.localeCompare(a.video.publishedAt));
-  }, [channels]);
+  }, [sortedChannels]);
+
+  const allChannelShorts = useMemo(() => {
+    const combined: Array<{ channel: YouTubeChannel; short: ShortsFeedVideo }> = [];
+    const seen = new Set<string>();
+    for (const ch of sortedChannels) {
+      for (const s of ch.shorts || []) {
+        if (!s.videoId || seen.has(s.videoId)) continue;
+        seen.add(s.videoId);
+        combined.push({ channel: ch, short: s });
+      }
+    }
+    return combined;
+  }, [sortedChannels]);
+
+  const localShortsItems = useMemo(
+    () =>
+      downloadedVideos.filter(
+        (v) =>
+          v.isShort ||
+          /#shorts?\b/i.test(v.title) ||
+          (v.relativePath || '').toLowerCase().includes('/shorts/')
+      ),
+    [downloadedVideos]
+  );
 
   const channelDownloadedVideos = useMemo(() => {
     if (!selectedChannel) return [];
@@ -231,7 +278,10 @@ export const YouTubeView: React.FC<YouTubeViewProps> = ({
       if (!res.ok) {
         throw new Error(data.error || `Failed to load channel (${res.status})`);
       }
-      const ch = data as YouTubeChannel;
+      const ch: YouTubeChannel = {
+        ...(data as YouTubeChannel),
+        isFollowing: true,
+      };
       onAddChannel(ch);
       setChannelQuery('');
       setSelectedFolderOnly(null);
@@ -373,6 +423,10 @@ export const YouTubeView: React.FC<YouTubeViewProps> = ({
                   { id: 'recent', label: `Recently Added (${recentDownloadedVideos.length})` },
                   { id: 'channels', label: `Channels (${totalChannelsCount})` },
                   { id: 'videos', label: 'YouTube Feed' },
+                  {
+                    id: 'shorts',
+                    label: `Shorts (${allChannelShorts.length + localShortsItems.length})`,
+                  },
                   { id: 'live', label: `Live (${liveChannels.length})` },
                 ] as const
               ).map((t) => (
@@ -623,9 +677,42 @@ export const YouTubeView: React.FC<YouTubeViewProps> = ({
             </div>
           )}
 
-          {/* TAB 2: CHANNELS (Folder-sourced + Followed) */}
+          {/* TAB 2: CHANNELS (Folder-sourced + Followed + Favorites) */}
           {tab === 'channels' && (
-            <>
+            <div className="space-y-4">
+              {totalChannelsCount > 0 && (
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-1 rounded-lg border border-[#1E293B] bg-[#111622] p-1">
+                    {(
+                      [
+                        { id: 'all', label: `All (${totalChannelsCount})` },
+                        {
+                          id: 'favorites',
+                          label: `Favorites (${channels.filter((c) => c.isFavorite).length})`,
+                        },
+                        {
+                          id: 'following',
+                          label: `Following (${channels.filter((c) => c.isFollowing !== false).length})`,
+                        },
+                      ] as const
+                    ).map((f) => (
+                      <button
+                        key={f.id}
+                        type="button"
+                        onClick={() => setChannelFilter(f.id)}
+                        className={`rounded-md px-3 py-1 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                          channelFilter === f.id
+                            ? 'bg-[#1E293B] text-white'
+                            : 'text-[#94A3B8] hover:text-white'
+                        }`}
+                      >
+                        {f.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+
               {totalChannelsCount === 0 ? (
                 <div className="rounded-2xl border border-[#1E293B] bg-[#111622] p-8 text-center">
                   <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-xl bg-[#EF4444]/15 text-[#EF4444]">
@@ -660,118 +747,160 @@ export const YouTubeView: React.FC<YouTubeViewProps> = ({
                 </div>
               ) : (
                 <div className="grid grid-cols-1 gap-5 md:grid-cols-2 xl:grid-cols-3">
-                  {/* Folder Channels (Enriched or Unmatched) */}
-                  {folderChannelPairs.pairs.map(({ group, channel }) => {
-                    if (channel) {
-                      return (
-                        <ChannelProfileCard
-                          key={`folder_${group.channelName}_${channel.channelId}`}
-                          channel={channel}
-                          downloadedCount={group.videos.length}
-                          isRefreshing={refreshingId === channel.channelId}
-                          onSelect={() => {
-                            setSelectedFolderOnly(null);
-                            setSelectedChannelId(channel.channelId);
-                            setChannelSubTab(
-                              channel.isLive
-                                ? 'live'
-                                : group.videos.length > 0
-                                ? 'downloaded'
-                                : 'videos'
-                            );
-                          }}
-                          onRefresh={async () => {
-                            setRefreshingId(channel.channelId);
-                            await onRefreshChannel(channel);
-                            setRefreshingId(null);
-                          }}
-                          onRemove={() => onRemoveChannel(channel.channelId)}
-                        />
-                      );
-                    }
+                  {/* Folder Channels (Enriched or Unmatched) - Favorites Sorted First */}
+                  {[...folderChannelPairs.pairs]
+                    .sort(
+                      (a, b) =>
+                        Number(Boolean(b.channel?.isFavorite)) -
+                        Number(Boolean(a.channel?.isFavorite))
+                    )
+                    .filter(({ channel }) => {
+                      if (channelFilter === 'favorites') return Boolean(channel?.isFavorite);
+                      if (channelFilter === 'following') return channel ? channel.isFollowing !== false : false;
+                      return true;
+                    })
+                    .map(({ group, channel }) => {
+                      if (channel) {
+                        return (
+                          <ChannelProfileCard
+                            key={`folder_${group.channelName}_${channel.channelId}`}
+                            channel={channel}
+                            downloadedCount={group.videos.length}
+                            isRefreshing={refreshingId === channel.channelId}
+                            onSelect={() => {
+                              setSelectedFolderOnly(null);
+                              setSelectedChannelId(channel.channelId);
+                              setChannelSubTab(
+                                channel.isLive
+                                  ? 'live'
+                                  : group.videos.length > 0
+                                  ? 'downloaded'
+                                  : 'videos'
+                              );
+                            }}
+                            onRefresh={async () => {
+                              setRefreshingId(channel.channelId);
+                              await onRefreshChannel(channel);
+                              setRefreshingId(null);
+                            }}
+                            onToggleFavorite={() =>
+                              onUpdateChannel?.(channel.channelId, {
+                                isFavorite: !channel.isFavorite,
+                              })
+                            }
+                            onToggleFollow={() =>
+                              onUpdateChannel?.(channel.channelId, {
+                                isFollowing: channel.isFollowing === false,
+                              })
+                            }
+                            onToggleAutoGrab={() =>
+                              onUpdateChannel?.(channel.channelId, {
+                                autoGrab: !channel.autoGrab,
+                              })
+                            }
+                            onRemove={() => onRemoveChannel(channel.channelId)}
+                          />
+                        );
+                      }
 
-                    // Folder exists locally/on server without YouTube metadata resolved yet
-                    const coverThumb = group.videos[0]?.artworkUrl;
-                    return (
-                      <div
-                        key={`folder_only_${group.channelName}`}
-                        className="group overflow-hidden rounded-2xl border border-[#1E293B] bg-[#111622] transition-colors hover:border-[#EF4444]/60"
-                      >
-                        <button
-                          type="button"
-                          onClick={() => setSelectedFolderOnly(group)}
-                          className="block w-full text-left"
+                      // Folder exists locally/on server without YouTube metadata resolved yet
+                      const coverThumb = group.videos[0]?.artworkUrl;
+                      return (
+                        <div
+                          key={`folder_only_${group.channelName}`}
+                          className="group overflow-hidden rounded-2xl border border-[#1E293B] bg-[#111622] transition-colors hover:border-[#EF4444]/60"
                         >
-                          <div className="relative h-28 w-full overflow-hidden bg-[#07090F]">
-                            {coverThumb ? (
-                              <img
-                                src={coverThumb}
-                                alt={group.channelName}
-                                className="h-full w-full object-cover opacity-60 transition-transform duration-300 group-hover:scale-105"
-                              />
-                            ) : (
-                              <div className="h-full w-full bg-gradient-to-r from-[#450A0A]/50 via-[#111622] to-[#0A0D14]" />
-                            )}
-                          </div>
-                          <div className="flex items-start gap-3.5 p-4">
-                            <div className="-mt-9 relative z-10 flex h-14 w-14 shrink-0 items-center justify-center rounded-full border-2 border-[#111622] bg-[#181E2E] text-[#EF4444]">
-                              <Folder size={22} />
-                            </div>
-                            <div className="min-w-0 flex-1 space-y-1">
-                              <p className="truncate font-display text-base font-bold text-[#F1F5F9]">
-                                {group.channelName}
-                              </p>
-                              <p className="font-mono-data truncate text-xs text-[#94A3B8]">
-                                Folder · {group.videos.length} downloaded videos
-                              </p>
-                            </div>
-                          </div>
-                        </button>
-                        <div className="flex items-center justify-between border-t border-[#1E293B] px-4 py-2.5">
-                          <button
-                            type="button"
-                            disabled={addingChannel}
-                            onClick={() => fetchAndAddChannel(group.channelName)}
-                            className="inline-flex items-center gap-1.5 text-xs font-medium text-[#EF4444] hover:underline"
-                          >
-                            <RefreshCw size={12} />
-                            Match YouTube Channel
-                          </button>
                           <button
                             type="button"
                             onClick={() => setSelectedFolderOnly(group)}
-                            className="text-xs text-[#94A3B8] hover:text-white"
+                            className="block w-full text-left"
                           >
-                            Open Folder
+                            <div className="relative h-28 w-full overflow-hidden bg-[#07090F]">
+                              {coverThumb ? (
+                                <img
+                                  src={coverThumb}
+                                  alt={group.channelName}
+                                  className="h-full w-full object-cover opacity-60 transition-transform duration-300 group-hover:scale-105"
+                                />
+                              ) : (
+                                <div className="h-full w-full bg-gradient-to-r from-[#450A0A]/50 via-[#111622] to-[#0A0D14]" />
+                              )}
+                            </div>
+                            <div className="flex items-start gap-3.5 p-4">
+                              <div className="-mt-9 relative z-10 flex h-14 w-14 shrink-0 items-center justify-center rounded-full border-2 border-[#111622] bg-[#181E2E] text-[#EF4444]">
+                                <Folder size={22} />
+                              </div>
+                              <div className="min-w-0 flex-1 space-y-1">
+                                <p className="truncate font-display text-base font-bold text-[#F1F5F9]">
+                                  {group.channelName}
+                                </p>
+                                <p className="font-mono-data truncate text-xs text-[#94A3B8]">
+                                  Folder · {group.videos.length} downloaded videos
+                                </p>
+                              </div>
+                            </div>
                           </button>
+                          <div className="flex items-center justify-between border-t border-[#1E293B] px-4 py-2.5">
+                            <button
+                              type="button"
+                              disabled={addingChannel}
+                              onClick={() => fetchAndAddChannel(group.channelName)}
+                              className="inline-flex items-center gap-1.5 text-xs font-medium text-[#EF4444] hover:underline"
+                            >
+                              <RefreshCw size={12} />
+                              Match YouTube Channel
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setSelectedFolderOnly(group)}
+                              className="text-xs text-[#94A3B8] hover:text-white"
+                            >
+                              Open Folder
+                            </button>
+                          </div>
                         </div>
-                      </div>
-                    );
-                  })}
+                      );
+                    })}
 
                   {/* Extra followed channels without downloaded videos yet */}
-                  {folderChannelPairs.extraFollowedChannels.map((ch) => (
-                    <ChannelProfileCard
-                      key={ch.channelId}
-                      channel={ch}
-                      downloadedCount={0}
-                      isRefreshing={refreshingId === ch.channelId}
-                      onSelect={() => {
-                        setSelectedFolderOnly(null);
-                        setSelectedChannelId(ch.channelId);
-                        setChannelSubTab(ch.isLive ? 'live' : 'videos');
-                      }}
-                      onRefresh={async () => {
-                        setRefreshingId(ch.channelId);
-                        await onRefreshChannel(ch);
-                        setRefreshingId(null);
-                      }}
-                      onRemove={() => onRemoveChannel(ch.channelId)}
-                    />
-                  ))}
+                  {[...folderChannelPairs.extraFollowedChannels]
+                    .sort((a, b) => Number(Boolean(b.isFavorite)) - Number(Boolean(a.isFavorite)))
+                    .filter((ch) => {
+                      if (channelFilter === 'favorites') return Boolean(ch.isFavorite);
+                      if (channelFilter === 'following') return ch.isFollowing !== false;
+                      return true;
+                    })
+                    .map((ch) => (
+                      <ChannelProfileCard
+                        key={ch.channelId}
+                        channel={ch}
+                        downloadedCount={0}
+                        isRefreshing={refreshingId === ch.channelId}
+                        onSelect={() => {
+                          setSelectedFolderOnly(null);
+                          setSelectedChannelId(ch.channelId);
+                          setChannelSubTab(ch.isLive ? 'live' : 'videos');
+                        }}
+                        onRefresh={async () => {
+                          setRefreshingId(ch.channelId);
+                          await onRefreshChannel(ch);
+                          setRefreshingId(null);
+                        }}
+                        onToggleFavorite={() =>
+                          onUpdateChannel?.(ch.channelId, { isFavorite: !ch.isFavorite })
+                        }
+                        onToggleFollow={() =>
+                          onUpdateChannel?.(ch.channelId, { isFollowing: ch.isFollowing === false })
+                        }
+                        onToggleAutoGrab={() =>
+                          onUpdateChannel?.(ch.channelId, { autoGrab: !ch.autoGrab })
+                        }
+                        onRemove={() => onRemoveChannel(ch.channelId)}
+                      />
+                    ))}
                 </div>
               )}
-            </>
+            </div>
           )}
 
           {/* TAB 3: LATEST YOUTUBE UPLOADS */}
@@ -802,6 +931,130 @@ export const YouTubeView: React.FC<YouTubeViewProps> = ({
                     formatDate={formatDate}
                   />
                 ))
+              )}
+            </div>
+          )}
+
+          {/* TAB 3B: YOUTUBE SHORTS (Across Followed/Synced Channels & Downloaded Shorts) */}
+          {tab === 'shorts' && (
+            <div className="space-y-6">
+              {allChannelShorts.length === 0 && localShortsItems.length === 0 ? (
+                <div className="rounded-2xl border border-[#1E293B] bg-[#111622] p-12 text-center">
+                  <Film size={28} className="mx-auto text-[#EF4444]" />
+                  <h2 className="font-display mt-3 text-base font-semibold text-[#F1F5F9]">
+                    No YouTube Shorts Loaded Yet
+                  </h2>
+                  <p className="mt-1 text-sm text-[#94A3B8]">
+                    Add or refresh any YouTube channel above to pull its vertical Shorts feed directly here.
+                  </p>
+                </div>
+              ) : (
+                <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6">
+                  {allChannelShorts.map(({ channel, short }) => (
+                    <div
+                      key={`yt_short_${channel.channelId}_${short.videoId}`}
+                      className="group flex flex-col justify-between overflow-hidden rounded-xl border border-[#1E293B] bg-[#111622]"
+                    >
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setActiveEmbed({
+                            videoId: short.videoId,
+                            title: short.title,
+                            channelTitle: channel.title,
+                            url: short.url,
+                            isShort: true,
+                          })
+                        }
+                        className="text-left"
+                      >
+                        <div className="relative aspect-[9/16] overflow-hidden bg-black">
+                          <img
+                            src={short.thumbnailUrl}
+                            alt={short.title}
+                            referrerPolicy="no-referrer"
+                            loading="lazy"
+                            className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-105"
+                          />
+                          <div className="pointer-events-none absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/90 via-black/40 to-transparent p-2.5 pt-10">
+                            <p className="line-clamp-2 text-xs font-semibold text-white">
+                              {short.title}
+                            </p>
+                            {short.viewsText && (
+                              <p className="font-mono-data mt-0.5 text-[10px] text-[#CBD5E1]">
+                                {short.viewsText}
+                              </p>
+                            )}
+                          </div>
+                        </div>
+                      </button>
+                      <div className="flex items-center justify-between gap-2 border-t border-[#1E293B] px-2.5 py-2">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSelectedChannelId(channel.channelId);
+                            setChannelSubTab('shorts');
+                          }}
+                          className="flex min-w-0 items-center gap-1.5 text-left text-[11px] text-[#CBD5E1] hover:text-white"
+                        >
+                          {channel.avatarUrl && (
+                            <img
+                              src={channel.avatarUrl}
+                              alt=""
+                              referrerPolicy="no-referrer"
+                              className="h-4 w-4 shrink-0 rounded-full object-cover"
+                            />
+                          )}
+                          <span className="truncate">{channel.title}</span>
+                        </button>
+                        <button
+                          type="button"
+                          title="Grab Short to Gallery"
+                          onClick={() =>
+                            handleGrabToMediaGrabber(short.url, short.videoId, short.title)
+                          }
+                          className={`shrink-0 text-[11px] font-medium ${
+                            grabStatusMap[short.videoId] === 'queued'
+                              ? 'text-emerald-400'
+                              : 'text-[#94A3B8] hover:text-[#38BDF8]'
+                          }`}
+                        >
+                          {grabStatusMap[short.videoId] === 'queued' ? (
+                            <Check size={13} />
+                          ) : (
+                            <DownloadCloud size={13} />
+                          )}
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                  {localShortsItems.map((item) => (
+                    <button
+                      key={`loc_short_${item.id}`}
+                      type="button"
+                      onClick={() => onPlayDownloadedVideo(item)}
+                      className="group overflow-hidden rounded-xl border border-[#1E293B] bg-[#111622] text-left"
+                    >
+                      <div className="relative aspect-[9/16] overflow-hidden bg-black">
+                        <MediaArtwork
+                          src={item.artworkUrl}
+                          alt={item.title}
+                          kind="cinema"
+                          aspectClass="aspect-[9/16]"
+                          className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-105"
+                        />
+                        <div className="pointer-events-none absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/90 via-black/40 to-transparent p-2.5 pt-8">
+                          <p className="line-clamp-2 text-xs font-semibold text-white">
+                            {getCleanMediaTitle(item)}
+                          </p>
+                          <p className="font-mono-data mt-0.5 text-[10px] text-[#94A3B8]">
+                            Saved Local · {formatBytes(item.sizeBytes)}
+                          </p>
+                        </div>
+                      </div>
+                    </button>
+                  ))}
+                </div>
               )}
             </div>
           )}
@@ -956,7 +1209,67 @@ export const YouTubeView: React.FC<YouTubeViewProps> = ({
                 Back to All Channels
               </button>
 
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                {onUpdateChannel && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onUpdateChannel(selectedChannel.channelId, {
+                          isFavorite: !selectedChannel.isFavorite,
+                        })
+                      }
+                      className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium whitespace-nowrap shrink-0 ${
+                        selectedChannel.isFavorite
+                          ? 'border-amber-400/50 bg-amber-500/20 text-amber-200'
+                          : 'border-[#1E293B] bg-[#111622] text-[#F1F5F9] hover:bg-[#161D2D]'
+                      }`}
+                    >
+                      <Star
+                        size={13}
+                        fill={selectedChannel.isFavorite ? 'currentColor' : 'none'}
+                      />
+                      {selectedChannel.isFavorite ? 'Favorited' : 'Favorite'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onUpdateChannel(selectedChannel.channelId, {
+                          isFollowing: selectedChannel.isFollowing === false,
+                        })
+                      }
+                      className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium whitespace-nowrap shrink-0 ${
+                        selectedChannel.isFollowing !== false
+                          ? 'border-emerald-400/40 bg-emerald-500/15 text-emerald-200'
+                          : 'border-[#1E293B] bg-[#111622] text-[#F1F5F9] hover:bg-[#161D2D]'
+                      }`}
+                    >
+                      {selectedChannel.isFollowing !== false ? (
+                        <UserCheck size={13} />
+                      ) : (
+                        <UserPlus size={13} />
+                      )}
+                      {selectedChannel.isFollowing !== false ? 'Following' : 'Follow'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onUpdateChannel(selectedChannel.channelId, {
+                          autoGrab: !selectedChannel.autoGrab,
+                        })
+                      }
+                      title="Automatically queue new uploads & Shorts via MediaGrabber every 15-20 min"
+                      className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium whitespace-nowrap shrink-0 ${
+                        selectedChannel.autoGrab
+                          ? 'border-[#38BDF8]/50 bg-[#38BDF8]/15 text-[#7DD3FC]'
+                          : 'border-[#1E293B] bg-[#111622] text-[#94A3B8] hover:text-white'
+                      }`}
+                    >
+                      <Bell size={13} />
+                      {selectedChannel.autoGrab ? 'Auto-Grab On' : 'Auto-Grab'}
+                    </button>
+                  </>
+                )}
                 <button
                   type="button"
                   onClick={async () => {
@@ -964,7 +1277,7 @@ export const YouTubeView: React.FC<YouTubeViewProps> = ({
                     await onRefreshChannel(selectedChannel);
                     setRefreshingId(null);
                   }}
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-[#1E293B] bg-[#111622] px-3 py-1.5 text-xs font-medium text-[#F1F5F9] hover:bg-[#161D2D]"
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-[#1E293B] bg-[#111622] px-3 py-1.5 text-xs font-medium text-[#F1F5F9] hover:bg-[#161D2D] whitespace-nowrap shrink-0"
                 >
                   <RefreshCw
                     size={13}
@@ -976,7 +1289,7 @@ export const YouTubeView: React.FC<YouTubeViewProps> = ({
                   href={selectedChannel.url}
                   target="_blank"
                   rel="noopener noreferrer"
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-[#1E293B] bg-[#111622] px-3 py-1.5 text-xs font-medium text-[#F1F5F9] hover:bg-[#161D2D]"
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-[#1E293B] bg-[#111622] px-3 py-1.5 text-xs font-medium text-[#F1F5F9] hover:bg-[#161D2D] whitespace-nowrap shrink-0"
                 >
                   <ExternalLink size={13} />
                   Open on YouTube
@@ -1037,7 +1350,7 @@ export const YouTubeView: React.FC<YouTubeViewProps> = ({
                 </div>
               </div>
 
-              <div className="flex gap-1 border-t border-[#1E293B] px-6 py-2">
+              <div className="flex flex-wrap gap-1 border-t border-[#1E293B] px-6 py-2">
                 {(
                   [
                     {
@@ -1045,6 +1358,10 @@ export const YouTubeView: React.FC<YouTubeViewProps> = ({
                       label: `Folder Videos (${channelDownloadedVideos.length})`,
                     },
                     { id: 'videos', label: `Latest on YouTube (${selectedChannel.videos.length})` },
+                    {
+                      id: 'shorts',
+                      label: `Shorts (${selectedChannel.shorts?.length || 0})`,
+                    },
                     { id: 'live', label: selectedChannel.isLive ? 'Live Now' : 'Live' },
                     { id: 'about', label: 'About' },
                   ] as const
@@ -1125,6 +1442,111 @@ export const YouTubeView: React.FC<YouTubeViewProps> = ({
                     formatDate={formatDate}
                   />
                 ))}
+              </div>
+            )}
+
+            {channelSubTab === 'shorts' && (
+              <div>
+                {!selectedChannel.shorts || selectedChannel.shorts.length === 0 ? (
+                  <div className="rounded-xl border border-[#1E293B] bg-[#111622] p-12 text-center space-y-3">
+                    <p className="text-sm text-[#94A3B8]">
+                      No YouTube Shorts cached for {selectedChannel.title} yet.
+                    </p>
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        setRefreshingId(selectedChannel.channelId);
+                        await onRefreshChannel(selectedChannel);
+                        setRefreshingId(null);
+                      }}
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-[#EF4444] px-4 py-2 text-xs font-semibold text-white hover:bg-[#DC2626]"
+                    >
+                      <RefreshCw
+                        size={13}
+                        className={refreshingId === selectedChannel.channelId ? 'animate-spin' : ''}
+                      />
+                      Fetch Channel Shorts
+                    </button>
+                  </div>
+                ) : (
+                  <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6">
+                    {selectedChannel.shorts.map((short) => (
+                      <div
+                        key={`ch_short_${short.videoId}`}
+                        className="group flex flex-col justify-between overflow-hidden rounded-xl border border-[#1E293B] bg-[#111622]"
+                      >
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setActiveEmbed({
+                              videoId: short.videoId,
+                              title: short.title,
+                              channelTitle: selectedChannel.title,
+                              url: short.url,
+                              isShort: true,
+                            })
+                          }
+                          className="text-left"
+                        >
+                          <div className="relative aspect-[9/16] overflow-hidden bg-black">
+                            <img
+                              src={short.thumbnailUrl}
+                              alt={short.title}
+                              referrerPolicy="no-referrer"
+                              loading="lazy"
+                              className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-105"
+                            />
+                            <div className="pointer-events-none absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/90 via-black/35 to-transparent p-2.5 pt-10">
+                              <p className="line-clamp-2 text-xs font-semibold text-white">
+                                {short.title}
+                              </p>
+                              {short.viewsText && (
+                                <p className="font-mono-data mt-0.5 text-[10px] text-[#CBD5E1]">
+                                  {short.viewsText}
+                                </p>
+                              )}
+                            </div>
+                          </div>
+                        </button>
+                        <div className="flex items-center justify-between border-t border-[#1E293B] px-2.5 py-2">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setActiveEmbed({
+                                videoId: short.videoId,
+                                title: short.title,
+                                channelTitle: selectedChannel.title,
+                                url: short.url,
+                                isShort: true,
+                              })
+                            }
+                            className="text-[11px] font-medium text-[#F1F5F9] hover:text-white"
+                          >
+                            Watch Short
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              handleGrabToMediaGrabber(short.url, short.videoId, short.title)
+                            }
+                            className={`inline-flex items-center gap-1 text-[11px] font-medium ${
+                              grabStatusMap[short.videoId] === 'queued'
+                                ? 'text-emerald-400'
+                                : 'text-[#94A3B8] hover:text-[#38BDF8]'
+                            }`}
+                          >
+                            {grabStatusMap[short.videoId] === 'queued' ? (
+                              <Check size={12} />
+                            ) : (
+                              <DownloadCloud size={12} />
+                            )}
+                            Grab
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
               </div>
             )}
 
@@ -1238,7 +1660,7 @@ export const YouTubeView: React.FC<YouTubeViewProps> = ({
           aria-modal="true"
           aria-label={activeEmbed.title}
         >
-          <div className="flex items-center justify-between gap-4 border-b border-[#1E293B] px-5 py-3">
+          <div className="flex items-center justify-between gap-4 border-b border-[#1E293B] px-5 pt-[max(0.75rem,env(safe-area-inset-top))] pb-3">
             <div className="min-w-0">
               <div className="flex items-center gap-2">
                 {activeEmbed.isLive && (
@@ -1305,7 +1727,11 @@ export const YouTubeView: React.FC<YouTubeViewProps> = ({
               title={activeEmbed.title}
               allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; fullscreen"
               allowFullScreen
-              className="aspect-video w-full max-w-6xl rounded-xl border border-[#1E293B]"
+              className={
+                activeEmbed.isShort
+                  ? 'aspect-[9/16] h-[78vh] max-h-[820px] rounded-xl border border-[#1E293B]'
+                  : 'aspect-video w-full max-w-6xl rounded-xl border border-[#1E293B]'
+              }
             />
           </div>
         </div>
@@ -1320,6 +1746,9 @@ interface ChannelProfileCardProps {
   isRefreshing: boolean;
   onSelect: () => void;
   onRefresh: () => void;
+  onToggleFavorite?: () => void;
+  onToggleFollow?: () => void;
+  onToggleAutoGrab?: () => void;
   onRemove: () => void;
 }
 
@@ -1329,6 +1758,9 @@ const ChannelProfileCard: React.FC<ChannelProfileCardProps> = ({
   isRefreshing,
   onSelect,
   onRefresh,
+  onToggleFavorite,
+  onToggleFollow,
+  onToggleAutoGrab,
   onRemove,
 }) => (
   <div className="group overflow-hidden rounded-2xl border border-[#1E293B] bg-[#111622] transition-colors hover:border-[#EF4444]/60">
@@ -1360,14 +1792,20 @@ const ChannelProfileCard: React.FC<ChannelProfileCardProps> = ({
           className="-mt-9 relative z-10 h-14 w-14 shrink-0 rounded-full border-2 border-[#111622] bg-[#07090F] object-cover"
         />
         <div className="min-w-0 flex-1 space-y-1">
-          <p className="truncate font-display text-base font-bold text-[#F1F5F9]">
-            {channel.title}
-          </p>
+          <div className="flex items-center gap-1.5">
+            <p className="truncate font-display text-base font-bold text-[#F1F5F9]">
+              {channel.title}
+            </p>
+            {channel.isFavorite && (
+              <Star size={13} fill="currentColor" className="shrink-0 text-amber-400" />
+            )}
+          </div>
           <p className="font-mono-data truncate text-xs text-[#94A3B8]">
             {[
               channel.handle,
               channel.subscriberText,
               downloadedCount > 0 ? `${downloadedCount} local` : `${channel.videos.length} recent`,
+              channel.shorts?.length ? `${channel.shorts.length} shorts` : null,
             ]
               .filter(Boolean)
               .join(' · ')}
@@ -1379,23 +1817,66 @@ const ChannelProfileCard: React.FC<ChannelProfileCardProps> = ({
       </div>
     </button>
 
-    <div className="flex items-center justify-between border-t border-[#1E293B] px-4 py-2.5">
-      <button
-        type="button"
-        onClick={onRefresh}
-        className="inline-flex items-center gap-1.5 text-xs text-[#94A3B8] hover:text-white"
-      >
-        <RefreshCw size={12} className={isRefreshing ? 'animate-spin' : ''} />
-        Sync Channel
-      </button>
-      <button
-        type="button"
-        onClick={onRemove}
-        className="inline-flex items-center gap-1 text-xs text-[#94A3B8] hover:text-red-400"
-      >
-        <Trash2 size={12} />
-        Remove
-      </button>
+    <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[#1E293B] px-4 py-2.5">
+      <div className="flex items-center gap-2.5">
+        {onToggleFavorite && (
+          <button
+            type="button"
+            onClick={onToggleFavorite}
+            title={channel.isFavorite ? 'Remove Favorite' : 'Favorite Channel'}
+            className={`inline-flex items-center gap-1 text-xs font-medium ${
+              channel.isFavorite ? 'text-amber-400' : 'text-[#94A3B8] hover:text-amber-300'
+            }`}
+          >
+            <Star size={12} fill={channel.isFavorite ? 'currentColor' : 'none'} />
+          </button>
+        )}
+        {onToggleFollow && (
+          <button
+            type="button"
+            onClick={onToggleFollow}
+            className={`inline-flex items-center gap-1 text-xs font-medium ${
+              channel.isFollowing !== false
+                ? 'text-emerald-400'
+                : 'text-[#94A3B8] hover:text-white'
+            }`}
+          >
+            {channel.isFollowing !== false ? <UserCheck size={12} /> : <UserPlus size={12} />}
+            {channel.isFollowing !== false ? 'Following' : 'Follow'}
+          </button>
+        )}
+        {onToggleAutoGrab && (
+          <button
+            type="button"
+            onClick={onToggleAutoGrab}
+            title="Auto-Grab new uploads & Shorts every 15-20m"
+            className={`inline-flex items-center gap-1 text-xs font-medium ${
+              channel.autoGrab ? 'text-[#38BDF8]' : 'text-[#94A3B8] hover:text-[#38BDF8]'
+            }`}
+          >
+            <Bell size={12} />
+            Auto
+          </button>
+        )}
+      </div>
+
+      <div className="flex items-center gap-3">
+        <button
+          type="button"
+          onClick={onRefresh}
+          className="inline-flex items-center gap-1 text-xs text-[#94A3B8] hover:text-white"
+        >
+          <RefreshCw size={12} className={isRefreshing ? 'animate-spin' : ''} />
+          Sync
+        </button>
+        <button
+          type="button"
+          onClick={onRemove}
+          className="inline-flex items-center gap-1 text-xs text-[#94A3B8] hover:text-red-400"
+        >
+          <Trash2 size={12} />
+        </button>
+      </div>
     </div>
   </div>
 );

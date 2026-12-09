@@ -1,4 +1,5 @@
 import {
+  CastDeviceInfo,
   GrabberSchedule,
   GuestShareLink,
   HardwareTranscodeProbe,
@@ -473,3 +474,86 @@ export async function fetchPublicSharePayload(token: string): Promise<{
   if (!res.ok || !data.share) throw new Error(data.error || 'Share link invalid or expired');
   return { share: data.share, items: data.items || [] };
 }
+
+// 16. Server-Synced Skip Intro Markers
+export interface IntroMarkerRecord {
+  startSec: number;
+  endSec: number;
+  updatedAt?: number;
+}
+
+export async function fetchIntroMarkers(): Promise<Record<string, IntroMarkerRecord>> {
+  try {
+    const res = await fetch('/api/server/intro-markers');
+    if (!res.ok) return {};
+    const data = (await res.json()) as { markers?: Record<string, IntroMarkerRecord> };
+    return data.markers || {};
+  } catch {
+    return {};
+  }
+}
+
+export async function saveIntroMarker(
+  seriesKey: string,
+  startSec: number,
+  endSec: number
+): Promise<Record<string, IntroMarkerRecord>> {
+  const res = await fetch('/api/server/intro-markers', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ seriesKey, startSec, endSec }),
+  });
+  if (!res.ok) throw new Error('Failed to save intro marker');
+  const data = (await res.json()) as { markers?: Record<string, IntroMarkerRecord> };
+  return data.markers || {};
+}
+
+export async function deleteIntroMarker(
+  seriesKey: string
+): Promise<Record<string, IntroMarkerRecord>> {
+  const res = await fetch(`/api/server/intro-markers/${encodeURIComponent(seriesKey)}`, {
+    method: 'DELETE',
+  });
+  if (!res.ok) throw new Error('Failed to remove intro marker');
+  const data = (await res.json()) as { markers?: Record<string, IntroMarkerRecord> };
+  return data.markers || {};
+}
+
+// 17. LAN UPnP / DLNA Smart TV Casting
+export async function fetchCastDevices(): Promise<CastDeviceInfo[]> {
+  try {
+    const res = await fetch('/api/server/cast/devices');
+    if (!res.ok) return [];
+    const data = (await res.json()) as { devices?: CastDeviceInfo[] };
+    return Array.isArray(data.devices) ? data.devices : [];
+  } catch {
+    return [];
+  }
+}
+
+export async function castToLanDevice(
+  deviceId: string,
+  mediaId: string,
+  title?: string
+): Promise<{ ok: boolean; deviceName: string; streamUrl: string }> {
+  const res = await fetch('/api/server/cast/play', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ deviceId, mediaId, title }),
+  });
+  const data = (await res.json().catch(() => ({}))) as {
+    ok?: boolean;
+    deviceName?: string;
+    streamUrl?: string;
+    error?: string;
+  };
+  if (!res.ok || !data.ok) {
+    throw new Error(data.error || `Cast request failed (${res.status})`);
+  }
+  return {
+    ok: true,
+    deviceName: data.deviceName || 'Smart TV',
+    streamUrl: data.streamUrl || '',
+  };
+}
+

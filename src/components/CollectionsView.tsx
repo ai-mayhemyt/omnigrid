@@ -31,7 +31,7 @@ import {
   fetchWatchlist,
   removeFromWatchlist,
 } from '../services/bridge-pro';
-import { formatBytes } from '../utils/format';
+import { formatBytes, getCleanMediaTitle, groupMoviesByBoxset } from '../utils/format';
 import { MediaArtwork } from './MediaArtwork';
 
 interface CollectionsViewProps {
@@ -142,7 +142,9 @@ export const CollectionsView: React.FC<CollectionsViewProps> = ({
 
   const itemMap = useMemo(() => new Map(allItems.map((i) => [i.id, i])), [allItems]);
 
-  // Auto-generated Genre / Decade Smart Collections from real metadata
+  // Auto-generated Franchise Boxsets + Genre Smart Collections from real metadata
+  const movieBoxsets = useMemo(() => groupMoviesByBoxset(allItems), [allItems]);
+
   const autoSmartCollections = useMemo(() => {
     const byGenre = new Map<string, MediaItem[]>();
     for (const item of allItems) {
@@ -597,10 +599,73 @@ export const CollectionsView: React.FC<CollectionsViewProps> = ({
       )}
 
       {tab === 'smart' && (
-        <div className="space-y-6">
-          {autoSmartCollections.length === 0 ? (
+        <div className="space-y-8">
+          {movieBoxsets.length > 0 && (
+            <div className="space-y-6">
+              {movieBoxsets.map((box) => (
+                <section key={box.key} className="space-y-3">
+                  <div className="flex items-center justify-between gap-3">
+                    <div className="flex items-center gap-2">
+                      <Sparkles size={15} className="text-[#F59E0B]" />
+                      <h2 className="font-display text-base font-bold text-[#F1F5F9]">
+                        {box.name}
+                      </h2>
+                      <span className="font-mono-data text-xs text-[#94A3B8]">
+                        · {box.items.length} films
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void onSaveCollection({
+                          name: box.name,
+                          description: 'Auto-saved from Movie Boxsets',
+                          kind: 'manual',
+                          itemIds: box.items.map((i) => i.id),
+                        })
+                      }
+                      className="inline-flex items-center gap-1 rounded-lg border border-[#1E293B] bg-[#111622] px-2.5 py-1 text-[11px] font-medium text-[#CBD5E1] hover:border-[#2563EB] hover:text-white"
+                    >
+                      <Plus size={12} />
+                      Save List
+                    </button>
+                  </div>
+                  <div className="flex gap-4 overflow-x-auto pb-2 no-scrollbar">
+                    {box.items.map((item) => (
+                      <button
+                        key={`${box.key}-${item.id}`}
+                        type="button"
+                        onClick={() => onPlayMediaItem(item)}
+                        className="w-36 shrink-0 text-left group"
+                      >
+                        <div className="relative overflow-hidden rounded-xl border border-[#1E293B] bg-[#111622]">
+                          <MediaArtwork
+                            src={item.artworkUrl || item.thumbUrl}
+                            alt={getCleanMediaTitle(item)}
+                            kind="cinema"
+                            aspectClass="aspect-[2/3]"
+                          />
+                          <div className="absolute right-2 bottom-2 flex h-8 w-8 items-center justify-center rounded-full bg-[#2563EB] text-white opacity-0 transition-opacity group-hover:opacity-100">
+                            <Play size={13} fill="currentColor" />
+                          </div>
+                        </div>
+                        <p className="mt-1.5 truncate text-xs font-medium text-[#F1F5F9]">
+                          {getCleanMediaTitle(item)}
+                        </p>
+                        {item.year && (
+                          <p className="font-mono-data text-[11px] text-[#94A3B8]">{item.year}</p>
+                        )}
+                      </button>
+                    ))}
+                  </div>
+                </section>
+              ))}
+            </div>
+          )}
+
+          {autoSmartCollections.length === 0 && movieBoxsets.length === 0 ? (
             <div className="rounded-xl border border-[#1E293B] bg-[#111622] p-10 text-center text-xs text-[#94A3B8]">
-              Refresh metadata in Movies, TV, or Music to populate automatic genre collections.
+              Refresh metadata in Movies, TV, or Music to populate automatic boxsets and genre collections.
             </div>
           ) : (
             autoSmartCollections.map(({ genre, items }) => (

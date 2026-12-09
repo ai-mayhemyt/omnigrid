@@ -1,17 +1,25 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Check,
   Disc3,
+  Download,
   FileText,
   FolderOpen,
+  Heart,
+  ListMusic,
   Maximize2,
   Music2,
   Pause,
   Play,
+  Plus,
   RefreshCw,
   Search,
+  Shuffle,
   Sparkles,
+  Trash2,
+  Upload,
 } from 'lucide-react';
-import { LrcLine, MediaItem } from '../types/omnigrid';
+import { LrcLine, MediaCollection, MediaItem } from '../types/omnigrid';
 import {
   compareLibraryTracksByMetadata,
   findMatchingAlbumForTrack,
@@ -20,6 +28,7 @@ import {
   getParentFolder,
   groupMusicByAlbum,
   parseLrc,
+  stripExtension,
 } from '../utils/format';
 import { MediaArtwork } from './MediaArtwork';
 
@@ -33,6 +42,12 @@ interface MusicViewProps {
   isRefreshingMetadata?: boolean;
   isFetchingLyrics?: boolean;
   requestedAlbumKey?: { album: string; artist: string } | null;
+  favoriteIds?: string[];
+  playlists?: MediaCollection[];
+  onToggleFavorite?: (track: MediaItem) => void;
+  onSavePlaylist?: (payload: Partial<MediaCollection> & { name: string }) => Promise<void>;
+  onDeletePlaylist?: (id: string) => Promise<void>;
+  onAddToPlaylist?: (playlistId: string, itemId: string) => Promise<void>;
   onClearRequestedAlbum?: () => void;
   onOpenFullPlayer?: () => void;
   onPlayTrack: (track: MediaItem, queue: MediaItem[]) => void;
@@ -62,6 +77,12 @@ export const MusicView: React.FC<MusicViewProps> = ({
   isRefreshingMetadata = false,
   isFetchingLyrics = false,
   requestedAlbumKey = null,
+  favoriteIds = [],
+  playlists = [],
+  onToggleFavorite,
+  onSavePlaylist,
+  onDeletePlaylist,
+  onAddToPlaylist,
   onClearRequestedAlbum,
   onOpenFullPlayer,
   onPlayTrack,
@@ -74,10 +95,16 @@ export const MusicView: React.FC<MusicViewProps> = ({
   onOpenArtist,
 }) => {
   const [search, setSearch] = useState('');
-  const [tab, setTab] = useState<'albums' | 'artists' | 'tracks' | 'suggestions' | 'lyrics'>('albums');
+  const [tab, setTab] = useState<
+    'albums' | 'artists' | 'tracks' | 'favorites' | 'playlists' | 'suggestions' | 'lyrics'
+  >('albums');
   const [albumSort, setAlbumSort] = useState<'title' | 'year-desc' | 'year-asc' | 'artist' | 'recent'>('title');
   const [selectedAlbumKey, setSelectedAlbumKey] = useState<string | null>(null);
+  const [selectedPlaylistId, setSelectedPlaylistId] = useState<string | null>(null);
+  const [newPlaylistName, setNewPlaylistName] = useState('');
+  const [playlistStatus, setPlaylistStatus] = useState<string | null>(null);
   const lrcInputRef = useRef<HTMLInputElement | null>(null);
+  const m3uInputRef = useRef<HTMLInputElement | null>(null);
 
   const filteredTracks = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -248,6 +275,102 @@ export const MusicView: React.FC<MusicViewProps> = ({
     return idx;
   }, [parsedLyrics, currentTime]);
 
+  const favoriteSet = useMemo(() => new Set(favoriteIds), [favoriteIds]);
+  const favoriteTracks = useMemo(
+    () => filteredTracks.filter((t) => favoriteSet.has(t.id)),
+    [filteredTracks, favoriteSet]
+  );
+
+  const trackById = useMemo(() => new Map(tracks.map((t) => [t.id, t])), [tracks]);
+  const musicPlaylists = useMemo(() => {
+    const manual = playlists.filter((p) => p.kind === 'manual');
+    return manual
+      .map((pl) => ({
+        ...pl,
+        resolvedTracks: (pl.itemIds || [])
+          .map((id) => trackById.get(id))
+          .filter((t): t is MediaItem => Boolean(t)),
+      }))
+      .filter((pl) => pl.resolvedTracks.length > 0 || (pl.itemIds?.length || 0) === 0 || pl.description?.toLowerCase().includes('music') || pl.description?.toLowerCase().includes('m3u'));
+  }, [playlists, trackById]);
+
+  const activePlaylist = useMemo(
+    () =>
+      musicPlaylists.find((p) => p.id === selectedPlaylistId) || musicPlaylists[0] || null,
+    [musicPlaylists, selectedPlaylistId]
+  );
+
+  const handleImportM3u = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file || !onSavePlaylist) return;
+    try {
+      const content = await file.text();
+      const lines = content
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .filter((l) => Boolean(l));
+
+      const matchedIds: string[] = [];
+      const seen = new Set<string>();
+      const trackEntries = tracks.map((t) => ({
+        id: t.id,
+        relLower: (t.relativePath || '').replace(/\\/g, '/').toLowerCase(),
+        fileLower: (t.filename || '').toLowerCase(),
+        baseLower: stripExtension(t.filename || '').toLowerCase(),
+        titleLower: (t.title || '').toLowerCase(),
+      }));
+
+      let lastExtInfTitle = '';
+      for (const line of lines) {
+        if (line.startsWith('#EXTINF')) {
+          const commaIdx = line.indexOf(',');
+          lastExtInfTitle = commaIdx >= 0 ? line.slice(commaIdx + 1).trim().toLowerCase() : '';
+          continue;
+        }
+        if (line.startsWith('#')) continue;
+        const cleanPath = line.replace(/\\/g, '/').toLowerCase();
+        const fileNamePart = cleanPath.split('/').pop() || cleanPath;
+        const basePart = stripExtension(fileNamePart);
+
+        const match =
+          trackEntries.find((te) => te.relLower && (te.relLower === cleanPath || cleanPath.endsWith(`/${te.relLower}`) || te.relLower.endsWith(`/${fileNamePart}`))) ||
+          trackEntries.find((te) => te.fileLower === fileNamePart) ||
+          trackEntries.find((te) => te.baseLower === basePart) ||
+          (lastExtInfTitle
+            ? trackEntries.find(
+                (te) =>
+                  te.titleLower === lastExtInfTitle ||
+                  (lastExtInfTitle.includes(' - ') &&
+                    te.titleLower === lastExtInfTitle.split(' - ').slice(1).join(' - ').trim())
+              )
+            : undefined);
+
+        lastExtInfTitle = '';
+        if (match && !seen.has(match.id)) {
+          seen.add(match.id);
+          matchedIds.push(match.id);
+        }
+      }
+
+      const basePlaylistName = stripExtension(file.name) || 'Imported Playlist';
+      await onSavePlaylist({
+        name: basePlaylistName,
+        description: `Imported Music M3U (${matchedIds.length} matched tracks)`,
+        kind: 'manual',
+        itemIds: matchedIds,
+      });
+      setPlaylistStatus(
+        matchedIds.length > 0
+          ? `Imported "${basePlaylistName}" with ${matchedIds.length} matched tracks.`
+          : `Created "${basePlaylistName}" (0 matching local tracks found for M3U paths).`
+      );
+    } catch (err) {
+      setPlaylistStatus(err instanceof Error ? err.message : 'Failed to parse M3U playlist.');
+    } finally {
+      if (m3uInputRef.current) m3uInputRef.current.value = '';
+    }
+  };
+
   const handleUploadLrc = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file || !activeTrack) return;
@@ -336,22 +459,30 @@ export const MusicView: React.FC<MusicViewProps> = ({
             </select>
           )}
 
-          <div className="flex items-center gap-1 rounded-lg border border-[#1E293B] bg-[#111622] p-1">
-            {(['albums', 'artists', 'tracks', 'suggestions', 'lyrics'] as const).map((t) => (
+          <div className="flex flex-wrap items-center gap-1 rounded-lg border border-[#1E293B] bg-[#111622] p-1">
+            {([
+              { id: 'albums', label: 'Albums' },
+              { id: 'artists', label: 'Artists' },
+              { id: 'tracks', label: 'Tracks' },
+              { id: 'favorites', label: `Favorites${favoriteTracks.length ? ` (${favoriteTracks.length})` : ''}` },
+              { id: 'playlists', label: `Playlists${musicPlaylists.length ? ` (${musicPlaylists.length})` : ''}` },
+              { id: 'suggestions', label: 'Suggestions' },
+              { id: 'lyrics', label: 'Lyrics' },
+            ] as const).map((t) => (
               <button
-                key={t}
+                key={t.id}
                 type="button"
                 onClick={() => {
-                  setTab(t);
-                  if (t !== 'albums') setSelectedAlbumKey(null);
+                  setTab(t.id);
+                  if (t.id !== 'albums') setSelectedAlbumKey(null);
                 }}
-                className={`rounded-md px-3 py-1 text-xs font-medium capitalize transition-colors whitespace-nowrap shrink-0 ${
-                  tab === t
+                className={`rounded-md px-3 py-1 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                  tab === t.id
                     ? 'bg-[#06B6D4] font-semibold text-[#07090F]'
                     : 'text-[#94A3B8] hover:text-[#F1F5F9]'
                 }`}
               >
-                {t}
+                {t.label}
               </button>
             ))}
           </div>
@@ -359,7 +490,7 @@ export const MusicView: React.FC<MusicViewProps> = ({
       </div>
 
       {/* Empty State */}
-      {tracks.length === 0 && tab !== 'lyrics' ? (
+      {tracks.length === 0 && tab !== 'lyrics' && tab !== 'playlists' ? (
         <div className="flex flex-col items-center justify-center rounded-2xl border border-[#1E293B] bg-[#111622] px-6 py-16 text-center">
           <div className="flex h-12 w-12 items-center justify-center rounded-xl bg-[#06B6D4]/15 text-[#06B6D4]">
             <Music2 size={24} />
@@ -505,6 +636,10 @@ export const MusicView: React.FC<MusicViewProps> = ({
             tracks={selectedAlbum.tracks}
             activeTrack={activeTrack}
             isPlaying={isPlaying}
+            favoriteSet={favoriteSet}
+            playlists={musicPlaylists}
+            onToggleFavorite={onToggleFavorite}
+            onAddToPlaylist={onAddToPlaylist}
             onPlayTrack={(t) => onPlayTrack(t, selectedAlbum.tracks)}
             onTogglePlay={onTogglePlay}
             onOpenAlbum={openAlbumForTrack}
@@ -571,11 +706,244 @@ export const MusicView: React.FC<MusicViewProps> = ({
           tracks={filteredTracks}
           activeTrack={activeTrack}
           isPlaying={isPlaying}
+          favoriteSet={favoriteSet}
+          playlists={musicPlaylists}
+          onToggleFavorite={onToggleFavorite}
+          onAddToPlaylist={onAddToPlaylist}
           onPlayTrack={(t) => onPlayTrack(t, filteredTracks)}
           onTogglePlay={onTogglePlay}
           onOpenAlbum={openAlbumForTrack}
           onOpenArtist={onOpenArtist}
         />
+      ) : tab === 'favorites' ? (
+        favoriteTracks.length === 0 ? (
+          <div className="rounded-2xl border border-[#1E293B] bg-[#111622] px-6 py-16 text-center">
+            <Heart size={28} className="mx-auto text-[#EC4899]" />
+            <h2 className="font-display mt-3 text-lg font-semibold text-[#F1F5F9]">
+              No Favorite Tracks Yet
+            </h2>
+            <p className="mt-1 text-xs text-[#94A3B8]">
+              Tap the heart icon on any track row, dock bar, or full-screen player to save favorites to your profile.
+            </p>
+          </div>
+        ) : (
+          <div className="space-y-4">
+            <div className="flex items-center justify-between">
+              <p className="text-xs text-[#94A3B8]">
+                {favoriteTracks.length} liked {favoriteTracks.length === 1 ? 'track' : 'tracks'}
+              </p>
+              <button
+                type="button"
+                onClick={() => onPlayTrack(favoriteTracks[0], favoriteTracks)}
+                className="inline-flex items-center gap-2 rounded-full bg-[#EC4899] px-4 py-1.5 text-xs font-semibold text-white hover:bg-[#DB2777]"
+              >
+                <Play size={13} fill="currentColor" />
+                Play All Favorites
+              </button>
+            </div>
+            <TrackTable
+              tracks={favoriteTracks}
+              activeTrack={activeTrack}
+              isPlaying={isPlaying}
+              favoriteSet={favoriteSet}
+              playlists={musicPlaylists}
+              onToggleFavorite={onToggleFavorite}
+              onAddToPlaylist={onAddToPlaylist}
+              onPlayTrack={(t) => onPlayTrack(t, favoriteTracks)}
+              onTogglePlay={onTogglePlay}
+              onOpenAlbum={openAlbumForTrack}
+              onOpenArtist={onOpenArtist}
+            />
+          </div>
+        )
+      ) : tab === 'playlists' ? (
+        <div className="space-y-5">
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#1E293B] bg-[#111622] p-4">
+            <form
+              onSubmit={async (e) => {
+                e.preventDefault();
+                if (!newPlaylistName.trim() || !onSavePlaylist) return;
+                await onSavePlaylist({
+                  name: newPlaylistName.trim(),
+                  description: 'Music Playlist',
+                  kind: 'manual',
+                  itemIds: [],
+                });
+                setPlaylistStatus(`Created playlist "${newPlaylistName.trim()}".`);
+                setNewPlaylistName('');
+              }}
+              className="flex flex-1 flex-wrap items-center gap-2"
+            >
+              <input
+                type="text"
+                value={newPlaylistName}
+                onChange={(e) => setNewPlaylistName(e.target.value)}
+                placeholder="New music playlist name..."
+                className="h-9 min-w-[200px] flex-1 rounded-lg border border-[#1E293B] bg-[#07090F] px-3 text-xs text-[#F1F5F9]"
+              />
+              <button
+                type="submit"
+                disabled={!newPlaylistName.trim()}
+                className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-[#06B6D4] px-3.5 text-xs font-semibold text-[#07090F] hover:bg-[#22D3EE] disabled:opacity-40 whitespace-nowrap shrink-0"
+              >
+                <Plus size={14} />
+                Create Playlist
+              </button>
+            </form>
+
+            <div className="flex items-center gap-2">
+              <input
+                ref={m3uInputRef}
+                type="file"
+                accept=".m3u,.m3u8"
+                onChange={handleImportM3u}
+                className="hidden"
+              />
+              <button
+                type="button"
+                onClick={() => m3uInputRef.current?.click()}
+                className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-[#1E293B] bg-[#0A0D14] px-3 text-xs font-medium text-[#CBD5E1] hover:border-[#06B6D4] hover:text-white whitespace-nowrap shrink-0"
+              >
+                <Upload size={13} />
+                Import .M3U / .M3U8
+              </button>
+            </div>
+          </div>
+
+          {playlistStatus && (
+            <p className="text-xs text-[#38BDF8]">{playlistStatus}</p>
+          )}
+
+          <div className="grid gap-6 lg:grid-cols-12">
+            <div className="space-y-2 lg:col-span-4">
+              {musicPlaylists.length === 0 ? (
+                <div className="rounded-xl border border-[#1E293B] bg-[#111622] p-6 text-center">
+                  <ListMusic size={24} className="mx-auto text-[#06B6D4]" />
+                  <p className="mt-2 text-sm font-semibold text-[#F1F5F9]">No playlists yet</p>
+                  <p className="mt-1 text-xs text-[#94A3B8]">
+                    Create a playlist above or import an existing `.m3u` / `.m3u8` file.
+                  </p>
+                </div>
+              ) : (
+                musicPlaylists.map((pl) => (
+                  <div
+                    key={pl.id}
+                    className={`flex items-center justify-between gap-2 rounded-xl border p-3.5 transition-colors ${
+                      activePlaylist?.id === pl.id
+                        ? 'border-[#06B6D4] bg-[#0B1824]'
+                        : 'border-[#1E293B] bg-[#111622] hover:border-[#334155]'
+                    }`}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => setSelectedPlaylistId(pl.id)}
+                      className="min-w-0 flex-1 text-left"
+                    >
+                      <p className="truncate font-display text-sm font-semibold text-[#F1F5F9]">
+                        {pl.name}
+                      </p>
+                      <p className="font-mono-data mt-0.5 text-[11px] text-[#94A3B8]">
+                        {pl.resolvedTracks.length} {pl.resolvedTracks.length === 1 ? 'track' : 'tracks'}
+                      </p>
+                    </button>
+                    {onDeletePlaylist && (
+                      <button
+                        type="button"
+                        onClick={() => onDeletePlaylist(pl.id)}
+                        aria-label={`Delete ${pl.name}`}
+                        className="rounded-lg p-1.5 text-[#94A3B8] hover:bg-red-950/50 hover:text-red-300"
+                      >
+                        <Trash2 size={14} />
+                      </button>
+                    )}
+                  </div>
+                ))
+              )}
+            </div>
+
+            <div className="lg:col-span-8">
+              {activePlaylist ? (
+                <div className="space-y-4 rounded-xl border border-[#1E293B] bg-[#111622] p-5">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div>
+                      <h2 className="font-display text-lg font-bold text-white">
+                        {activePlaylist.name}
+                      </h2>
+                      <p className="text-xs text-[#94A3B8]">
+                        {activePlaylist.resolvedTracks.length} tracks
+                        {activePlaylist.description ? ` · ${activePlaylist.description}` : ''}
+                      </p>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      {activePlaylist.resolvedTracks.length > 0 && (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              onPlayTrack(
+                                activePlaylist.resolvedTracks[0],
+                                activePlaylist.resolvedTracks
+                              )
+                            }
+                            className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-[#06B6D4] px-3 text-xs font-semibold text-[#07090F] hover:bg-[#22D3EE]"
+                          >
+                            <Play size={13} fill="currentColor" />
+                            Play
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const shuffled = [...activePlaylist.resolvedTracks].sort(
+                                () => Math.random() - 0.5
+                              );
+                              onPlayTrack(shuffled[0], shuffled);
+                            }}
+                            className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[#1E293B] bg-[#0A0D14] px-3 text-xs font-medium text-[#CBD5E1] hover:text-white"
+                          >
+                            <Shuffle size={13} />
+                            Shuffle
+                          </button>
+                        </>
+                      )}
+                      <a
+                        href={`/api/server/export/playlist.m3u?collectionId=${encodeURIComponent(activePlaylist.id)}`}
+                        download={`${activePlaylist.name.replace(/[^\w.-]+/g, '_')}.m3u`}
+                        className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[#1E293B] bg-[#0A0D14] px-3 text-xs font-medium text-[#CBD5E1] hover:text-white"
+                      >
+                        <Download size={13} />
+                        Export .M3U
+                      </a>
+                    </div>
+                  </div>
+
+                  {activePlaylist.resolvedTracks.length === 0 ? (
+                    <p className="py-10 text-center text-xs text-[#94A3B8]">
+                      Add tracks from Albums or Tracks using the + button on any song row.
+                    </p>
+                  ) : (
+                    <TrackTable
+                      tracks={activePlaylist.resolvedTracks}
+                      activeTrack={activeTrack}
+                      isPlaying={isPlaying}
+                      favoriteSet={favoriteSet}
+                      playlists={musicPlaylists}
+                      onToggleFavorite={onToggleFavorite}
+                      onAddToPlaylist={onAddToPlaylist}
+                      onPlayTrack={(t) => onPlayTrack(t, activePlaylist.resolvedTracks)}
+                      onTogglePlay={onTogglePlay}
+                      onOpenAlbum={openAlbumForTrack}
+                      onOpenArtist={onOpenArtist}
+                    />
+                  )}
+                </div>
+              ) : (
+                <div className="flex min-h-[200px] items-center justify-center rounded-xl border border-[#1E293B] bg-[#111622] p-8 text-xs text-[#94A3B8]">
+                  Create or import a playlist to manage your track order.
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
       ) : tab === 'suggestions' ? (
         /* Spotify-Style Suggestions Section */
         <div className="space-y-8">
@@ -871,6 +1239,10 @@ interface TrackTableProps {
   tracks: MediaItem[];
   activeTrack: MediaItem | null;
   isPlaying: boolean;
+  favoriteSet?: Set<string>;
+  playlists?: MediaCollection[];
+  onToggleFavorite?: (track: MediaItem) => void;
+  onAddToPlaylist?: (playlistId: string, itemId: string) => Promise<void>;
   onPlayTrack: (track: MediaItem) => void;
   onTogglePlay: () => void;
   onOpenAlbum?: (track: MediaItem) => void;
@@ -881,13 +1253,19 @@ const TrackTable: React.FC<TrackTableProps> = ({
   tracks,
   activeTrack,
   isPlaying,
+  favoriteSet,
+  playlists = [],
+  onToggleFavorite,
+  onAddToPlaylist,
   onPlayTrack,
   onTogglePlay,
   onOpenAlbum,
   onOpenArtist,
 }) => {
+  const [menuTrackId, setMenuTrackId] = useState<string | null>(null);
+
   return (
-    <div className="overflow-hidden rounded-xl border border-[#1E293B] bg-[#111622]/70">
+    <div className="overflow-visible rounded-xl border border-[#1E293B] bg-[#111622]/70">
       <table className="w-full text-left text-sm">
         <thead className="border-b border-[#1E293B] text-xs text-[#94A3B8]">
           <tr>
@@ -895,7 +1273,7 @@ const TrackTable: React.FC<TrackTableProps> = ({
             <th className="px-4 py-3 font-medium">Title</th>
             <th className="hidden px-4 py-3 font-medium md:table-cell">Artist</th>
             <th className="hidden px-4 py-3 font-medium lg:table-cell">Album</th>
-            <th className="px-4 py-3 text-right font-medium">Format / Size</th>
+            <th className="px-4 py-3 text-right font-medium">Format / Actions</th>
           </tr>
         </thead>
         <tbody className="divide-y divide-[#1E293B]/40">
@@ -903,6 +1281,7 @@ const TrackTable: React.FC<TrackTableProps> = ({
             const hasMultipleDiscs = new Set(tracks.map((t) => t.discNumber || 1)).size > 1;
             return tracks.map((track, idx) => {
               const isCurrent = activeTrack?.id === track.id;
+              const isFav = Boolean(favoriteSet?.has(track.id));
               const displayTrackNo =
                 typeof track.trackNumber === 'number' && track.trackNumber > 0
                   ? hasMultipleDiscs
@@ -931,71 +1310,131 @@ const TrackTable: React.FC<TrackTableProps> = ({
                       </>
                     )}
                   </td>
-                <td className="px-4 py-3">
-                  <div className="flex items-center gap-3">
-                    <button
-                      type="button"
-                      title="Open Album Page"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        onOpenAlbum?.(track);
-                      }}
-                      className="shrink-0 rounded-md ring-0 transition-transform hover:scale-105"
-                    >
-                      <MediaArtwork
-                        src={track.artworkUrl}
-                        alt={track.title}
-                        kind="music"
-                        className="h-10 w-10 shrink-0 rounded-md"
-                        iconSize={15}
-                      />
-                    </button>
-                    <span
-                      className={`truncate font-medium ${
-                        isCurrent ? 'text-[#06B6D4]' : 'text-[#F1F5F9]'
-                      }`}
-                    >
-                      {track.title}
-                    </span>
-                  </div>
-                </td>
-                <td className="hidden px-4 py-3 text-xs text-[#94A3B8] md:table-cell">
-                  {onOpenArtist && track.artist ? (
-                    <button
-                      type="button"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        onOpenArtist(track.artist!);
-                      }}
-                      className="hover:text-[#06B6D4] hover:underline"
-                    >
-                      {track.artist}
-                    </button>
-                  ) : (
-                    track.artist || 'Unknown Artist'
-                  )}
-                </td>
-                <td className="hidden px-4 py-3 text-xs text-[#94A3B8] lg:table-cell">
-                  {onOpenAlbum ? (
-                    <button
-                      type="button"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        onOpenAlbum(track);
-                      }}
-                      className="hover:text-[#06B6D4] hover:underline"
-                    >
-                      {track.album || 'Single'}
-                    </button>
-                  ) : (
-                    track.album || 'Single'
-                  )}
-                </td>
-                <td className="font-mono-data px-4 py-3 text-right text-xs text-[#94A3B8]">
-                  {track.durationSec ? `${formatDuration(track.durationSec)} · ` : ''}
-                  {track.extension.replace('.', '').toUpperCase()} · {formatBytes(track.sizeBytes)}
-                </td>
-              </tr>
+                  <td className="px-4 py-3">
+                    <div className="flex items-center gap-3">
+                      <button
+                        type="button"
+                        title="Open Album Page"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onOpenAlbum?.(track);
+                        }}
+                        className="shrink-0 rounded-md ring-0 transition-transform hover:scale-105"
+                      >
+                        <MediaArtwork
+                          src={track.artworkUrl}
+                          alt={track.title}
+                          kind="music"
+                          className="h-10 w-10 shrink-0 rounded-md"
+                          iconSize={15}
+                        />
+                      </button>
+                      <span
+                        className={`truncate font-medium ${
+                          isCurrent ? 'text-[#06B6D4]' : 'text-[#F1F5F9]'
+                        }`}
+                      >
+                        {track.title}
+                      </span>
+                    </div>
+                  </td>
+                  <td className="hidden px-4 py-3 text-xs text-[#94A3B8] md:table-cell">
+                    {onOpenArtist && track.artist ? (
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onOpenArtist(track.artist!);
+                        }}
+                        className="hover:text-[#06B6D4] hover:underline"
+                      >
+                        {track.artist}
+                      </button>
+                    ) : (
+                      track.artist || 'Unknown Artist'
+                    )}
+                  </td>
+                  <td className="hidden px-4 py-3 text-xs text-[#94A3B8] lg:table-cell">
+                    {onOpenAlbum ? (
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onOpenAlbum(track);
+                        }}
+                        className="hover:text-[#06B6D4] hover:underline"
+                      >
+                        {track.album || 'Single'}
+                      </button>
+                    ) : (
+                      track.album || 'Single'
+                    )}
+                  </td>
+                  <td className="px-4 py-3 text-right">
+                    <div className="flex items-center justify-end gap-2">
+                      <span className="font-mono-data hidden sm:inline text-xs text-[#94A3B8]">
+                        {track.durationSec ? `${formatDuration(track.durationSec)} · ` : ''}
+                        {track.extension.replace('.', '').toUpperCase()} · {formatBytes(track.sizeBytes)}
+                      </span>
+                      {onToggleFavorite && (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onToggleFavorite(track);
+                          }}
+                          aria-label={isFav ? `Unfavorite ${track.title}` : `Favorite ${track.title}`}
+                          className={`rounded-md p-1.5 transition-colors ${
+                            isFav
+                              ? 'text-[#EC4899]'
+                              : 'text-[#64748B] hover:text-white'
+                          }`}
+                        >
+                          <Heart size={14} fill={isFav ? 'currentColor' : 'none'} />
+                        </button>
+                      )}
+                      {onAddToPlaylist && playlists.length > 0 && (
+                        <div className="relative">
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setMenuTrackId((prev) => (prev === track.id ? null : track.id));
+                            }}
+                            aria-label={`Add ${track.title} to playlist`}
+                            className="rounded-md p-1.5 text-[#64748B] hover:text-[#06B6D4]"
+                          >
+                            <Plus size={14} />
+                          </button>
+                          {menuTrackId === track.id && (
+                            <div
+                              onClick={(e) => e.stopPropagation()}
+                              className="absolute right-0 top-8 z-30 w-48 rounded-xl border border-[#1E293B] bg-[#0B0F18] p-1.5 text-left shadow-2xl"
+                            >
+                              {playlists.map((pl) => {
+                                const already = pl.itemIds.includes(track.id);
+                                return (
+                                  <button
+                                    key={pl.id}
+                                    type="button"
+                                    onClick={() => {
+                                      void onAddToPlaylist(pl.id, track.id);
+                                      setMenuTrackId(null);
+                                    }}
+                                    className="flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-xs text-[#F1F5F9] hover:bg-[#161D2D]"
+                                  >
+                                    <span className="truncate">{pl.name}</span>
+                                    {already && <Check size={12} className="shrink-0 text-emerald-400" />}
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  </td>
+                </tr>
               );
             });
           })()}

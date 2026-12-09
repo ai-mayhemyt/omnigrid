@@ -1,5 +1,6 @@
 import { spawn } from 'child_process';
 import crypto from 'crypto';
+import dgram from 'dgram';
 import type express from 'express';
 import type { Request, Response } from 'express';
 import fs from 'fs';
@@ -145,6 +146,27 @@ interface StoredPodcastFeed {
   updatedAt: number;
 }
 
+interface StoredIntroMarker {
+  startSec: number;
+  endSec: number;
+  updatedAt: number;
+}
+
+interface StoredYouTubeChannelPref {
+  channelId: string;
+  handle: string;
+  title: string;
+  url: string;
+  avatarUrl?: string;
+  bannerUrl?: string;
+  subscriberText?: string;
+  description?: string;
+  isFavorite?: boolean;
+  isFollowing?: boolean;
+  autoGrab?: boolean;
+  updatedAt?: string;
+}
+
 interface ExtraStateFile {
   profiles: StoredProfile[];
   profileStates: Record<string, StoredProfileState>;
@@ -152,6 +174,9 @@ interface ExtraStateFile {
   collections: StoredCollection[];
   podcasts: StoredPodcastFeed[];
   dvrRecordings: StoredDvrRecording[];
+  introMarkers: Record<string, StoredIntroMarker>;
+  youtubeChannels: StoredYouTubeChannelPref[];
+  autoGrabSeenIds: Record<string, number>;
 }
 
 function isPrivateOrBlockedHost(hostname: string, allowLanStreams = false): boolean {
@@ -443,6 +468,9 @@ export function registerOmniGridFeatureRoutes(ctx: FeatureRoutesContext) {
       collections: [],
       podcasts: [],
       dvrRecordings: [],
+      introMarkers: {},
+      youtubeChannels: [],
+      autoGrabSeenIds: {},
     };
     try {
       const target = fs.existsSync(EXTRA_STATE_PATH)
@@ -479,6 +507,13 @@ export function registerOmniGridFeatureRoutes(ctx: FeatureRoutesContext) {
         collections: Array.isArray(parsed.collections) ? parsed.collections : [],
         podcasts: Array.isArray(parsed.podcasts) ? parsed.podcasts : [],
         dvrRecordings: Array.isArray(parsed.dvrRecordings) ? parsed.dvrRecordings : [],
+        introMarkers:
+          parsed.introMarkers && typeof parsed.introMarkers === 'object' ? parsed.introMarkers : {},
+        youtubeChannels: Array.isArray(parsed.youtubeChannels) ? parsed.youtubeChannels : [],
+        autoGrabSeenIds:
+          parsed.autoGrabSeenIds && typeof parsed.autoGrabSeenIds === 'object'
+            ? parsed.autoGrabSeenIds
+            : {},
       };
     } catch {
       return fallback;
@@ -667,14 +702,78 @@ export function registerOmniGridFeatureRoutes(ctx: FeatureRoutesContext) {
         }
       }
       knownFileIds = currentIds;
-      const summary = `Scanned ${currentIds.size} files${newFilesCount > 0 ? `, ${newFilesCount} new` : ''}${movedShorts > 0 ? `, moved ${movedShorts} Shorts` : ''}.`;
+
+      // Auto-Grab check for followed YouTube channels with autoGrab enabled
+      let autoGrabbedCount = 0;
+      const autoGrabChannels = (extraState.youtubeChannels || []).filter(
+        (ch) => ch.autoGrab && /^UC[A-Za-z0-9_-]{10,}$/.test(ch.channelId || '')
+      );
+      if (autoGrabChannels.length > 0 && config.bridgeUrl && ctx.isValidHttpUrl(config.bridgeUrl)) {
+        const bridgeBase = String(config.bridgeUrl).replace(/\/+$/, '');
+        const cutoffMs = Date.now() - 72 * 3600 * 1000;
+        for (const ch of autoGrabChannels.slice(0, 12)) {
+          try {
+            const rssRes = await fetch(
+              `https://www.youtube.com/feeds/videos.xml?channel_id=${encodeURIComponent(ch.channelId)}`,
+              { headers: { 'User-Agent': 'OmniGrid/3.0' }, signal: AbortSignal.timeout(5000) }
+            );
+            if (!rssRes.ok) continue;
+            const xml = await rssRes.text();
+            let channelQueued = 0;
+            for (const m of xml.matchAll(/<entry>([\s\S]*?)<\/entry>/g)) {
+              if (channelQueued >= 2) break;
+              const entry = m[1];
+              const videoId = entry.match(/<yt:videoId>([^<]+)<\/yt:videoId>/)?.[1]?.trim() || '';
+              if (!videoId || extraState.autoGrabSeenIds[videoId]) continue;
+              const pubStr = entry.match(/<published>([^<]+)<\/published>/)?.[1]?.trim() || '';
+              const pubMs = Date.parse(pubStr);
+              if (Number.isFinite(pubMs) && pubMs < cutoffMs) continue;
+              const vidTitle = decodeXmlEntities(entry.match(/<title>([^<]*)<\/title>/)?.[1] || '');
+              const isShort = entry.includes('/shorts/') || /#shorts?\b/i.test(vidTitle);
+              const videoUrl = isShort
+                ? `https://www.youtube.com/shorts/${videoId}`
+                : `https://www.youtube.com/watch?v=${videoId}`;
+              const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+              if (config.bridgeToken) headers.Authorization = `Bearer ${config.bridgeToken}`;
+              const grabRes = await fetch(`${bridgeBase}/api/omnigrid/grab`, {
+                method: 'POST',
+                headers,
+                signal: AbortSignal.timeout(6000),
+                body: JSON.stringify({
+                  url: videoUrl,
+                  mode: 'video',
+                  target_library: isShort ? 'gallery' : 'youtube',
+                  options: {
+                    embed_subtitles: true,
+                    sponsorblock: true,
+                    playlist_mode: 'single',
+                    target_library: isShort ? 'gallery' : 'youtube',
+                    destination: isShort ? 'gallery' : 'youtube',
+                    is_short: isShort,
+                  },
+                }),
+              });
+              if (grabRes.ok) {
+                extraState.autoGrabSeenIds[videoId] = Date.now();
+                autoGrabbedCount++;
+                channelQueued++;
+              }
+            }
+          } catch {
+            // Skip unreachable channel feed cleanly
+          }
+        }
+      }
+
+      const summary = `Scanned ${currentIds.size} files${newFilesCount > 0 ? `, ${newFilesCount} new` : ''}${movedShorts > 0 ? `, moved ${movedShorts} Shorts` : ''}${autoGrabbedCount > 0 ? `, auto-grabbed ${autoGrabbedCount} videos` : ''}.`;
       extraState.autoWatch.lastRunAt = Date.now();
       extraState.autoWatch.lastSummary = summary;
       saveExtraState();
-      if (newFilesCount > 0 || movedShorts > 0) {
+      if (newFilesCount > 0 || movedShorts > 0 || autoGrabbedCount > 0) {
         broadcastGlobalEvent('library:updated', {
           newFilesCount,
           movedShorts,
+          autoGrabbedCount,
           summary,
           ts: Date.now(),
         });
@@ -1814,6 +1913,326 @@ export function registerOmniGridFeatureRoutes(ctx: FeatureRoutesContext) {
       res.json({ results });
     } catch (err) {
       res.status(502).json({ error: err instanceof Error ? err.message : 'AniList request failed.' });
+    }
+  });
+
+  // ============================================================================
+  // 14. SERVER-SYNCED TV SKIP INTRO MARKERS
+  // ============================================================================
+  app.get('/api/server/intro-markers', (_req: Request, res: Response) => {
+    res.json({ markers: extraState.introMarkers || {} });
+  });
+
+  app.put('/api/server/intro-markers', (req: Request, res: Response) => {
+    const body = (req.body || {}) as {
+      seriesKey?: string;
+      startSec?: number;
+      endSec?: number;
+    };
+    const key = String(body.seriesKey || '').trim().toLowerCase().slice(0, 160);
+    const startSec = Number(body.startSec ?? 0);
+    const endSec = Number(body.endSec ?? 0);
+    if (!key || !Number.isFinite(startSec) || !Number.isFinite(endSec) || endSec <= startSec + 2) {
+      res.status(400).json({ error: 'Valid seriesKey, startSec, and endSec are required.' });
+      return;
+    }
+    extraState.introMarkers = extraState.introMarkers || {};
+    extraState.introMarkers[key] = {
+      startSec: Math.max(0, Math.round(startSec)),
+      endSec: Math.round(endSec),
+      updatedAt: Date.now(),
+    };
+    saveExtraState();
+    res.json({ ok: true, markers: extraState.introMarkers });
+  });
+
+  app.delete('/api/server/intro-markers/:key', (req: Request, res: Response) => {
+    const key = decodeURIComponent(String(req.params.key || '')).trim().toLowerCase();
+    if (extraState.introMarkers && key in extraState.introMarkers) {
+      delete extraState.introMarkers[key];
+      saveExtraState();
+    }
+    res.json({ ok: true, markers: extraState.introMarkers || {} });
+  });
+
+  // ============================================================================
+  // 15. FOLLOWED / FAVORITE / AUTO-GRAB YOUTUBE CHANNELS PREFERENCES
+  // ============================================================================
+  app.get('/api/youtube/channels', (_req: Request, res: Response) => {
+    res.json({ channels: extraState.youtubeChannels || [] });
+  });
+
+  app.put('/api/youtube/channels', (req: Request, res: Response) => {
+    const list = Array.isArray((req.body as { channels?: unknown[] })?.channels)
+      ? (req.body as { channels: StoredYouTubeChannelPref[] }).channels
+      : null;
+    if (!list) {
+      res.status(400).json({ error: 'channels array is required.' });
+      return;
+    }
+    extraState.youtubeChannels = list
+      .filter((c) => c && typeof c.channelId === 'string' && c.channelId.trim().length > 0)
+      .slice(0, 200)
+      .map((c) => ({
+        channelId: String(c.channelId).trim(),
+        handle: String(c.handle || '').trim(),
+        title: String(c.title || 'YouTube Channel').trim().slice(0, 120),
+        url: String(c.url || '').trim(),
+        avatarUrl: c.avatarUrl ? String(c.avatarUrl).trim() : undefined,
+        bannerUrl: c.bannerUrl ? String(c.bannerUrl).trim() : undefined,
+        subscriberText: c.subscriberText ? String(c.subscriberText).trim() : undefined,
+        description: c.description ? String(c.description).slice(0, 400) : undefined,
+        isFavorite: Boolean(c.isFavorite),
+        isFollowing: c.isFollowing !== false,
+        autoGrab: Boolean(c.autoGrab),
+        updatedAt: c.updatedAt || new Date().toISOString(),
+      }));
+    saveExtraState();
+    res.json({ ok: true, channels: extraState.youtubeChannels });
+  });
+
+  // ============================================================================
+  // 16. LAN UPNP / DLNA SMART TV DISCOVERY & SOAP CASTING
+  // ============================================================================
+  interface DiscoveredCastDevice {
+    id: string;
+    name: string;
+    manufacturer?: string;
+    modelName?: string;
+    host: string;
+    controlUrl: string;
+    lastSeenAt: number;
+  }
+
+  const discoveredCastDevices = new Map<string, DiscoveredCastDevice>();
+
+  function isSafeLanTargetHost(hostname: string): boolean {
+    const host = hostname.trim().toLowerCase().replace(/^\[|\]$/g, '');
+    if (!host || host.startsWith('169.254.') || host === '127.0.0.1' || host === 'localhost') {
+      return false;
+    }
+    if (host.endsWith('.local')) return true;
+    const ipVer = net.isIP(host);
+    if (ipVer !== 4) return false;
+    const p = host.split('.').map(Number);
+    if (p[0] === 10) return true;
+    if (p[0] === 192 && p[1] === 168) return true;
+    if (p[0] === 172 && p[1] >= 16 && p[1] <= 31) return true;
+    if (p[0] === 100 && p[1] >= 64 && p[1] <= 127) return true;
+    return false;
+  }
+
+  function escapeXml(raw: string): string {
+    return raw
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&apos;');
+  }
+
+  function pickLanIpForTarget(targetHost: string): string {
+    const ifaces = os.networkInterfaces();
+    const candidates: string[] = [];
+    for (const entries of Object.values(ifaces)) {
+      for (const entry of entries || []) {
+        if (entry.family === 'IPv4' && !entry.internal && !entry.address.startsWith('169.254.')) {
+          candidates.push(entry.address);
+        }
+      }
+    }
+    const prefix3 = targetHost.split('.').slice(0, 3).join('.');
+    const prefix2 = targetHost.split('.').slice(0, 2).join('.');
+    return (
+      candidates.find((ip) => ip.startsWith(`${prefix3}.`)) ||
+      candidates.find((ip) => ip.startsWith(`${prefix2}.`)) ||
+      candidates[0] ||
+      '127.0.0.1'
+    );
+  }
+
+  async function discoverSsdpRenderers(): Promise<DiscoveredCastDevice[]> {
+    const locations = new Set<string>();
+    await new Promise<void>((resolve) => {
+      let closed = false;
+      const socket = dgram.createSocket({ type: 'udp4', reuseAddr: true });
+      const finish = () => {
+        if (closed) return;
+        closed = true;
+        try {
+          socket.close();
+        } catch {
+          // Ignore close errors
+        }
+        resolve();
+      };
+
+      const msg = Buffer.from(
+        [
+          'M-SEARCH * HTTP/1.1',
+          'HOST: 239.255.255.250:1900',
+          'MAN: "ssdp:discover"',
+          'MX: 1',
+          'ST: urn:schemas-upnp-org:device:MediaRenderer:1',
+          '',
+          '',
+        ].join('\r\n')
+      );
+
+      socket.on('message', (buf) => {
+        const text = buf.toString('utf8');
+        const locMatch = text.match(/^LOCATION:\s*(.+)$/im);
+        if (locMatch?.[1]) {
+          try {
+            const parsed = new URL(locMatch[1].trim());
+            if (parsed.protocol === 'http:' && isSafeLanTargetHost(parsed.hostname)) {
+              locations.add(parsed.toString());
+            }
+          } catch {
+            // Ignore invalid SSDP location
+          }
+        }
+      });
+
+      socket.on('error', finish);
+      socket.bind(0, () => {
+        try {
+          socket.setBroadcast(true);
+          socket.send(msg, 0, msg.length, 1900, '239.255.255.250');
+        } catch {
+          finish();
+        }
+      });
+      setTimeout(finish, 1500);
+    });
+
+    const found: DiscoveredCastDevice[] = [];
+    await Promise.all(
+      Array.from(locations).slice(0, 12).map(async (locUrl) => {
+        try {
+          const parsedLoc = new URL(locUrl);
+          if (!isSafeLanTargetHost(parsedLoc.hostname)) return;
+          const descRes = await fetch(locUrl, { signal: AbortSignal.timeout(2200) });
+          if (!descRes.ok) return;
+          const xml = await descRes.text();
+          const avMatch = xml.match(
+            /<service\b[\s\S]*?<serviceType>[^<]*AVTransport:1<\/serviceType>[\s\S]*?<\/service>/i
+          );
+          if (!avMatch) return;
+          const controlPath = extractXmlTag(avMatch[0], 'controlURL');
+          if (!controlPath) return;
+          const resolvedControl = new URL(controlPath, parsedLoc.origin);
+          if (resolvedControl.protocol !== 'http:' || !isSafeLanTargetHost(resolvedControl.hostname)) {
+            return;
+          }
+          const friendlyName =
+            extractXmlTag(xml, 'friendlyName') || `Smart TV (${parsedLoc.hostname})`;
+          const manufacturer = extractXmlTag(xml, 'manufacturer') || undefined;
+          const modelName = extractXmlTag(xml, 'modelName') || undefined;
+          const id = `cast_${crypto.createHash('sha1').update(locUrl).digest('hex').slice(0, 12)}`;
+          const dev: DiscoveredCastDevice = {
+            id,
+            name: friendlyName,
+            manufacturer,
+            modelName,
+            host: parsedLoc.hostname,
+            controlUrl: resolvedControl.toString(),
+            lastSeenAt: Date.now(),
+          };
+          discoveredCastDevices.set(id, dev);
+          found.push(dev);
+        } catch {
+          // Ignore non-responsive renderer
+        }
+      })
+    );
+
+    const cutoff = Date.now() - 10 * 60 * 1000;
+    for (const [k, d] of discoveredCastDevices.entries()) {
+      if (d.lastSeenAt < cutoff) discoveredCastDevices.delete(k);
+    }
+
+    return Array.from(discoveredCastDevices.values()).sort((a, b) => a.name.localeCompare(b.name));
+  }
+
+  app.get('/api/server/cast/devices', async (_req: Request, res: Response) => {
+    try {
+      const devices = await discoverSsdpRenderers();
+      res.json({
+        devices: devices.map((d) => ({
+          id: d.id,
+          name: d.name,
+          manufacturer: d.manufacturer,
+          modelName: d.modelName,
+          host: d.host,
+        })),
+      });
+    } catch {
+      res.json({ devices: [] });
+    }
+  });
+
+  app.post('/api/server/cast/play', async (req: Request, res: Response) => {
+    await ensureServerIndexPopulated();
+    const body = (req.body || {}) as { deviceId?: string; mediaId?: string; title?: string };
+    const deviceId = String(body.deviceId || '').trim();
+    const mediaId = String(body.mediaId || '').trim();
+    const device = discoveredCastDevices.get(deviceId);
+    if (!device || !isSafeLanTargetHost(device.host)) {
+      res.status(404).json({ error: 'Selected TV/DLNA receiver was not found on your LAN. Scan again.' });
+      return;
+    }
+    const entry = serverFileIndex.get(mediaId);
+    if (!entry || !fs.existsSync(entry.filePath)) {
+      res.status(404).json({ error: 'Media item not found on server.' });
+      return;
+    }
+
+    const lanIp = pickLanIpForTarget(device.host);
+    const port = req.socket.localPort || Number(process.env.PORT) || 3000;
+    const ext = entry.extension.toLowerCase();
+    const needsMp4Transcode = ext === '.mkv' || ext === '.avi' || ext === '.wmv' || ext === '.flv';
+    const streamUrl = needsMp4Transcode
+      ? `http://${lanIp}:${port}/api/server/transcode?id=${encodeURIComponent(mediaId)}&quality=720p`
+      : `http://${lanIp}:${port}/api/server/stream?id=${encodeURIComponent(mediaId)}`;
+    const mediaTitle = String(body.title || entry.title || 'OmniGrid Stream').slice(0, 120);
+    const protocolInfo = needsMp4Transcode || ext === '.mp4' ? 'http-get:*:video/mp4:*' : 'http-get:*:video/*:*';
+
+    const didl = `<DIDL-Lite xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/"><item id="${escapeXml(mediaId)}" parentID="0" restricted="1"><dc:title>${escapeXml(mediaTitle)}</dc:title><upnp:class>object.item.videoItem</upnp:class><res protocolInfo="${protocolInfo}">${escapeXml(streamUrl)}</res></item></DIDL-Lite>`;
+
+    const setUriEnvelope = `<?xml version="1.0" encoding="utf-8"?><s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/"><s:Body><u:SetAVTransportURI xmlns:u="urn:schemas-upnp-org:service:AVTransport:1"><InstanceID>0</InstanceID><CurrentURI>${escapeXml(streamUrl)}</CurrentURI><CurrentURIMetaData>${escapeXml(didl)}</CurrentURIMetaData></u:SetAVTransportURI></s:Body></s:Envelope>`;
+    const playEnvelope = `<?xml version="1.0" encoding="utf-8"?><s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/"><s:Body><u:Play xmlns:u="urn:schemas-upnp-org:service:AVTransport:1"><InstanceID>0</InstanceID><Speed>1</Speed></u:Play></s:Body></s:Envelope>`;
+
+    try {
+      const setRes = await fetch(device.controlUrl, {
+        method: 'POST',
+        signal: AbortSignal.timeout(5000),
+        headers: {
+          'Content-Type': 'text/xml; charset="utf-8"',
+          SOAPACTION: '"urn:schemas-upnp-org:service:AVTransport:1#SetAVTransportURI"',
+        },
+        body: setUriEnvelope,
+      });
+      if (!setRes.ok) {
+        res.status(502).json({ error: `${device.name} rejected stream URI (${setRes.status}).` });
+        return;
+      }
+
+      await fetch(device.controlUrl, {
+        method: 'POST',
+        signal: AbortSignal.timeout(4000),
+        headers: {
+          'Content-Type': 'text/xml; charset="utf-8"',
+          SOAPACTION: '"urn:schemas-upnp-org:service:AVTransport:1#Play"',
+        },
+        body: playEnvelope,
+      });
+
+      res.json({ ok: true, deviceName: device.name, streamUrl });
+    } catch (err) {
+      res.status(502).json({
+        error: err instanceof Error ? err.message : `Unable to reach ${device.name} on LAN.`,
+      });
     }
   });
 }

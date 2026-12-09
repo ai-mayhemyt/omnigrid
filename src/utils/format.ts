@@ -857,5 +857,101 @@ export function extractShortsCreatorInfo(item: MediaItem): ShortsCreatorInfo {
   };
 }
 
+export interface MovieBoxsetGroup {
+  key: string;
+  name: string;
+  artworkUrl?: string;
+  backdropUrl?: string;
+  items: MediaItem[];
+}
+
+function deriveFranchiseBaseTitle(rawTitle: string): string {
+  const clean = rawTitle
+    .replace(/\(\s*(?:19|20)\d{2}\s*\)/g, '')
+    .replace(/:\s*(?:Part|Vol\.?|Volume|Chapter)\s*(?:\d+|[IVXLCM]+)\b.*$/i, '')
+    .replace(/:\s+.*$/, '')
+    .replace(/\s+(?:Part|Vol\.?|Volume|Chapter)\s*(?:\d+|[IVXLCM]+)\b.*$/i, '')
+    .replace(/\s+(?:[2-9]|1[0-9]|II|III|IV|V|VI|VII|VIII|IX|X)$/i, '')
+    .replace(/[\s\-–]+$/g, '')
+    .trim();
+  return clean;
+}
+
+export function groupMoviesByBoxset(items: MediaItem[]): MovieBoxsetGroup[] {
+  const explicitMap = new Map<string, MovieBoxsetGroup>();
+  const ungrouped: MediaItem[] = [];
+
+  for (const item of items) {
+    if (item.kind !== 'cinema' || isTvEpisode(item) || isYouTubeItem(item)) continue;
+    const col = item.collectionName?.trim();
+    if (col) {
+      const key = `tmdb::${col.toLowerCase()}`;
+      const existing = explicitMap.get(key);
+      if (existing) {
+        existing.items.push(item);
+        if (!existing.artworkUrl && item.artworkUrl) existing.artworkUrl = item.artworkUrl;
+        if (!existing.backdropUrl && (item.backdropUrl || item.thumbUrl)) {
+          existing.backdropUrl = item.backdropUrl || item.thumbUrl;
+        }
+      } else {
+        explicitMap.set(key, {
+          key,
+          name: col,
+          artworkUrl: item.artworkUrl,
+          backdropUrl: item.backdropUrl || item.thumbUrl,
+          items: [item],
+        });
+      }
+    } else {
+      ungrouped.push(item);
+    }
+  }
+
+  // Fallback franchise grouping by sequel/colon title prefix when >= 2 films match
+  const seqBuckets = new Map<string, { label: string; items: MediaItem[] }>();
+  for (const item of ungrouped) {
+    const clean = getCleanMediaTitle(item);
+    const base = deriveFranchiseBaseTitle(clean);
+    if (base.length < 4) continue;
+    const key = base.toLowerCase();
+    const bucket = seqBuckets.get(key) || { label: base, items: [] };
+    bucket.items.push(item);
+    seqBuckets.set(key, bucket);
+  }
+
+  const results: MovieBoxsetGroup[] = [];
+  for (const group of explicitMap.values()) {
+    if (group.items.length >= 2) {
+      group.items.sort((a, b) => {
+        const ya = Number(a.year) || 9999;
+        const yb = Number(b.year) || 9999;
+        if (ya !== yb) return ya - yb;
+        return getCleanMediaTitle(a).localeCompare(getCleanMediaTitle(b), undefined, { numeric: true });
+      });
+      results.push(group);
+    }
+  }
+
+  for (const [key, bucket] of seqBuckets.entries()) {
+    if (bucket.items.length < 2) continue;
+    const sorted = [...bucket.items].sort((a, b) => {
+      const ya = Number(a.year) || 9999;
+      const yb = Number(b.year) || 9999;
+      if (ya !== yb) return ya - yb;
+      return getCleanMediaTitle(a).localeCompare(getCleanMediaTitle(b), undefined, { numeric: true });
+    });
+    results.push({
+      key: `seq::${key}`,
+      name: `${bucket.label} Collection`,
+      artworkUrl: sorted[0]?.artworkUrl,
+      backdropUrl: sorted[0]?.backdropUrl || sorted[0]?.thumbUrl,
+      items: sorted,
+    });
+  }
+
+  return results.sort((a, b) => b.items.length - a.items.length || a.name.localeCompare(b.name));
+}
+
+
 
 

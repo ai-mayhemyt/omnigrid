@@ -32,6 +32,7 @@ import {
   TranscodingConfig,
   UserProfile,
   WatchPartyRoom,
+  YouTubeChannel,
 } from '../types/omnigrid';
 
 export const DEFAULT_BRIDGE_SETTINGS: BridgeSettings = {
@@ -1269,3 +1270,42 @@ export async function fetchShortsCreatorFeed(
   }
   return data;
 }
+
+export async function fetchServerYouTubeChannels(): Promise<YouTubeChannel[]> {
+  try {
+    const res = await fetch('/api/youtube/channels');
+    if (!res.ok) return [];
+    const data = (await res.json()) as { channels?: YouTubeChannel[] };
+    return Array.isArray(data.channels) ? data.channels : [];
+  } catch {
+    return [];
+  }
+}
+
+export async function syncServerYouTubeChannels(channels: YouTubeChannel[]): Promise<void> {
+  try {
+    await fetch('/api/youtube/channels', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        channels: channels.map((c) => ({
+          channelId: c.channelId,
+          handle: c.handle,
+          title: c.title,
+          url: c.url,
+          avatarUrl: c.avatarUrl,
+          bannerUrl: c.bannerUrl,
+          subscriberText: c.subscriberText,
+          description: c.description,
+          isFavorite: Boolean(c.isFavorite),
+          isFollowing: c.isFollowing !== false,
+          autoGrab: Boolean(c.autoGrab),
+          updatedAt: c.updatedAt,
+        })),
+      }),
+    });
+  } catch {
+    // Offline fallback stays in localStorage
+  }
+}
+
