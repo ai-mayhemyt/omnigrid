@@ -3,25 +3,72 @@ import {
   Check,
   CheckCircle2,
   Copy,
+  DownloadCloud,
   ExternalLink,
   GitBranch,
   PackageCheck,
   RefreshCw,
   Rocket,
+  RotateCw,
   Sparkles,
   Terminal,
+  XCircle,
 } from 'lucide-react';
 import { UpdateChannel, UpdateCheckReport } from '../types/omnigrid';
-import { checkForUpdates, saveUpdateChannelConfig } from '../services/bridge-mega';
+import {
+  applyServerUpdate,
+  checkForUpdates,
+  saveUpdateChannelConfig,
+  UpdateApplyResult,
+} from '../services/bridge-mega';
 
 export const UpdateAndInstallCard: React.FC = () => {
   const [report, setReport] = useState<UpdateCheckReport | null>(null);
   const [repoInput, setRepoInput] = useState('ai-mayhemyt/omnigrid');
   const [channel, setChannel] = useState<UpdateChannel>('release');
   const [checking, setChecking] = useState(false);
+  const [applying, setApplying] = useState(false);
+  const [applyResult, setApplyResult] = useState<UpdateApplyResult | null>(null);
+  const [refreshingPwa, setRefreshingPwa] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [installTab, setInstallTab] = useState<'linux' | 'windows' | 'upgrade' | 'pwa'>('linux');
   const [copiedId, setCopiedId] = useState<string | null>(null);
+
+  const handleApplyServerUpdate = async () => {
+    setApplying(true);
+    setErrorMsg(null);
+    setApplyResult(null);
+    try {
+      const res = await applyServerUpdate(channel, repoInput.trim() || undefined);
+      setApplyResult(res);
+      if (res.ok) {
+        void runCheck(repoInput.trim() || undefined);
+      }
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Unable to run server update.');
+    } finally {
+      setApplying(false);
+    }
+  };
+
+  const handleRefreshPwaApp = async () => {
+    setRefreshingPwa(true);
+    try {
+      if ('serviceWorker' in navigator) {
+        const regs = await navigator.serviceWorker.getRegistrations();
+        await Promise.all(regs.map((r) => r.update().catch(() => {})));
+        await Promise.all(regs.map((r) => r.unregister().catch(() => {})));
+      }
+      if ('caches' in window) {
+        const keys = await caches.keys();
+        await Promise.all(keys.map((k) => caches.delete(k).catch(() => {})));
+      }
+    } catch {
+      // Ignore cache API restrictions
+    } finally {
+      window.location.reload();
+    }
+  };
 
   const runCheck = async (overrideRepo?: string) => {
     setChecking(true);
@@ -137,15 +184,40 @@ export const UpdateAndInstallCard: React.FC = () => {
           </div>
         </div>
 
-        <button
-          type="button"
-          disabled={checking}
-          onClick={() => void runCheck(repoInput.trim() || undefined)}
-          className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-[#2563EB] px-4 text-xs font-semibold text-white hover:bg-[#1D4ED8] disabled:opacity-50"
-        >
-          <RefreshCw size={13} className={checking ? 'animate-spin' : ''} />
-          {checking ? 'Checking...' : 'Check for Updates'}
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            disabled={refreshingPwa}
+            onClick={() => void handleRefreshPwaApp()}
+            title="Clear cached service worker assets and load newest UI"
+            className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-[#1E293B] bg-[#0A0D14] px-3 text-xs font-medium text-[#CBD5E1] hover:border-[#06B6D4] hover:text-white disabled:opacity-50"
+          >
+            <RotateCw size={13} className={refreshingPwa ? 'animate-spin' : ''} />
+            {refreshingPwa ? 'Refreshing App...' : 'Refresh PWA App'}
+          </button>
+
+          <button
+            type="button"
+            disabled={applying}
+            onClick={() => void handleApplyServerUpdate()}
+            className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-[#06B6D4] px-3.5 text-xs font-semibold text-[#07090F] hover:bg-[#22D3EE] disabled:opacity-50"
+          >
+            <DownloadCloud size={13} className={applying ? 'animate-pulse' : ''} />
+            {applying
+              ? 'Updating Server...'
+              : `1-Click Update (${channel === 'nightly' ? 'Nightly' : 'Release'})`}
+          </button>
+
+          <button
+            type="button"
+            disabled={checking}
+            onClick={() => void runCheck(repoInput.trim() || undefined)}
+            className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-[#2563EB] px-4 text-xs font-semibold text-white hover:bg-[#1D4ED8] disabled:opacity-50"
+          >
+            <RefreshCw size={13} className={checking ? 'animate-spin' : ''} />
+            {checking ? 'Checking...' : 'Check for Updates'}
+          </button>
+        </div>
       </div>
 
       {/* Repo & Channel Bar */}
@@ -315,6 +387,48 @@ export const UpdateAndInstallCard: React.FC = () => {
         <p className="rounded-lg border border-amber-500/30 bg-amber-950/20 px-3 py-2 text-xs text-amber-300">
           {errorMsg || report?.error}
         </p>
+      )}
+
+      {applyResult && (
+        <div
+          className={`space-y-2.5 rounded-xl border p-4 text-xs ${
+            applyResult.ok
+              ? 'border-emerald-500/40 bg-emerald-950/20 text-emerald-100'
+              : 'border-amber-500/40 bg-amber-950/20 text-amber-100'
+          }`}
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <p className="font-semibold">
+              {applyResult.message}
+              {applyResult.newCommit ? ` (${applyResult.newCommit})` : ''}
+            </p>
+            {applyResult.ok && (
+              <button
+                type="button"
+                onClick={() => void handleRefreshPwaApp()}
+                className="inline-flex items-center gap-1 rounded-lg bg-emerald-500 px-2.5 py-1 text-[11px] font-semibold text-[#07090F] hover:bg-emerald-400"
+              >
+                <RotateCw size={11} />
+                Reload App Now
+              </button>
+            )}
+          </div>
+          <div className="space-y-1">
+            {applyResult.steps.map((s, idx) => (
+              <div key={idx} className="flex items-start gap-2 text-[11px]">
+                {s.ok ? (
+                  <CheckCircle2 size={13} className="mt-0.5 shrink-0 text-emerald-400" />
+                ) : (
+                  <XCircle size={13} className="mt-0.5 shrink-0 text-amber-400" />
+                )}
+                <div className="min-w-0">
+                  <span className="font-semibold">{s.label}:</span>{' '}
+                  <span className="font-mono-data text-[#CBD5E1]">{s.detail}</span>
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
       )}
 
       {/* Install & Update Instructions */}

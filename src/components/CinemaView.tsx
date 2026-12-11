@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   ArrowLeft,
+  Check,
   Edit3,
   Film,
   FolderOpen,
@@ -21,6 +22,7 @@ import {
   groupCinemaByFolder,
   groupMoviesByBoxset,
   groupTvShowsBySeries,
+  isMediaWatched,
   isYouTubeItem,
   MovieBoxsetGroup,
   parseTvEpisodeInfo,
@@ -39,6 +41,8 @@ interface CinemaViewProps {
   onSelectVideo: (item: MediaItem) => void;
   onQuickPlay?: (item: MediaItem) => void;
   onEditMetadata?: (item: MediaItem) => void;
+  onToggleWatched?: (item: MediaItem, watched: boolean) => void;
+  onMarkManyWatched?: (items: MediaItem[], watched: boolean) => void;
   onOpenLocalFiles: () => void;
   onGoToSettings: () => void;
   onRefreshMetadata?: () => void;
@@ -54,12 +58,15 @@ export const CinemaView: React.FC<CinemaViewProps> = ({
   onSelectVideo,
   onQuickPlay,
   onEditMetadata,
+  onToggleWatched,
+  onMarkManyWatched,
   onOpenLocalFiles,
   onGoToSettings,
   onRefreshMetadata,
 }) => {
   const [hoveredId, setHoveredId] = useState<string | null>(null);
   const [search, setSearch] = useState('');
+  const [watchFilter, setWatchFilter] = useState<'all' | 'unwatched' | 'in_progress' | 'watched'>('all');
   const [activeTab, setActiveTab] = useState<'library' | 'suggestions'>('library');
   const [viewMode, setViewMode] = useState<'rails' | 'grid'>(mode === 'movies' ? 'grid' : 'rails');
   const [thumbLayout, setThumbLayout] = useState<'poster' | 'landscape'>(
@@ -72,8 +79,16 @@ export const CinemaView: React.FC<CinemaViewProps> = ({
 
   const filteredItems = useMemo(() => {
     const q = search.trim().toLowerCase();
-    if (!q) return items;
     return items.filter((i) => {
+      if (watchFilter !== 'all') {
+        const prog = progressMap[i.id];
+        const watched = isMediaWatched(prog);
+        const inProgress = !watched && (prog?.positionSec || 0) > 5;
+        if (watchFilter === 'watched' && !watched) return false;
+        if (watchFilter === 'in_progress' && !inProgress) return false;
+        if (watchFilter === 'unwatched' && (watched || inProgress)) return false;
+      }
+      if (!q) return true;
       const clean = getCleanMediaTitle(i).toLowerCase();
       const series = mode === 'tv' ? parseTvEpisodeInfo(i).seriesName.toLowerCase() : '';
       return (
@@ -86,7 +101,7 @@ export const CinemaView: React.FC<CinemaViewProps> = ({
         (i.genres || []).some((g) => g.toLowerCase().includes(q))
       );
     });
-  }, [items, search, mode]);
+  }, [items, search, mode, watchFilter, progressMap]);
 
   const movieBoxsets = useMemo<MovieBoxsetGroup[]>(
     () => (mode === 'movies' || mode === 'all' ? groupMoviesByBoxset(filteredItems) : []),
@@ -130,7 +145,7 @@ export const CinemaView: React.FC<CinemaViewProps> = ({
   const continueWatchingItems = useMemo(
     () =>
       items
-        .filter((i) => (progressMap[i.id]?.positionSec || 0) > 5)
+        .filter((i) => !isMediaWatched(progressMap[i.id]) && (progressMap[i.id]?.positionSec || 0) > 5)
         .sort((a, b) => (progressMap[b.id]?.updatedAt || 0) - (progressMap[a.id]?.updatedAt || 0))
         .slice(0, 12),
     [items, progressMap]
@@ -187,6 +202,7 @@ export const CinemaView: React.FC<CinemaViewProps> = ({
     forceLandscape = false
   ) => {
     const prog = progressMap[item.id];
+    const watched = isMediaWatched(prog);
     const pct =
       prog && prog.durationSec > 0
         ? Math.min(100, Math.round((prog.positionSec / prog.durationSec) * 100))
@@ -254,8 +270,17 @@ export const CinemaView: React.FC<CinemaViewProps> = ({
             </div>
             {pct > 0 && (
               <div className="absolute right-0 bottom-0 left-0 h-1 bg-black/60">
-                <div className="h-full bg-[#2563EB]" style={{ width: `${pct}%` }} />
+                <div
+                  className={`h-full ${watched ? 'bg-emerald-500' : 'bg-[#2563EB]'}`}
+                  style={{ width: `${watched ? 100 : pct}%` }}
+                />
               </div>
+            )}
+            {watched && (
+              <span className="absolute top-2.5 left-2.5 inline-flex items-center gap-1 rounded-md bg-emerald-500/95 px-1.5 py-0.5 text-[10px] font-bold text-[#07090F] shadow">
+                <Check size={10} strokeWidth={3} />
+                Watched
+              </span>
             )}
           </div>
           <p className="mt-2 truncate text-sm font-medium text-[#F1F5F9] group-hover:text-white">
@@ -268,7 +293,7 @@ export const CinemaView: React.FC<CinemaViewProps> = ({
               item.rating ? `★ ${item.rating}` : null,
               item.extension.replace('.', '').toUpperCase(),
               formatBytes(item.sizeBytes),
-              prog && prog.positionSec > 5 ? formatDuration(prog.positionSec) : null,
+              prog && prog.positionSec > 5 && !watched ? formatDuration(prog.positionSec) : null,
             ]
               .filter(Boolean)
               .join(' · ')}
@@ -276,6 +301,24 @@ export const CinemaView: React.FC<CinemaViewProps> = ({
         </button>
 
         <div className="absolute top-2.5 right-2.5 flex items-center gap-1.5 opacity-90 transition-opacity sm:opacity-0 sm:group-hover:opacity-100">
+          {onToggleWatched && (
+            <button
+              type="button"
+              aria-label={watched ? `Mark ${displayTitle} unwatched` : `Mark ${displayTitle} watched`}
+              title={watched ? 'Mark Unwatched' : 'Mark Watched'}
+              onClick={(e) => {
+                e.stopPropagation();
+                onToggleWatched(item, !watched);
+              }}
+              className={`flex h-8 w-8 items-center justify-center rounded-full shadow-lg backdrop-blur-md transition-colors ${
+                watched
+                  ? 'bg-emerald-500 text-[#07090F] hover:bg-emerald-400'
+                  : 'bg-black/75 text-[#CBD5E1] hover:bg-[#1E293B] hover:text-white'
+              }`}
+            >
+              <Check size={13} strokeWidth={3} />
+            </button>
+          )}
           {onEditMetadata && (
             <button
               type="button"
@@ -313,6 +356,8 @@ export const CinemaView: React.FC<CinemaViewProps> = ({
     const cardImage = useLandscape
       ? series.backdropUrl || series.artworkUrl || series.episodes[0]?.thumbUrl
       : series.artworkUrl || series.backdropUrl || series.episodes[0]?.thumbUrl;
+    const watchedEps = series.episodes.filter((ep) => isMediaWatched(progressMap[ep.id])).length;
+    const allWatched = series.episodes.length > 0 && watchedEps === series.episodes.length;
 
     return (
       <button
@@ -343,8 +388,18 @@ export const CinemaView: React.FC<CinemaViewProps> = ({
               />
             </>
           )}
-          <span className="absolute top-2 right-2 rounded bg-black/75 px-1.5 py-0.5 font-mono-data text-[10px] font-semibold text-[#38BDF8] backdrop-blur-sm">
-            {series.episodes.length} eps
+          <span
+            className={`absolute top-2 right-2 rounded px-1.5 py-0.5 font-mono-data text-[10px] font-semibold backdrop-blur-sm ${
+              allWatched
+                ? 'bg-emerald-500/90 text-[#07090F]'
+                : 'bg-black/75 text-[#38BDF8]'
+            }`}
+          >
+            {allWatched
+              ? 'Watched'
+              : watchedEps > 0
+              ? `${watchedEps}/${series.episodes.length} eps`
+              : `${series.episodes.length} eps`}
           </span>
           <div className="absolute inset-0 flex items-center justify-center bg-black/0 transition-colors group-hover:bg-black/35">
             <div className="flex h-11 w-11 scale-90 items-center justify-center rounded-full bg-[#3B82F6] text-white opacity-0 shadow-xl transition-all group-hover:scale-100 group-hover:opacity-100">
@@ -466,23 +521,47 @@ export const CinemaView: React.FC<CinemaViewProps> = ({
           </div>
         </section>
 
-        {/* Season Selector */}
+        {/* Season Selector & Whole-Season Watched Toggle */}
         {activeSeries.seasons.length > 0 && (
-          <div className="flex flex-wrap items-center gap-2">
-            {activeSeries.seasons.map((season) => (
-              <button
-                key={season.seasonNumber}
-                type="button"
-                onClick={() => setSelectedSeasonNum(season.seasonNumber)}
-                className={`rounded-lg px-4 py-2 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
-                  activeSeason?.seasonNumber === season.seasonNumber
-                    ? 'bg-[#2563EB] text-white'
-                    : 'border border-[#1E293B] bg-[#111622] text-[#94A3B8] hover:text-white'
-                }`}
-              >
-                {season.label} ({season.episodes.length})
-              </button>
-            ))}
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex flex-wrap items-center gap-2">
+              {activeSeries.seasons.map((season) => (
+                <button
+                  key={season.seasonNumber}
+                  type="button"
+                  onClick={() => setSelectedSeasonNum(season.seasonNumber)}
+                  className={`rounded-lg px-4 py-2 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
+                    activeSeason?.seasonNumber === season.seasonNumber
+                      ? 'bg-[#2563EB] text-white'
+                      : 'border border-[#1E293B] bg-[#111622] text-[#94A3B8] hover:text-white'
+                  }`}
+                >
+                  {season.label} ({season.episodes.length})
+                </button>
+              ))}
+            </div>
+
+            {onMarkManyWatched && activeSeason && (() => {
+              const seasonAllWatched =
+                activeSeason.episodes.length > 0 &&
+                activeSeason.episodes.every((ep) => isMediaWatched(progressMap[ep.id]));
+              return (
+                <button
+                  type="button"
+                  onClick={() => onMarkManyWatched(activeSeason.episodes, !seasonAllWatched)}
+                  className={`inline-flex items-center gap-1.5 rounded-lg border px-3.5 py-2 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
+                    seasonAllWatched
+                      ? 'border-emerald-500/50 bg-emerald-500/20 text-emerald-300 hover:bg-emerald-500/30'
+                      : 'border-[#1E293B] bg-[#111622] text-[#CBD5E1] hover:border-emerald-500/50 hover:text-white'
+                  }`}
+                >
+                  <Check size={14} />
+                  {seasonAllWatched
+                    ? `${activeSeason.label} Watched`
+                    : `Mark ${activeSeason.label} Watched`}
+                </button>
+              );
+            })()}
           </div>
         )}
 
@@ -495,6 +574,7 @@ export const CinemaView: React.FC<CinemaViewProps> = ({
                 ? `${info.episodeCode} · ${info.episodeTitle}`
                 : getCleanMediaTitle(ep);
               const epProg = progressMap[ep.id];
+              const epWatched = isMediaWatched(epProg);
               const pct =
                 epProg && epProg.durationSec > 0
                   ? Math.min(100, Math.round((epProg.positionSec / epProg.durationSec) * 100))
@@ -522,9 +602,18 @@ export const CinemaView: React.FC<CinemaViewProps> = ({
                           <Play size={18} fill="currentColor" />
                         </div>
                       </div>
+                      {epWatched && (
+                        <span className="absolute top-2 left-2 inline-flex items-center gap-1 rounded bg-emerald-500/95 px-1.5 py-0.5 text-[10px] font-bold text-[#07090F]">
+                          <Check size={10} strokeWidth={3} />
+                          Watched
+                        </span>
+                      )}
                       {pct > 0 && (
                         <div className="absolute right-0 bottom-0 left-0 h-1 bg-black/60">
-                          <div className="h-full bg-[#2563EB]" style={{ width: `${pct}%` }} />
+                          <div
+                            className={`h-full ${epWatched ? 'bg-emerald-500' : 'bg-[#2563EB]'}`}
+                            style={{ width: `${epWatched ? 100 : pct}%` }}
+                          />
                         </div>
                       )}
                     </div>
@@ -549,6 +638,24 @@ export const CinemaView: React.FC<CinemaViewProps> = ({
                     </div>
                   </button>
                   <div className="absolute top-2.5 right-2.5 flex items-center gap-1.5 opacity-90 transition-opacity sm:opacity-0 sm:group-hover:opacity-100">
+                    {onToggleWatched && (
+                      <button
+                        type="button"
+                        aria-label={epWatched ? `Mark ${epTitle} unwatched` : `Mark ${epTitle} watched`}
+                        title={epWatched ? 'Mark Unwatched' : 'Mark Watched'}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onToggleWatched(ep, !epWatched);
+                        }}
+                        className={`flex h-8 w-8 items-center justify-center rounded-full shadow-lg backdrop-blur-md transition-colors ${
+                          epWatched
+                            ? 'bg-emerald-500 text-[#07090F] hover:bg-emerald-400'
+                            : 'bg-black/75 text-[#CBD5E1] hover:text-white'
+                        }`}
+                      >
+                        <Check size={13} strokeWidth={3} />
+                      </button>
+                    )}
                     {onEditMetadata && (
                       <button
                         type="button"
@@ -752,6 +859,30 @@ export const CinemaView: React.FC<CinemaViewProps> = ({
                   placeholder="Search titles, genres, series..."
                   className="h-9 w-56 rounded-lg border border-[#1E293B] bg-[#111622] pr-3 pl-9 text-sm text-[#F1F5F9] placeholder:text-[#94A3B8]/60"
                 />
+              </div>
+
+              <div className="flex items-center gap-1 rounded-lg border border-[#1E293B] bg-[#111622] p-1">
+                {(
+                  [
+                    ['all', 'All'],
+                    ['unwatched', 'Unwatched'],
+                    ['in_progress', 'In Progress'],
+                    ['watched', 'Watched'],
+                  ] as const
+                ).map(([wf, label]) => (
+                  <button
+                    key={wf}
+                    type="button"
+                    onClick={() => setWatchFilter(wf)}
+                    className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                      watchFilter === wf
+                        ? 'bg-[#1E293B] text-white'
+                        : 'text-[#94A3B8] hover:text-[#F1F5F9]'
+                    }`}
+                  >
+                    {label}
+                  </button>
+                ))}
               </div>
 
               <div className="flex items-center gap-1 rounded-lg border border-[#1E293B] bg-[#111622] p-1">

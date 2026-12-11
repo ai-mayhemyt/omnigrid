@@ -7,6 +7,7 @@ import {
   FolderOpen,
   Heart,
   ListMusic,
+  ListPlus,
   Maximize2,
   Music2,
   Pause,
@@ -15,6 +16,7 @@ import {
   RefreshCw,
   Search,
   Shuffle,
+  SkipForward,
   Sparkles,
   Trash2,
   Upload,
@@ -27,6 +29,7 @@ import {
   formatDuration,
   getParentFolder,
   groupMusicByAlbum,
+  normalizeAlbumTitleForMatch,
   parseLrc,
   stripExtension,
 } from '../utils/format';
@@ -51,6 +54,8 @@ interface MusicViewProps {
   onClearRequestedAlbum?: () => void;
   onOpenFullPlayer?: () => void;
   onPlayTrack: (track: MediaItem, queue: MediaItem[]) => void;
+  onPlayNext?: (track: MediaItem) => void;
+  onAddToQueue?: (track: MediaItem) => void;
   onTogglePlay: () => void;
   onSeekTo: (timeSec: number) => void;
   onAttachLocalLyrics: (trackId: string, text: string) => void;
@@ -86,6 +91,8 @@ export const MusicView: React.FC<MusicViewProps> = ({
   onClearRequestedAlbum,
   onOpenFullPlayer,
   onPlayTrack,
+  onPlayNext,
+  onAddToQueue,
   onTogglePlay,
   onSeekTo,
   onAttachLocalLyrics,
@@ -160,10 +167,24 @@ export const MusicView: React.FC<MusicViewProps> = ({
   }, [filteredTracks, albumSort]);
   const allAlbums = useMemo(() => groupMusicByAlbum(tracks), [tracks]);
 
+  const albumArtworkByTrackId = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const alb of allAlbums) {
+      const cover = alb.artworkUrl || alb.tracks.find((t) => Boolean(t.artworkUrl))?.artworkUrl;
+      if (!cover) continue;
+      for (const tr of alb.tracks) {
+        map.set(tr.id, cover);
+      }
+    }
+    return map;
+  }, [allAlbums]);
+
   // Navigate cleanly to an album page when requested externally (e.g., from Full Player, Dock, or Home)
   useEffect(() => {
     if (!requestedAlbumKey) return;
-    const reqAlbumLower = requestedAlbumKey.album.toLowerCase();
+    const reqAlbumLower = (
+      normalizeAlbumTitleForMatch(requestedAlbumKey.album) || requestedAlbumKey.album
+    ).toLowerCase();
     const reqArtistLower = requestedAlbumKey.artist.toLowerCase();
     const match =
       allAlbums.find(
@@ -182,13 +203,12 @@ export const MusicView: React.FC<MusicViewProps> = ({
 
   const selectedAlbum = useMemo(() => {
     if (!selectedAlbumKey) return null;
+    const keyLower = selectedAlbumKey.toLowerCase();
+    const albumPart = keyLower.split('::')[0] || '';
     return (
-      albums.find(
-        (a) => `${a.album.toLowerCase()}::${a.artist.toLowerCase()}` === selectedAlbumKey.toLowerCase()
-      ) ||
-      allAlbums.find(
-        (a) => `${a.album.toLowerCase()}::${a.artist.toLowerCase()}` === selectedAlbumKey.toLowerCase()
-      ) ||
+      albums.find((a) => `${a.album.toLowerCase()}::${a.artist.toLowerCase()}` === keyLower) ||
+      allAlbums.find((a) => `${a.album.toLowerCase()}::${a.artist.toLowerCase()}` === keyLower) ||
+      allAlbums.find((a) => a.album.toLowerCase() === albumPart) ||
       null
     );
   }, [albums, allAlbums, selectedAlbumKey]);
@@ -638,9 +658,13 @@ export const MusicView: React.FC<MusicViewProps> = ({
             isPlaying={isPlaying}
             favoriteSet={favoriteSet}
             playlists={musicPlaylists}
+            albumArtworkMap={albumArtworkByTrackId}
+            fallbackAlbumArtwork={selectedAlbum.artworkUrl}
             onToggleFavorite={onToggleFavorite}
             onAddToPlaylist={onAddToPlaylist}
             onPlayTrack={(t) => onPlayTrack(t, selectedAlbum.tracks)}
+            onPlayNext={onPlayNext}
+            onAddToQueue={onAddToQueue}
             onTogglePlay={onTogglePlay}
             onOpenAlbum={openAlbumForTrack}
             onOpenArtist={onOpenArtist}
@@ -708,9 +732,12 @@ export const MusicView: React.FC<MusicViewProps> = ({
           isPlaying={isPlaying}
           favoriteSet={favoriteSet}
           playlists={musicPlaylists}
+          albumArtworkMap={albumArtworkByTrackId}
           onToggleFavorite={onToggleFavorite}
           onAddToPlaylist={onAddToPlaylist}
           onPlayTrack={(t) => onPlayTrack(t, filteredTracks)}
+          onPlayNext={onPlayNext}
+          onAddToQueue={onAddToQueue}
           onTogglePlay={onTogglePlay}
           onOpenAlbum={openAlbumForTrack}
           onOpenArtist={onOpenArtist}
@@ -747,9 +774,12 @@ export const MusicView: React.FC<MusicViewProps> = ({
               isPlaying={isPlaying}
               favoriteSet={favoriteSet}
               playlists={musicPlaylists}
+              albumArtworkMap={albumArtworkByTrackId}
               onToggleFavorite={onToggleFavorite}
               onAddToPlaylist={onAddToPlaylist}
               onPlayTrack={(t) => onPlayTrack(t, favoriteTracks)}
+              onPlayNext={onPlayNext}
+              onAddToQueue={onAddToQueue}
               onTogglePlay={onTogglePlay}
               onOpenAlbum={openAlbumForTrack}
               onOpenArtist={onOpenArtist}
@@ -930,6 +960,8 @@ export const MusicView: React.FC<MusicViewProps> = ({
                       onToggleFavorite={onToggleFavorite}
                       onAddToPlaylist={onAddToPlaylist}
                       onPlayTrack={(t) => onPlayTrack(t, activePlaylist.resolvedTracks)}
+                      onPlayNext={onPlayNext}
+                      onAddToQueue={onAddToQueue}
                       onTogglePlay={onTogglePlay}
                       onOpenAlbum={openAlbumForTrack}
                       onOpenArtist={onOpenArtist}
@@ -1241,9 +1273,13 @@ interface TrackTableProps {
   isPlaying: boolean;
   favoriteSet?: Set<string>;
   playlists?: MediaCollection[];
+  albumArtworkMap?: Map<string, string>;
+  fallbackAlbumArtwork?: string;
   onToggleFavorite?: (track: MediaItem) => void;
   onAddToPlaylist?: (playlistId: string, itemId: string) => Promise<void>;
   onPlayTrack: (track: MediaItem) => void;
+  onPlayNext?: (track: MediaItem) => void;
+  onAddToQueue?: (track: MediaItem) => void;
   onTogglePlay: () => void;
   onOpenAlbum?: (track: MediaItem) => void;
   onOpenArtist?: (artistName: string) => void;
@@ -1255,14 +1291,32 @@ const TrackTable: React.FC<TrackTableProps> = ({
   isPlaying,
   favoriteSet,
   playlists = [],
+  albumArtworkMap,
+  fallbackAlbumArtwork,
   onToggleFavorite,
   onAddToPlaylist,
   onPlayTrack,
+  onPlayNext,
+  onAddToQueue,
   onTogglePlay,
   onOpenAlbum,
   onOpenArtist,
 }) => {
   const [menuTrackId, setMenuTrackId] = useState<string | null>(null);
+  const [queueToast, setQueueToast] = useState<{ id: string; label: string } | null>(null);
+  const [visibleLimit, setVisibleLimit] = useState(400);
+
+  useEffect(() => {
+    setVisibleLimit(400);
+  }, [tracks]);
+
+  useEffect(() => {
+    if (!queueToast) return;
+    const t = window.setTimeout(() => setQueueToast(null), 1600);
+    return () => window.clearTimeout(t);
+  }, [queueToast]);
+
+  const displayedTracks = tracks.length > visibleLimit ? tracks.slice(0, visibleLimit) : tracks;
 
   return (
     <div className="overflow-visible rounded-xl border border-[#1E293B] bg-[#111622]/70">
@@ -1279,9 +1333,10 @@ const TrackTable: React.FC<TrackTableProps> = ({
         <tbody className="divide-y divide-[#1E293B]/40">
           {(() => {
             const hasMultipleDiscs = new Set(tracks.map((t) => t.discNumber || 1)).size > 1;
-            return tracks.map((track, idx) => {
+            return displayedTracks.map((track, idx) => {
               const isCurrent = activeTrack?.id === track.id;
               const isFav = Boolean(favoriteSet?.has(track.id));
+              const trackFallbackArt = albumArtworkMap?.get(track.id) || fallbackAlbumArtwork;
               const displayTrackNo =
                 typeof track.trackNumber === 'number' && track.trackNumber > 0
                   ? hasMultipleDiscs
@@ -1323,6 +1378,7 @@ const TrackTable: React.FC<TrackTableProps> = ({
                       >
                         <MediaArtwork
                           src={track.artworkUrl}
+                          fallbackSrc={trackFallbackArt}
                           alt={track.title}
                           kind="music"
                           className="h-10 w-10 shrink-0 rounded-md"
@@ -1376,6 +1432,41 @@ const TrackTable: React.FC<TrackTableProps> = ({
                         {track.durationSec ? `${formatDuration(track.durationSec)} · ` : ''}
                         {track.extension.replace('.', '').toUpperCase()} · {formatBytes(track.sizeBytes)}
                       </span>
+                      {queueToast?.id === track.id && (
+                        <span className="rounded bg-[#06B6D4]/20 px-1.5 py-0.5 text-[10px] font-semibold text-[#22D3EE]">
+                          {queueToast.label}
+                        </span>
+                      )}
+                      {onPlayNext && (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onPlayNext(track);
+                            setQueueToast({ id: track.id, label: 'Playing Next' });
+                          }}
+                          title="Play Next"
+                          aria-label={`Play ${track.title} next`}
+                          className="rounded-md p-1.5 text-[#64748B] transition-colors hover:text-[#22D3EE]"
+                        >
+                          <SkipForward size={14} />
+                        </button>
+                      )}
+                      {onAddToQueue && (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onAddToQueue(track);
+                            setQueueToast({ id: track.id, label: 'Queued' });
+                          }}
+                          title="Add to Queue"
+                          aria-label={`Add ${track.title} to queue`}
+                          className="rounded-md p-1.5 text-[#64748B] transition-colors hover:text-[#22D3EE]"
+                        >
+                          <ListPlus size={14} />
+                        </button>
+                      )}
                       {onToggleFavorite && (
                         <button
                           type="button"
@@ -1440,6 +1531,29 @@ const TrackTable: React.FC<TrackTableProps> = ({
           })()}
         </tbody>
       </table>
+      {tracks.length > displayedTracks.length && (
+        <div className="flex items-center justify-between border-t border-[#1E293B] px-4 py-3 text-xs text-[#94A3B8]">
+          <span>
+            Showing {displayedTracks.length} of {tracks.length} tracks
+          </span>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setVisibleLimit((n) => n + 600)}
+              className="rounded-lg border border-[#1E293B] bg-[#0B0F18] px-3 py-1.5 font-medium text-[#F1F5F9] hover:border-[#06B6D4]"
+            >
+              Load +600 More
+            </button>
+            <button
+              type="button"
+              onClick={() => setVisibleLimit(tracks.length)}
+              className="rounded-lg bg-[#06B6D4] px-3 py-1.5 font-semibold text-[#07090F] hover:bg-[#22D3EE]"
+            >
+              Show All ({tracks.length})
+            </button>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

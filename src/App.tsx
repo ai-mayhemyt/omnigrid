@@ -621,7 +621,17 @@ export default function App() {
   }, [catalog]);
 
   const applyEnrichmentToBridge = useCallback(async (cat: CatalogResponse) => {
-    const candidates = [...(cat.cinema || []), ...(cat.music || []), ...(cat.books || []), ...(cat.audiobooks || [])];
+    const uniqueMusicByAlbum = new Map<string, MediaItem>();
+    for (const track of cat.music || []) {
+      const key = `${(track.albumArtist || track.artist || '').toLowerCase()}::${(track.album || track.title).toLowerCase()}`;
+      if (!uniqueMusicByAlbum.has(key)) uniqueMusicByAlbum.set(key, track);
+    }
+    const candidates = [
+      ...(cat.cinema || []).slice(0, 120),
+      ...Array.from(uniqueMusicByAlbum.values()).slice(0, 90),
+      ...(cat.books || []).slice(0, 20),
+      ...(cat.audiobooks || []).slice(0, 20),
+    ];
     if (candidates.length === 0) return;
     const enriched = await enrichMetadataBatch(candidates);
     if (Object.keys(enriched).length === 0) return;
@@ -928,19 +938,75 @@ export default function App() {
     };
   }, []);
 
-  // Periodic automatic library + Live TV + bridge rescan every 15-20 minutes (respecting autoWatchConfig)
+  // Periodic automatic library + Live TV + followed channels/feeds + bridge rescan every 15-20 minutes (respecting autoWatchConfig)
   const syncAllRef = useRef(syncAllCatalogs);
   const bridgeSettingsRef = useRef(bridgeSettings);
+  const youtubeChannelsRef = useRef(youtubeChannels);
+  const shortsFeedsRef = useRef(shortsCreatorFeeds);
   useEffect(() => {
     syncAllRef.current = syncAllCatalogs;
     bridgeSettingsRef.current = bridgeSettings;
   }, [syncAllCatalogs, bridgeSettings]);
+  useEffect(() => {
+    youtubeChannelsRef.current = youtubeChannels;
+  }, [youtubeChannels]);
+  useEffect(() => {
+    shortsFeedsRef.current = shortsCreatorFeeds;
+  }, [shortsCreatorFeeds]);
 
   useEffect(() => {
     if (autoWatchConfig && !autoWatchConfig.enabled) return;
     const mins = Math.max(5, Math.min(60, autoWatchConfig?.intervalMinutes ?? 15));
     const timer = window.setInterval(() => {
       void syncAllRef.current(bridgeSettingsRef.current, true);
+      // Silently refresh followed YouTube channels & Shorts creator feeds in the background
+      void (async () => {
+        const followed = youtubeChannelsRef.current.filter((c) => c.isFollowing !== false).slice(0, 12);
+        for (const ch of followed) {
+          try {
+            const resp = await fetch(
+              `/api/youtube/channel?q=${encodeURIComponent(ch.url || ch.handle || ch.channelId)}&refresh=1`
+            );
+            if (!resp.ok) continue;
+            const fresh = (await resp.json()) as YouTubeChannel;
+            setYoutubeChannels((prev) =>
+              prev.map((c) =>
+                c.channelId === fresh.channelId
+                  ? {
+                      ...fresh,
+                      isFavorite: c.isFavorite ?? fresh.isFavorite,
+                      isFollowing: c.isFollowing ?? fresh.isFollowing,
+                      autoGrab: c.autoGrab ?? fresh.autoGrab,
+                    }
+                  : c
+              )
+            );
+          } catch {
+            // Keep cached channel if offline
+          }
+        }
+        const feeds = shortsFeedsRef.current.slice(0, 12);
+        for (const feed of feeds) {
+          try {
+            const platformArg =
+              feed.platform === 'youtube' ||
+              feed.platform === 'tiktok' ||
+              feed.platform === 'instagram'
+                ? feed.platform
+                : undefined;
+            const updated = await fetchShortsCreatorFeed(
+              feed.url || feed.handle,
+              true,
+              platformArg
+            );
+            setShortsCreatorFeeds((prev) =>
+              prev.map((f) => (f.id === updated.id || f.id === feed.id ? updated : f))
+            );
+          } catch {
+            // Keep cached feed if offline
+          }
+        }
+      })();
     }, mins * 60_000);
     return () => window.clearInterval(timer);
   }, [autoWatchConfig?.enabled, autoWatchConfig?.intervalMinutes]);
@@ -1587,6 +1653,55 @@ export default function App() {
     }));
   }, []);
 
+  const handleToggleWatchedItem = useCallback((item: MediaItem, watched: boolean) => {
+    setProgressMap((prev) => {
+      const next = { ...prev };
+      if (!watched) {
+        delete next[item.id];
+      } else {
+        const dur = prev[item.id]?.durationSec || (item.runtimeMin ? item.runtimeMin * 60 : 100);
+        next[item.id] = {
+          itemId: item.id,
+          kind: 'cinema',
+          title: getCleanMediaTitle(item),
+          subtitle: item.seriesName || item.artist || '',
+          artworkUrl: item.thumbUrl || item.artworkUrl,
+          positionSec: dur,
+          durationSec: dur,
+          completed: true,
+          updatedAt: Date.now(),
+        };
+      }
+      return next;
+    });
+  }, []);
+
+  const handleSetManyWatched = useCallback((items: MediaItem[], watched: boolean) => {
+    setProgressMap((prev) => {
+      const next = { ...prev };
+      const now = Date.now();
+      for (const item of items) {
+        if (!watched) {
+          delete next[item.id];
+        } else {
+          const dur = prev[item.id]?.durationSec || (item.runtimeMin ? item.runtimeMin * 60 : 100);
+          next[item.id] = {
+            itemId: item.id,
+            kind: 'cinema',
+            title: getCleanMediaTitle(item),
+            subtitle: item.seriesName || item.artist || '',
+            artworkUrl: item.thumbUrl || item.artworkUrl,
+            positionSec: dur,
+            durationSec: dur,
+            completed: true,
+            updatedAt: now,
+          };
+        }
+      }
+      return next;
+    });
+  }, []);
+
   const handleSaveReadingProgress = useCallback((prog: ReadingProgress) => {
     setReadingProgressMap((prev) => ({
       ...prev,
@@ -1887,6 +2002,53 @@ export default function App() {
       return { ...prev, queue: nextQueue, queueIndex: nextIdx };
     });
   }, []);
+
+  const handlePlayNextAudio = useCallback(
+    (track: MediaItem) => {
+      setAudioSession((prev) => {
+        if (!prev || prev.mode === 'radio') {
+          return {
+            mode: track.kind === 'audiobook' ? 'audiobook' : 'music',
+            item: track,
+            queue: [track],
+            queueIndex: 0,
+          };
+        }
+        const queue = [...(prev.queue || [])].filter((t) => t.id !== track.id);
+        const curId = prev.item?.id;
+        const curIdx = curId ? queue.findIndex((t) => t.id === curId) : -1;
+        const insertAt = curIdx >= 0 ? curIdx + 1 : 0;
+        queue.splice(insertAt, 0, track);
+        return {
+          ...prev,
+          queue,
+          queueIndex: curIdx >= 0 ? curIdx : 0,
+        };
+      });
+    },
+    []
+  );
+
+  const handleAddAudioToQueue = useCallback(
+    (track: MediaItem) => {
+      setAudioSession((prev) => {
+        if (!prev || prev.mode === 'radio') {
+          return {
+            mode: track.kind === 'audiobook' ? 'audiobook' : 'music',
+            item: track,
+            queue: [track],
+            queueIndex: 0,
+          };
+        }
+        const queue = [...(prev.queue || [])];
+        if (!queue.some((t) => t.id === track.id)) {
+          queue.push(track);
+        }
+        return { ...prev, queue };
+      });
+    },
+    []
+  );
 
   const handlePlaySimilar = useCallback(
     (seed: MediaItem) => {
@@ -2912,6 +3074,8 @@ export default function App() {
                 setActiveVideo(item);
               }}
               onEditMetadata={(item) => setEditingMetadataItem(item)}
+              onToggleWatched={handleToggleWatchedItem}
+              onMarkManyWatched={handleSetManyWatched}
               onOpenLocalFiles={() => fileInputRef.current?.click()}
               onGoToSettings={() => setActivePillar('settings')}
               onRefreshMetadata={handleRefreshAllMetadata}
@@ -3054,6 +3218,8 @@ export default function App() {
               onClearRequestedAlbum={() => setRequestedMusicAlbum(null)}
               onOpenFullPlayer={() => setShowSpotifyPlayer(true)}
               onPlayTrack={(track, queue) => startTrack(track, queue)}
+              onPlayNext={handlePlayNextAudio}
+              onAddToQueue={handleAddAudioToQueue}
               onTogglePlay={toggleAudioPlay}
               onSeekTo={handleSeekAudio}
               onAttachLocalLyrics={(trackId, text) =>
@@ -3227,6 +3393,8 @@ export default function App() {
                     setActiveVideo(item);
                   }}
                   onEditMetadata={(item) => setEditingMetadataItem(item)}
+                  onToggleWatched={handleToggleWatchedItem}
+                  onMarkManyWatched={handleSetManyWatched}
                   onOpenLocalFiles={() => fileInputRef.current?.click()}
                   onGoToSettings={() => setActivePillar('settings')}
                   onRefreshMetadata={handleRefreshAllMetadata}
@@ -3260,6 +3428,8 @@ export default function App() {
                   onClearRequestedAlbum={() => setRequestedMusicAlbum(null)}
                   onOpenFullPlayer={() => setShowSpotifyPlayer(true)}
                   onPlayTrack={(track, queue) => startTrack(track, queue)}
+                  onPlayNext={handlePlayNextAudio}
+                  onAddToQueue={handleAddAudioToQueue}
                   onTogglePlay={toggleAudioPlay}
                   onSeekTo={handleSeekAudio}
                   onAttachLocalLyrics={(trackId, text) =>
@@ -3289,6 +3459,8 @@ export default function App() {
                   onOpenLocalVideos={() => fileInputRef.current?.click()}
                   onPlayDownloadedVideo={(item) => setDetailMediaItem(item)}
                   onRefreshCatalog={() => syncAllCatalogs(bridgeSettings)}
+                  requestedChannelQuery={requestedYouTubeChannelQuery}
+                  onClearRequestedChannel={() => setRequestedYouTubeChannelQuery(null)}
                 />
               )}
 
@@ -3310,7 +3482,34 @@ export default function App() {
                   onRemoveCreatorFeed={(id) =>
                     setShortsCreatorFeeds((prev) => prev.filter((f) => f.id !== id))
                   }
-                  onRefreshCreatorFeed={async () => {}}
+                  onRefreshCreatorFeed={async (feed) => {
+                    try {
+                      const platformArg =
+                        feed.platform === 'youtube' ||
+                        feed.platform === 'tiktok' ||
+                        feed.platform === 'instagram'
+                          ? feed.platform
+                          : undefined;
+                      const updated = await fetchShortsCreatorFeed(
+                        feed.url || feed.handle,
+                        true,
+                        platformArg
+                      );
+                      setShortsCreatorFeeds((prev) =>
+                        prev.map((f) => (f.id === updated.id || f.id === feed.id ? updated : f))
+                      );
+                    } catch {
+                      // Keep cached feed if refresh fails
+                    }
+                  }}
+                  onOpenYouTubeChannel={(query) => {
+                    setRequestedYouTubeChannelQuery(query);
+                    setActivePillar('youtube');
+                  }}
+                  onQueueRemoteGrab={(url) => {
+                    setPendingGrabUrl(url);
+                    setActivePillar('grab');
+                  }}
                   onOpenDetail={(item) => setDetailMediaItem(item)}
                   onEditMetadata={(item) => setEditingMetadataItem(item)}
                   onOpenTheater={(item) => {
@@ -3468,6 +3667,7 @@ export default function App() {
           }
         }}
         onSelectSuggestion={(nextItem) => setDetailMediaItem(nextItem)}
+        onToggleWatched={handleToggleWatchedItem}
         onOpenMetadataEditor={(item) => setEditingMetadataItem(item)}
         onMetadataUpdated={(itemId, patch) => {
           setDetailMediaItem((prev) => (prev && prev.id === itemId ? { ...prev, ...patch } : prev));

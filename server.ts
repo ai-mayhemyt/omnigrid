@@ -1688,6 +1688,7 @@ async function startServer() {
     collectionName?: string;
     trailerKey?: string;
     trailerUrl?: string;
+    hasEmbeddedCover?: boolean;
   }
 
   const DEFAULT_TRANSCODING_CONFIG: TranscodingConfig = {
@@ -1880,6 +1881,7 @@ async function startServer() {
   const CONFIG_BACKUP_PATH = path.join(DATA_DIR, 'omnigrid-config.json.bak');
   const METADATA_CACHE_PATH = path.join(DATA_DIR, 'metadata-cache.json');
   const LYRICS_CACHE_PATH = path.join(DATA_DIR, 'lyrics-cache.json');
+  const AUDIO_TAG_CACHE_PATH = path.join(DATA_DIR, 'audio-tag-cache.json');
   const SERVER_CATALOG_CACHE_PATH = path.join(DATA_DIR, 'server-catalog-cache.json');
   const SERVER_INDEX_CACHE_PATH = path.join(DATA_DIR, 'server-index-cache.json');
   const THUMBS_DIR = path.join(DATA_DIR, 'thumbs');
@@ -2011,6 +2013,60 @@ async function startServer() {
       }
     }, 800);
   }
+
+  interface CachedAudioTag {
+    title?: string;
+    artist?: string;
+    albumArtist?: string;
+    album?: string;
+    albumSort?: string;
+    trackNumber?: number;
+    discNumber?: number;
+    durationSec?: number;
+    year?: string | number;
+    genres?: string[];
+    hasEmbeddedCover?: boolean;
+  }
+
+  const audioTagCache = new Map<string, CachedAudioTag>();
+  function loadAudioTagCacheFromDisk() {
+    try {
+      if (fs.existsSync(AUDIO_TAG_CACHE_PATH)) {
+        const raw = fs.readFileSync(AUDIO_TAG_CACHE_PATH, 'utf8');
+        const parsed = JSON.parse(raw) as Record<string, CachedAudioTag>;
+        if (parsed && typeof parsed === 'object') {
+          for (const [k, v] of Object.entries(parsed)) {
+            if (v && typeof v === 'object') audioTagCache.set(k, v);
+          }
+        }
+      }
+    } catch {
+      // Ignore corrupt audio tag cache
+    }
+  }
+  loadAudioTagCacheFromDisk();
+
+  let saveAudioTagCacheTimer: NodeJS.Timeout | null = null;
+  function scheduleSaveAudioTagCache() {
+    if (saveAudioTagCacheTimer) return;
+    saveAudioTagCacheTimer = setTimeout(() => {
+      saveAudioTagCacheTimer = null;
+      try {
+        const obj: Record<string, CachedAudioTag> = {};
+        let count = 0;
+        for (const [k, v] of audioTagCache.entries()) {
+          obj[k] = v;
+          count++;
+          if (count >= 120000) break;
+        }
+        writeJsonAtomic(AUDIO_TAG_CACHE_PATH, obj);
+      } catch {
+        // Ignore write error
+      }
+    }, 1800);
+  }
+
+  const siblingCoverDirCache = new Map<string, string | null>();
 
   function isMaskedSecret(value?: string): boolean {
     if (!value) return false;
@@ -2526,6 +2582,19 @@ async function startServer() {
     return { trackTitle: cleaned || raw };
   }
 
+  function normalizeAlbumTitleServer(raw?: string): string {
+    if (!raw) return '';
+    let s = raw.trim().replace(/\s+/g, ' ');
+    s = s
+      .replace(/\s*[\[(](?:disc|disk|cd|vol|volume)\s*#?\s*\d+(?:\s*(?:of|\/)\s*\d+)?[\])]\s*$/i, '')
+      .replace(/\s*[-:]\s*(?:disc|disk|cd)\s*#?\s*\d+\s*$/i, '')
+      .replace(
+        /\s*[\[(](?:explicit|clean|deluxe(?:\s+edition)?|expanded(?:\s+edition)?|remastered(?:\s+\d{4})?|anniversary(?:\s+edition)?)[\])]\s*$/i,
+        ''
+      );
+    return s.trim();
+  }
+
   function makeMetadataCacheKey(params: {
     kind: string;
     libraryKey?: string;
@@ -2543,7 +2612,7 @@ async function startServer() {
     if (params.kind === 'music' || params.libraryKey === 'music') {
       const albumArtist = (params.albumArtist || params.artist || '').trim().toLowerCase();
       const artist = (params.artist || '').trim().toLowerCase();
-      const album = (params.album || '').trim().toLowerCase();
+      const album = normalizeAlbumTitleServer(params.album).toLowerCase();
       if (album && album !== 'singles' && album !== 'single') {
         return `music_album::${albumArtist}::${album}`;
       }
@@ -3398,14 +3467,33 @@ async function startServer() {
     metadataBgRunning = true;
     (async () => {
       let enrichedCount = 0;
+      // Balance across cinema/tv, music albums, and books so music isn't starved
+      const uniqueByKind: {
+        cinema: typeof missing;
+        music: typeof missing;
+        other: typeof missing;
+      } = { cinema: [], music: [], other: [] };
       const seenKeys = new Set<string>();
       for (const item of missing) {
         if (seenKeys.has(item.cacheKey)) continue;
         seenKeys.add(item.cacheKey);
-        if (seenKeys.size > 500) break;
+        if (item.kind === 'music') {
+          if (uniqueByKind.music.length < 320) uniqueByKind.music.push(item);
+        } else if (item.kind === 'cinema') {
+          if (uniqueByKind.cinema.length < 400) uniqueByKind.cinema.push(item);
+        } else {
+          if (uniqueByKind.other.length < 120) uniqueByKind.other.push(item);
+        }
+      }
+      const balancedQueue = [
+        ...uniqueByKind.cinema,
+        ...uniqueByKind.music,
+        ...uniqueByKind.other,
+      ];
+      for (const item of balancedQueue) {
         const rec = await resolveOnlineMetadata(item, config, false);
         if (rec) enrichedCount++;
-        await new Promise((r) => setTimeout(r, 110));
+        await new Promise((r) => setTimeout(r, 90));
       }
       const seenEpKeys = new Set<string>();
       for (const ep of missingEpStills) {
@@ -3500,7 +3588,24 @@ async function startServer() {
   }
 
   const VIDEO_EXTS = new Set(['.mp4', '.mkv', '.webm', '.mov', '.m4v', '.avi', '.wmv', '.flv', '.ts', '.mpg', '.mpeg']);
-  const AUDIO_EXTS = new Set(['.mp3', '.flac', '.m4a', '.opus', '.ogg', '.wav', '.aac', '.wma', '.alac']);
+  const AUDIO_EXTS = new Set([
+    '.mp3',
+    '.flac',
+    '.m4a',
+    '.opus',
+    '.ogg',
+    '.oga',
+    '.wav',
+    '.aiff',
+    '.aif',
+    '.aac',
+    '.wma',
+    '.alac',
+    '.mp2',
+    '.wv',
+    '.ape',
+    '.m4r',
+  ]);
   const COMIC_EXTS = new Set(['.cbz', '.cbr']);
   const BOOK_EXTS = new Set(['.epub', '.pdf', '.mobi', '.azw3', '.cbz', '.cbr']);
   const AUDIOBOOK_EXTS = new Set(['.m4b', '.mp3', '.m4a', '.opus', '.ogg']);
@@ -3962,7 +4067,27 @@ async function startServer() {
     const queue: string[] = [resolvedRoot];
     const MAX_ITEMS = kind === 'music' || kind === 'audiobook' ? 100000 : 25000;
 
-    while (queue.length > 0 && items.length < MAX_ITEMS) {
+    interface CollectedScanEntry {
+      entryName: string;
+      fullPath: string;
+      currentDir: string;
+      ext: string;
+      fileStat: fs.Stats;
+      itemKind: 'cinema' | 'music' | 'book' | 'audiobook';
+      baseName: string;
+      relFromRoot: string;
+      relativePath: string;
+      relParts: string[];
+      parentFolder?: string;
+      grandparentFolder?: string;
+      isYtMode: boolean;
+      tagCacheKey: string;
+      parsedTag?: CachedAudioTag;
+    }
+
+    const collected: CollectedScanEntry[] = [];
+
+    while (queue.length > 0 && collected.length < MAX_ITEMS) {
       const currentDir = queue.shift()!;
       if (excludeSet.has(path.resolve(currentDir))) continue;
 
@@ -3974,7 +4099,7 @@ async function startServer() {
       }
 
       for (const entry of entries) {
-        if (items.length >= MAX_ITEMS) break;
+        if (collected.length >= MAX_ITEMS) break;
         if (entry.name.startsWith('.')) continue;
 
         const fullPath = path.join(currentDir, entry.name);
@@ -4031,382 +4156,494 @@ async function startServer() {
           }
         }
 
-        const id = makeServerFileId(fullPath, libraryKey);
-        const isGalleryImage =
-          (effectiveMode === 'gallery' || effectiveMode === 'shorts' || effectiveMode === 'mixed') &&
-          GALLERY_IMAGE_EXTS.has(ext);
-        const mediaType: 'video' | 'image' | undefined =
-          effectiveMode === 'gallery' || effectiveMode === 'shorts' || isGalleryImage
-            ? isGalleryImage
-              ? 'image'
-              : 'video'
+        const tagCacheKey = `${fullPath}::${fileStat.size}::${Math.trunc(fileStat.mtimeMs)}`;
+        const cachedTag =
+          useEmbeddedTags && (itemKind === 'music' || itemKind === 'audiobook')
+            ? audioTagCache.get(tagCacheKey)
             : undefined;
-        const artworkLibHint =
-          effectiveMode === 'tv' ? 'tv' : effectiveMode === 'youtube' ? 'youtube' : libraryKey;
-        const artworkPath = isGalleryImage
-          ? fullPath
-          : findSidecarArtwork(currentDir, baseName, artworkLibHint);
-        const thumbPath =
-          effectiveMode === 'tv' && !isGalleryImage
-            ? findEpisodeThumbSidecar(currentDir, baseName)
-            : undefined;
-        const backdropPath =
-          itemKind === 'cinema' && !isGalleryImage
-            ? findSidecarBackdrop(currentDir, baseName, artworkLibHint)
-            : undefined;
-        const logoPath =
-          itemKind === 'cinema' && !isGalleryImage
-            ? findSidecarLogo(currentDir, baseName, artworkLibHint)
-            : undefined;
-        const subtitlePath =
-          itemKind === 'cinema' && !isGalleryImage
-            ? findSidecarSubtitle(currentDir, baseName)
-            : undefined;
-        const lyricsPath = itemKind === 'music' ? findSidecarLyrics(currentDir, baseName) : undefined;
 
-        let title = baseName;
-        let seriesName: string | undefined;
-        let seasonNumber: number | undefined;
-        let episodeNumber: number | undefined;
-        let episodeTitle: string | undefined;
-        let artist: string | undefined;
-        let albumArtist: string | undefined;
-        let album: string | undefined;
-        let albumSort: string | undefined;
-        let trackNumber: number | undefined;
-        let discNumber: number | undefined;
-        let durationSec: number | undefined;
-        let year: string | number | undefined;
-        let overview: string | undefined;
-        let tagline: string | undefined;
-        let runtimeMin: number | undefined;
-        let cast: string[] | undefined;
-        let genres: string[] | undefined;
-        let rating: string | undefined;
-        let hasEmbeddedCover = false;
-
-        if (itemKind === 'music' || itemKind === 'audiobook') {
-          const isDiscDir = Boolean(
-            parentFolder && /^(?:cd|disc|disk|vol|volume)\s*0*\d+$/i.test(parentFolder)
-          );
-          const effectiveAlbumFolder = isDiscDir && grandparentFolder ? grandparentFolder : parentFolder;
-          const folderSplit = effectiveAlbumFolder?.includes(' - ')
-            ? effectiveAlbumFolder.split(' - ').map((s) => s.trim())
-            : null;
-          artist =
-            (isDiscDir ? relParts[relParts.length - 4] : grandparentFolder) ||
-            (folderSplit && folderSplit[0]) ||
-            undefined;
-          album = (folderSplit && folderSplit.slice(1).join(' - ')) || effectiveAlbumFolder || 'Single';
-
-          if (useEmbeddedTags) {
-            try {
-              const meta = await parseFile(fullPath, { skipCovers: items.length >= 2500 });
-              if (meta.common.title) title = meta.common.title.trim();
-              if (meta.common.artist) artist = meta.common.artist.trim();
-              else if (meta.common.albumArtist) artist = meta.common.albumArtist.trim();
-              if (meta.common.albumArtist) albumArtist = meta.common.albumArtist.trim();
-              if (meta.common.album) album = meta.common.album.trim();
-              if (meta.common.albumSort) albumSort = meta.common.albumSort.trim();
-              if (typeof meta.common.trackNumber === 'number' && meta.common.trackNumber > 0) {
-                trackNumber = meta.common.trackNumber;
-              }
-              if (typeof meta.common.discNumber === 'number' && meta.common.discNumber > 0) {
-                discNumber = meta.common.discNumber;
-              }
-              if (meta.common.year) {
-                year = meta.common.year;
-              } else if (meta.common.originalYear) {
-                year = meta.common.originalYear;
-              } else if (meta.common.date || meta.common.releaseDate) {
-                const yrMatch = String(meta.common.date || meta.common.releaseDate).match(/\b(19\d{2}|20\d{2})\b/);
-                if (yrMatch) year = Number(yrMatch[1]);
-              }
-              if (meta.common.genres?.length) genres = meta.common.genres;
-              if (typeof meta.format.duration === 'number' && meta.format.duration > 0) {
-                durationSec = Math.round(meta.format.duration);
-                runtimeMin = Math.max(1, Math.round(meta.format.duration / 60));
-              }
-              if (meta.common.picture && meta.common.picture.length > 0) {
-                hasEmbeddedCover = true;
-              }
-            } catch {
-              // Ignore unreadable audio headers
-            }
-          }
-
-          if (!artist) {
-            const parsedTrack = normalizeArtistTrackString(baseName);
-            if (parsedTrack.artist) {
-              artist = parsedTrack.artist;
-              if (title === baseName) title = parsedTrack.trackTitle;
-            }
-          }
-          if (!albumArtist && artist) albumArtist = artist;
-        } else if (isYtMode) {
-          artist = parentFolder;
-          title = baseName.replace(/\s*\[[A-Za-z0-9_-]{11}\]\s*$/g, '').trim() || baseName;
-        } else if (itemKind === 'cinema') {
-          const parsed = parseTitleAndYear(baseName);
-          year = parsed.year;
-          if (effectiveMode === 'tv') {
-            const tvParsed = parseTvEpisodeServer(relativePath, baseName);
-            seriesName = tvParsed.seriesName;
-            seasonNumber = tvParsed.seasonNumber;
-            episodeNumber = tvParsed.episodeNumber;
-            episodeTitle = tvParsed.episodeTitle;
-            title = tvParsed.cleanDisplayTitle;
-          } else {
-            title = parsed.cleanTitle || baseName;
-          }
-          if (useEmbeddedTags) {
-            const nfo = findSidecarNfo(currentDir, baseName, artworkLibHint);
-            if (nfo) {
-              if (effectiveMode === 'tv') {
-                if (nfo.title && episodeTitle === seriesName) episodeTitle = nfo.title;
-              } else if (nfo.title) {
-                title = nfo.title;
-              }
-              if (nfo.overview) overview = nfo.overview;
-              if (nfo.year) year = nfo.year;
-              if (nfo.rating) rating = nfo.rating;
-              if (nfo.genres) genres = nfo.genres;
-            }
-          }
-        }
-
-        const cacheKey = makeMetadataCacheKey({
-          kind: itemKind,
-          libraryKey: effectiveMode === 'tv' ? 'tv' : artworkLibHint,
-          title,
-          artist,
-          albumArtist,
-          album,
-          year,
+        collected.push({
+          entryName: entry.name,
+          fullPath,
+          currentDir,
+          ext,
+          fileStat,
+          itemKind,
+          baseName,
+          relFromRoot,
           relativePath,
-        });
-        const idOverride = metadataCache.get(`id::${id}`);
-        const cachedMeta = idOverride || metadataCache.get(cacheKey);
-        const epCacheKey =
-          effectiveMode === 'tv' && seriesName
-            ? makeTvEpisodeCacheKey(seriesName, seasonNumber, episodeNumber)
-            : null;
-        const cachedEpMeta = epCacheKey ? metadataCache.get(epCacheKey) : undefined;
-
-        if (idOverride) {
-          if (idOverride.title) title = idOverride.title;
-          if (idOverride.seriesName) seriesName = idOverride.seriesName;
-          if (idOverride.artist !== undefined) artist = idOverride.artist || undefined;
-          if (idOverride.album !== undefined) album = idOverride.album || undefined;
-          if (idOverride.year !== undefined) year = idOverride.year || undefined;
-          if (idOverride.overview !== undefined) overview = idOverride.overview || undefined;
-          if (idOverride.tagline !== undefined) tagline = idOverride.tagline || undefined;
-          if (idOverride.runtimeMin !== undefined) runtimeMin = idOverride.runtimeMin;
-          if (idOverride.cast !== undefined) cast = idOverride.cast;
-          if (idOverride.genres !== undefined) genres = idOverride.genres;
-          if (idOverride.rating !== undefined) rating = idOverride.rating || undefined;
-        } else if (cachedMeta) {
-          if (effectiveMode === 'movies' && cachedMeta.title) {
-            title = cachedMeta.title;
-          }
-          if (effectiveMode === 'tv' && cachedMeta.seriesName) {
-            seriesName = cachedMeta.seriesName;
-          }
-          if (!artist && cachedMeta.artist) artist = cachedMeta.artist;
-          if ((!album || album === 'Single') && cachedMeta.album) album = cachedMeta.album;
-          if (!year && cachedMeta.year) year = cachedMeta.year;
-          if (!overview && cachedMeta.overview) overview = cachedMeta.overview;
-          if (!tagline && cachedMeta.tagline) tagline = cachedMeta.tagline;
-          if (!runtimeMin && cachedMeta.runtimeMin) runtimeMin = cachedMeta.runtimeMin;
-          if (!cast && cachedMeta.cast) cast = cachedMeta.cast;
-          if (!genres && cachedMeta.genres) genres = cachedMeta.genres;
-          if (!rating && cachedMeta.rating) rating = cachedMeta.rating;
-        }
-
-        if (effectiveMode === 'tv' && cachedEpMeta) {
-          if (cachedEpMeta.episodeTitle) {
-            episodeTitle = cachedEpMeta.episodeTitle;
-            const code =
-              seasonNumber !== undefined && episodeNumber !== undefined
-                ? `S${String(seasonNumber).padStart(2, '0')}E${String(episodeNumber).padStart(2, '0')}`
-                : '';
-            title = code ? `${code} · ${episodeTitle}` : episodeTitle;
-          }
-          if (cachedEpMeta.episodeOverview) overview = cachedEpMeta.episodeOverview;
-          if (!runtimeMin && cachedEpMeta.runtimeMin) runtimeMin = cachedEpMeta.runtimeMin;
-        }
-
-        const posterUrl = cachedMeta?.posterUrl;
-        const episodeStillUrl = cachedEpMeta?.episodeStillUrl;
-        const backdropUrl = cachedMeta?.backdropUrl;
-        const logoUrl = cachedMeta?.logoUrl;
-        const manualPoster = Boolean(idOverride?.posterUrl);
-        const manualBackdrop = Boolean(idOverride?.backdropUrl);
-        const manualLogo = Boolean(idOverride?.logoUrl);
-
-        const hayLower = `${title} ${entry.name} ${relativePath}`.toLowerCase();
-        const dimRecord = isYtMode ? metadataCache.get(`dim::${id}`) : undefined;
-        const infoMeta =
-          isYtMode && !isGalleryImage ? inspectYtdlpInfoJson(currentDir, baseName) : null;
-        if (infoMeta?.cleanTitle && !idOverride) {
-          title = infoMeta.cleanTitle;
-        }
-        if (infoMeta?.creatorName) {
-          artist = infoMeta.creatorName;
-        }
-        const creatorHandle = infoMeta?.creatorHandle;
-        const creatorChannelId = infoMeta?.creatorChannelId;
-        const creatorUrl = infoMeta?.creatorUrl;
-        const creatorPlatform = infoMeta?.creatorPlatform;
-        const collectionName = cachedMeta?.collectionName;
-        const trailerKey = cachedMeta?.trailerKey;
-        const trailerUrl = cachedMeta?.trailerUrl;
-
-        const aspectRatio = dimRecord?.aspectRatio ?? infoMeta?.aspectRatio;
-        const isShort =
-          ((effectiveMode === 'gallery' || effectiveMode === 'shorts') && !isGalleryImage) ||
-          Boolean(dimRecord?.isShort) ||
-          Boolean(infoMeta?.isShort) ||
-          (typeof aspectRatio === 'number' && aspectRatio > 0 && aspectRatio < 0.88) ||
-          hayLower.includes('#short') ||
-          hayLower.includes('/shorts/') ||
-          hayLower.includes('/tiktok/') ||
-          hayLower.includes('tiktok') ||
-          hayLower.includes('reels');
-
-        serverFileIndex.set(id, {
-          id,
-          filePath: fullPath,
-          libraryKey,
-          kind: itemKind,
-          title,
-          seriesName,
-          seasonNumber,
-          episodeNumber,
-          episodeTitle,
-          artist,
-          albumArtist,
-          album,
-          albumSort,
-          trackNumber,
-          discNumber,
-          durationSec,
-          year,
-          overview,
-          tagline,
-          runtimeMin,
-          cast,
-          genres,
-          rating,
-          artworkPath,
-          thumbPath,
-          backdropPath,
-          logoPath,
-          posterUrl,
-          episodeStillUrl,
-          backdropUrl,
-          logoUrl,
-          manualPoster,
-          manualBackdrop,
-          manualLogo,
-          subtitlePath,
-          lyricsPath,
-          extension: ext,
-          isShort,
-          aspectRatio,
-          mediaType,
-          creatorHandle,
-          creatorChannelId,
-          creatorUrl,
-          creatorPlatform,
-          collectionName,
-          trailerKey,
-          trailerUrl,
-        });
-
-        const stamp = cachedMeta?.updatedAt ? `&v=${cachedMeta.updatedAt}` : '';
-        const hasVideoThumbCapability = itemKind === 'cinema' && !isGalleryImage && VIDEO_EXTS.has(ext);
-        const resolvedArtworkUrl =
-          artworkPath ||
-          hasEmbeddedCover ||
-          posterUrl ||
-          hasVideoThumbCapability ||
-          itemKind === 'music' ||
-          itemKind === 'audiobook'
-            ? `/api/server/artwork?id=${encodeURIComponent(id)}${stamp}`
-            : undefined;
-        const resolvedThumbUrl = hasVideoThumbCapability
-          ? `/api/server/artwork?id=${encodeURIComponent(id)}&variant=thumb${stamp}`
-          : resolvedArtworkUrl;
-        const resolvedBackdropUrl =
-          backdropPath || backdropUrl || hasVideoThumbCapability
-            ? `/api/server/artwork?id=${encodeURIComponent(id)}&variant=backdrop${stamp}`
-            : undefined;
-        const resolvedLogoUrl =
-          logoPath || logoUrl
-            ? `/api/server/artwork?id=${encodeURIComponent(id)}&variant=logo${stamp}`
-            : undefined;
-
-        items.push({
-          id,
-          kind: itemKind,
-          sourceLibrary: libraryKey,
-          filename: entry.name,
-          extension: ext,
-          relativePath,
-          sizeBytes: fileStat.size,
-          modifiedAt: fileStat.mtime.toISOString(),
-          title,
-          seriesName,
-          seasonNumber,
-          episodeNumber,
-          episodeTitle,
-          artist: artist || (itemKind === 'music' ? 'Unknown Artist' : undefined),
-          albumArtist: albumArtist || (itemKind === 'music' ? artist || 'Unknown Artist' : undefined),
-          album: itemKind === 'music' ? album || 'Single' : undefined,
-          albumSort,
-          trackNumber,
-          discNumber,
-          durationSec,
-          year,
-          description: overview,
-          tagline,
-          runtimeMin,
-          cast,
-          genres,
-          rating,
-          isShort,
-          aspectRatio,
-          mediaType,
-          creatorHandle,
-          creatorChannelId,
-          creatorUrl,
-          creatorPlatform,
-          collectionName,
-          trailerKey,
-          trailerUrl,
-          streamUrl: `/api/server/stream?id=${encodeURIComponent(id)}`,
-          downloadUrl: `/api/server/stream?id=${encodeURIComponent(id)}&download=1`,
-          artworkUrl: resolvedArtworkUrl,
-          thumbUrl: resolvedThumbUrl,
-          backdropUrl: resolvedBackdropUrl,
-          logoUrl: resolvedLogoUrl,
-          subtitleUrl: subtitlePath
-            ? `/api/server/subtitle?id=${encodeURIComponent(id)}`
-            : undefined,
-          lyricsUrl:
-            itemKind === 'music' || lyricsPath
-              ? `/api/server/lyrics?id=${encodeURIComponent(id)}`
-              : undefined,
-          chaptersUrl:
-            ext === '.epub' ? `/api/server/epub/chapters?id=${encodeURIComponent(id)}` : undefined,
-          pagesUrl:
-            ext === '.cbz' ? `/api/server/cbz/pages?id=${encodeURIComponent(id)}` : undefined,
-          _cacheKey: cacheKey,
-          _fullPath: fullPath,
-          _rootDir: resolvedRoot,
+          relParts,
+          parentFolder,
+          grandparentFolder,
+          isYtMode,
+          tagCacheKey,
+          parsedTag: cachedTag,
         });
       }
+    }
+
+    // Parse uncached audio metadata in bounded concurrent batches so multi-thousand track libraries scan quickly
+    if (useEmbeddedTags) {
+      const uncachedAudio = collected.filter(
+        (c) => (c.itemKind === 'music' || c.itemKind === 'audiobook') && !c.parsedTag
+      );
+      if (uncachedAudio.length > 0) {
+        let cursor = 0;
+        let audioCacheDirty = false;
+        const CONCURRENCY = 10;
+        const workers = Array.from(
+          { length: Math.min(CONCURRENCY, uncachedAudio.length) },
+          async () => {
+            while (cursor < uncachedAudio.length) {
+              const idx = cursor++;
+              const rec = uncachedAudio[idx];
+              if (!rec) break;
+              try {
+                const skipCovers = rec.fileStat.size > 160 * 1024 * 1024;
+                const meta = await parseFile(rec.fullPath, { skipCovers, duration: true });
+                const resolvedArtist =
+                  meta.common.artist?.trim() ||
+                  meta.common.artists?.filter(Boolean).join(', ') ||
+                  meta.common.albumArtist?.trim() ||
+                  meta.common.albumArtists?.filter(Boolean).join(', ') ||
+                  undefined;
+                const resolvedAlbumArtist =
+                  meta.common.albumArtist?.trim() ||
+                  meta.common.albumArtists?.filter(Boolean).join(', ') ||
+                  undefined;
+                let parsedYear: string | number | undefined;
+                if (meta.common.year) {
+                  parsedYear = meta.common.year;
+                } else if (meta.common.originalYear) {
+                  parsedYear = meta.common.originalYear;
+                } else if (meta.common.date || meta.common.releaseDate) {
+                  const yrMatch = String(meta.common.date || meta.common.releaseDate).match(
+                    /\b(19\d{2}|20\d{2})\b/
+                  );
+                  if (yrMatch) parsedYear = Number(yrMatch[1]);
+                }
+                const parsed: CachedAudioTag = {
+                  title: meta.common.title?.trim() || undefined,
+                  artist: resolvedArtist,
+                  albumArtist: resolvedAlbumArtist,
+                  album: meta.common.album?.trim() || undefined,
+                  albumSort: meta.common.albumSort?.trim() || undefined,
+                  trackNumber:
+                    typeof meta.common.trackNumber === 'number' && meta.common.trackNumber > 0
+                      ? meta.common.trackNumber
+                      : undefined,
+                  discNumber:
+                    typeof meta.common.discNumber === 'number' && meta.common.discNumber > 0
+                      ? meta.common.discNumber
+                      : undefined,
+                  durationSec:
+                    typeof meta.format.duration === 'number' && meta.format.duration > 0
+                      ? Math.round(meta.format.duration)
+                      : undefined,
+                  year: parsedYear,
+                  genres: meta.common.genres?.length ? meta.common.genres : undefined,
+                  hasEmbeddedCover: Boolean(meta.common.picture && meta.common.picture.length > 0),
+                };
+                rec.parsedTag = parsed;
+                audioTagCache.set(rec.tagCacheKey, parsed);
+                audioCacheDirty = true;
+              } catch {
+                const emptyTag: CachedAudioTag = {};
+                rec.parsedTag = emptyTag;
+                audioTagCache.set(rec.tagCacheKey, emptyTag);
+                audioCacheDirty = true;
+              }
+            }
+          }
+        );
+        await Promise.all(workers);
+        if (audioCacheDirty) {
+          scheduleSaveAudioTagCache();
+        }
+      }
+    }
+
+    for (const c of collected) {
+      const {
+        entryName,
+        fullPath,
+        currentDir,
+        ext,
+        fileStat,
+        itemKind,
+        baseName,
+        relativePath,
+        relParts,
+        parentFolder,
+        grandparentFolder,
+        isYtMode,
+        parsedTag,
+      } = c;
+
+      const id = makeServerFileId(fullPath, libraryKey);
+      const isGalleryImage =
+        (effectiveMode === 'gallery' || effectiveMode === 'shorts' || effectiveMode === 'mixed') &&
+        GALLERY_IMAGE_EXTS.has(ext);
+      const mediaType: 'video' | 'image' | undefined =
+        effectiveMode === 'gallery' || effectiveMode === 'shorts' || isGalleryImage
+          ? isGalleryImage
+            ? 'image'
+            : 'video'
+          : undefined;
+      const artworkLibHint =
+        effectiveMode === 'tv' ? 'tv' : effectiveMode === 'youtube' ? 'youtube' : libraryKey;
+      const artworkPath = isGalleryImage
+        ? fullPath
+        : findSidecarArtwork(currentDir, baseName, artworkLibHint);
+      const thumbPath =
+        effectiveMode === 'tv' && !isGalleryImage
+          ? findEpisodeThumbSidecar(currentDir, baseName)
+          : undefined;
+      const backdropPath =
+        itemKind === 'cinema' && !isGalleryImage
+          ? findSidecarBackdrop(currentDir, baseName, artworkLibHint)
+          : undefined;
+      const logoPath =
+        itemKind === 'cinema' && !isGalleryImage
+          ? findSidecarLogo(currentDir, baseName, artworkLibHint)
+          : undefined;
+      const subtitlePath =
+        itemKind === 'cinema' && !isGalleryImage
+          ? findSidecarSubtitle(currentDir, baseName)
+          : undefined;
+      const lyricsPath = itemKind === 'music' ? findSidecarLyrics(currentDir, baseName) : undefined;
+
+      let title = baseName;
+      let seriesName: string | undefined;
+      let seasonNumber: number | undefined;
+      let episodeNumber: number | undefined;
+      let episodeTitle: string | undefined;
+      let artist: string | undefined;
+      let albumArtist: string | undefined;
+      let album: string | undefined;
+      let albumSort: string | undefined;
+      let trackNumber: number | undefined;
+      let discNumber: number | undefined;
+      let durationSec: number | undefined;
+      let year: string | number | undefined;
+      let overview: string | undefined;
+      let tagline: string | undefined;
+      let runtimeMin: number | undefined;
+      let cast: string[] | undefined;
+      let genres: string[] | undefined;
+      let rating: string | undefined;
+      let hasEmbeddedCover = false;
+
+      if (itemKind === 'music' || itemKind === 'audiobook') {
+        const isDiscDir = Boolean(
+          parentFolder && /^(?:cd|disc|disk|vol|volume)\s*0*\d+$/i.test(parentFolder)
+        );
+        const effectiveAlbumFolder = isDiscDir && grandparentFolder ? grandparentFolder : parentFolder;
+        const folderSplit = effectiveAlbumFolder?.includes(' - ')
+          ? effectiveAlbumFolder.split(' - ').map((s) => s.trim())
+          : null;
+        artist =
+          (isDiscDir ? relParts[relParts.length - 4] : grandparentFolder) ||
+          (folderSplit && folderSplit[0]) ||
+          undefined;
+        album = (folderSplit && folderSplit.slice(1).join(' - ')) || effectiveAlbumFolder || 'Single';
+
+        if (parsedTag) {
+          if (parsedTag.title) title = parsedTag.title;
+          if (parsedTag.artist) artist = parsedTag.artist;
+          else if (parsedTag.albumArtist) artist = parsedTag.albumArtist;
+          if (parsedTag.albumArtist) albumArtist = parsedTag.albumArtist;
+          if (parsedTag.album) album = parsedTag.album;
+          if (parsedTag.albumSort) albumSort = parsedTag.albumSort;
+          if (typeof parsedTag.trackNumber === 'number' && parsedTag.trackNumber > 0) {
+            trackNumber = parsedTag.trackNumber;
+          }
+          if (typeof parsedTag.discNumber === 'number' && parsedTag.discNumber > 0) {
+            discNumber = parsedTag.discNumber;
+          }
+          if (parsedTag.year) year = parsedTag.year;
+          if (parsedTag.genres?.length) genres = parsedTag.genres;
+          if (typeof parsedTag.durationSec === 'number' && parsedTag.durationSec > 0) {
+            durationSec = parsedTag.durationSec;
+            runtimeMin = Math.max(1, Math.round(parsedTag.durationSec / 60));
+          }
+          if (parsedTag.hasEmbeddedCover) {
+            hasEmbeddedCover = true;
+          }
+        }
+
+        if (!artist) {
+          const parsedTrack = normalizeArtistTrackString(baseName);
+          if (parsedTrack.artist) {
+            artist = parsedTrack.artist;
+            if (title === baseName) title = parsedTrack.trackTitle;
+          }
+        }
+        if (!albumArtist && artist) albumArtist = artist;
+      } else if (isYtMode) {
+        artist = parentFolder;
+        title = baseName.replace(/\s*\[[A-Za-z0-9_-]{11}\]\s*$/g, '').trim() || baseName;
+      } else if (itemKind === 'cinema') {
+        const parsed = parseTitleAndYear(baseName);
+        year = parsed.year;
+        if (effectiveMode === 'tv') {
+          const tvParsed = parseTvEpisodeServer(relativePath, baseName);
+          seriesName = tvParsed.seriesName;
+          seasonNumber = tvParsed.seasonNumber;
+          episodeNumber = tvParsed.episodeNumber;
+          episodeTitle = tvParsed.episodeTitle;
+          title = tvParsed.cleanDisplayTitle;
+        } else {
+          title = parsed.cleanTitle || baseName;
+        }
+        if (useEmbeddedTags) {
+          const nfo = findSidecarNfo(currentDir, baseName, artworkLibHint);
+          if (nfo) {
+            if (effectiveMode === 'tv') {
+              if (nfo.title && episodeTitle === seriesName) episodeTitle = nfo.title;
+            } else if (nfo.title) {
+              title = nfo.title;
+            }
+            if (nfo.overview) overview = nfo.overview;
+            if (nfo.year) year = nfo.year;
+            if (nfo.rating) rating = nfo.rating;
+            if (nfo.genres) genres = nfo.genres;
+          }
+        }
+      }
+
+      const cacheKey = makeMetadataCacheKey({
+        kind: itemKind,
+        libraryKey: effectiveMode === 'tv' ? 'tv' : artworkLibHint,
+        title,
+        artist,
+        albumArtist,
+        album,
+        year,
+        relativePath,
+      });
+      const idOverride = metadataCache.get(`id::${id}`);
+      const cachedMeta = idOverride || metadataCache.get(cacheKey);
+      const epCacheKey =
+        effectiveMode === 'tv' && seriesName
+          ? makeTvEpisodeCacheKey(seriesName, seasonNumber, episodeNumber)
+          : null;
+      const cachedEpMeta = epCacheKey ? metadataCache.get(epCacheKey) : undefined;
+
+      if (idOverride) {
+        if (idOverride.title) title = idOverride.title;
+        if (idOverride.seriesName) seriesName = idOverride.seriesName;
+        if (idOverride.artist !== undefined) artist = idOverride.artist || undefined;
+        if (idOverride.album !== undefined) album = idOverride.album || undefined;
+        if (idOverride.year !== undefined) year = idOverride.year || undefined;
+        if (idOverride.overview !== undefined) overview = idOverride.overview || undefined;
+        if (idOverride.tagline !== undefined) tagline = idOverride.tagline || undefined;
+        if (idOverride.runtimeMin !== undefined) runtimeMin = idOverride.runtimeMin;
+        if (idOverride.cast !== undefined) cast = idOverride.cast;
+        if (idOverride.genres !== undefined) genres = idOverride.genres;
+        if (idOverride.rating !== undefined) rating = idOverride.rating || undefined;
+      } else if (cachedMeta) {
+        if (effectiveMode === 'movies' && cachedMeta.title) {
+          title = cachedMeta.title;
+        }
+        if (effectiveMode === 'tv' && cachedMeta.seriesName) {
+          seriesName = cachedMeta.seriesName;
+        }
+        if (!artist && cachedMeta.artist) artist = cachedMeta.artist;
+        if ((!album || album === 'Single') && cachedMeta.album) album = cachedMeta.album;
+        if (!year && cachedMeta.year) year = cachedMeta.year;
+        if (!overview && cachedMeta.overview) overview = cachedMeta.overview;
+        if (!tagline && cachedMeta.tagline) tagline = cachedMeta.tagline;
+        if (!runtimeMin && cachedMeta.runtimeMin) runtimeMin = cachedMeta.runtimeMin;
+        if (!cast && cachedMeta.cast) cast = cachedMeta.cast;
+        if (!genres && cachedMeta.genres) genres = cachedMeta.genres;
+        if (!rating && cachedMeta.rating) rating = cachedMeta.rating;
+      }
+
+      if (effectiveMode === 'tv' && cachedEpMeta) {
+        if (cachedEpMeta.episodeTitle) {
+          episodeTitle = cachedEpMeta.episodeTitle;
+          const code =
+            seasonNumber !== undefined && episodeNumber !== undefined
+              ? `S${String(seasonNumber).padStart(2, '0')}E${String(episodeNumber).padStart(2, '0')}`
+              : '';
+          title = code ? `${code} · ${episodeTitle}` : episodeTitle;
+        }
+        if (cachedEpMeta.episodeOverview) overview = cachedEpMeta.episodeOverview;
+        if (!runtimeMin && cachedEpMeta.runtimeMin) runtimeMin = cachedEpMeta.runtimeMin;
+      }
+
+      const posterUrl = cachedMeta?.posterUrl;
+      const episodeStillUrl = cachedEpMeta?.episodeStillUrl;
+      const backdropUrl = cachedMeta?.backdropUrl;
+      const logoUrl = cachedMeta?.logoUrl;
+      const manualPoster = Boolean(idOverride?.posterUrl);
+      const manualBackdrop = Boolean(idOverride?.backdropUrl);
+      const manualLogo = Boolean(idOverride?.logoUrl);
+
+      const hayLower = `${title} ${entryName} ${relativePath}`.toLowerCase();
+      const dimRecord = isYtMode ? metadataCache.get(`dim::${id}`) : undefined;
+      const infoMeta =
+        isYtMode && !isGalleryImage ? inspectYtdlpInfoJson(currentDir, baseName) : null;
+      if (infoMeta?.cleanTitle && !idOverride) {
+        title = infoMeta.cleanTitle;
+      }
+      if (infoMeta?.creatorName) {
+        artist = infoMeta.creatorName;
+      }
+      const creatorHandle = infoMeta?.creatorHandle;
+      const creatorChannelId = infoMeta?.creatorChannelId;
+      const creatorUrl = infoMeta?.creatorUrl;
+      const creatorPlatform = infoMeta?.creatorPlatform;
+      const collectionName = cachedMeta?.collectionName;
+      const trailerKey = cachedMeta?.trailerKey;
+      const trailerUrl = cachedMeta?.trailerUrl;
+
+      const aspectRatio = dimRecord?.aspectRatio ?? infoMeta?.aspectRatio;
+      const isShort =
+        ((effectiveMode === 'gallery' || effectiveMode === 'shorts') && !isGalleryImage) ||
+        Boolean(dimRecord?.isShort) ||
+        Boolean(infoMeta?.isShort) ||
+        (typeof aspectRatio === 'number' && aspectRatio > 0 && aspectRatio < 0.88) ||
+        hayLower.includes('#short') ||
+        hayLower.includes('/shorts/') ||
+        hayLower.includes('/tiktok/') ||
+        hayLower.includes('tiktok') ||
+        hayLower.includes('reels');
+
+      serverFileIndex.set(id, {
+        id,
+        filePath: fullPath,
+        libraryKey,
+        kind: itemKind,
+        title,
+        seriesName,
+        seasonNumber,
+        episodeNumber,
+        episodeTitle,
+        artist,
+        albumArtist,
+        album,
+        albumSort,
+        trackNumber,
+        discNumber,
+        durationSec,
+        year,
+        overview,
+        tagline,
+        runtimeMin,
+        cast,
+        genres,
+        rating,
+        artworkPath,
+        thumbPath,
+        backdropPath,
+        logoPath,
+        posterUrl,
+        episodeStillUrl,
+        backdropUrl,
+        logoUrl,
+        manualPoster,
+        manualBackdrop,
+        manualLogo,
+        subtitlePath,
+        lyricsPath,
+        extension: ext,
+        isShort,
+        aspectRatio,
+        mediaType,
+        creatorHandle,
+        creatorChannelId,
+        creatorUrl,
+        creatorPlatform,
+        collectionName,
+        trailerKey,
+        trailerUrl,
+        hasEmbeddedCover,
+      });
+
+      const stamp = cachedMeta?.updatedAt ? `&v=${cachedMeta.updatedAt}` : '';
+      const hasVideoThumbCapability = itemKind === 'cinema' && !isGalleryImage && VIDEO_EXTS.has(ext);
+      const resolvedArtworkUrl =
+        artworkPath ||
+        hasEmbeddedCover ||
+        posterUrl ||
+        hasVideoThumbCapability ||
+        itemKind === 'music' ||
+        itemKind === 'audiobook'
+          ? `/api/server/artwork?id=${encodeURIComponent(id)}${stamp}`
+          : undefined;
+      const resolvedThumbUrl = hasVideoThumbCapability
+        ? `/api/server/artwork?id=${encodeURIComponent(id)}&variant=thumb${stamp}`
+        : resolvedArtworkUrl;
+      const resolvedBackdropUrl =
+        backdropPath || backdropUrl || hasVideoThumbCapability
+          ? `/api/server/artwork?id=${encodeURIComponent(id)}&variant=backdrop${stamp}`
+          : undefined;
+      const resolvedLogoUrl =
+        logoPath || logoUrl
+          ? `/api/server/artwork?id=${encodeURIComponent(id)}&variant=logo${stamp}`
+          : undefined;
+
+      items.push({
+        id,
+        kind: itemKind,
+        sourceLibrary: libraryKey,
+        filename: entryName,
+        extension: ext,
+        relativePath,
+        sizeBytes: fileStat.size,
+        modifiedAt: fileStat.mtime.toISOString(),
+        title,
+        seriesName,
+        seasonNumber,
+        episodeNumber,
+        episodeTitle,
+        artist: artist || (itemKind === 'music' ? 'Unknown Artist' : undefined),
+        albumArtist: albumArtist || (itemKind === 'music' ? artist || 'Unknown Artist' : undefined),
+        album: itemKind === 'music' ? album || 'Single' : undefined,
+        albumSort,
+        trackNumber,
+        discNumber,
+        durationSec,
+        year,
+        description: overview,
+        tagline,
+        runtimeMin,
+        cast,
+        genres,
+        rating,
+        isShort,
+        aspectRatio,
+        mediaType,
+        creatorHandle,
+        creatorChannelId,
+        creatorUrl,
+        creatorPlatform,
+        collectionName,
+        trailerKey,
+        trailerUrl,
+        streamUrl: `/api/server/stream?id=${encodeURIComponent(id)}`,
+        downloadUrl: `/api/server/stream?id=${encodeURIComponent(id)}&download=1`,
+        artworkUrl: resolvedArtworkUrl,
+        thumbUrl: resolvedThumbUrl,
+        backdropUrl: resolvedBackdropUrl,
+        logoUrl: resolvedLogoUrl,
+        subtitleUrl: subtitlePath
+          ? `/api/server/subtitle?id=${encodeURIComponent(id)}`
+          : undefined,
+        lyricsUrl:
+          itemKind === 'music' || lyricsPath
+            ? `/api/server/lyrics?id=${encodeURIComponent(id)}`
+            : undefined,
+        chaptersUrl:
+          ext === '.epub' ? `/api/server/epub/chapters?id=${encodeURIComponent(id)}` : undefined,
+        pagesUrl:
+          ext === '.cbz' ? `/api/server/cbz/pages?id=${encodeURIComponent(id)}` : undefined,
+        _cacheKey: cacheKey,
+        _fullPath: fullPath,
+        _rootDir: resolvedRoot,
+      });
     }
 
     const sortMusicByMetadata = (
@@ -4521,6 +4758,7 @@ async function startServer() {
 
   async function scanAllServerLibraries(config: ServerDirectoryConfig) {
     serverFileIndex.clear();
+    siblingCoverDirCache.clear();
     const getDirs = (
       single: string,
       multi?: string[]
@@ -6695,7 +6933,80 @@ async function startServer() {
     // 3. Cached/fetched Jellyfin-style online poster (proxy via server so remote CORS/referrers never fail)
     if (await sendRemoteOrDataImage(entry.posterUrl, res)) return;
 
-    // 4. Episode still / Video frame thumbnail fallback so videos never show blank icon boxes
+    // 4. Sibling album/folder artwork fallback for music/audiobook tracks missing embedded covers
+    if (entry.kind === 'music' || entry.kind === 'audiobook') {
+      const entryDir = path.dirname(entry.filePath);
+      const cachedHint = siblingCoverDirCache.get(entryDir);
+      if (cachedHint && fs.existsSync(cachedHint)) {
+        const hintExt = path.extname(cachedHint).toLowerCase();
+        if (['.jpg', '.jpeg', '.png', '.webp', '.gif'].includes(hintExt)) {
+          res.setHeader('Content-Type', getMimeType(hintExt));
+          res.setHeader('Cache-Control', 'public, max-age=3600');
+          fs.createReadStream(cachedHint).pipe(res);
+          return;
+        }
+        try {
+          const meta = await parseFile(cachedHint, { skipCovers: false });
+          const pic = meta.common.picture?.[0];
+          if (pic?.data) {
+            res.setHeader('Content-Type', pic.format || 'image/jpeg');
+            res.setHeader('Cache-Control', 'public, max-age=3600');
+            res.send(Buffer.from(pic.data));
+            return;
+          }
+        } catch {
+          // Ignore stale hint
+        }
+      }
+
+      if (cachedHint !== null) {
+        const normAlbum = normalizeAlbumTitleServer(entry.album).toLowerCase();
+        const isGenericAlbum = !normAlbum || normAlbum === 'single' || normAlbum === 'singles';
+        const siblings: IndexedServerFile[] = [];
+        for (const candidate of serverFileIndex.values()) {
+          if (candidate.id === entry.id || candidate.kind !== entry.kind) continue;
+          const sameDir = path.dirname(candidate.filePath) === entryDir;
+          const sameAlbum =
+            !isGenericAlbum &&
+            normalizeAlbumTitleServer(candidate.album).toLowerCase() === normAlbum;
+          if (sameDir || sameAlbum) {
+            siblings.push(candidate);
+          }
+        }
+        siblings.sort((a, b) => Number(Boolean(b.hasEmbeddedCover)) - Number(Boolean(a.hasEmbeddedCover)));
+
+        for (const sib of siblings.slice(0, 12)) {
+          if (sib.artworkPath && fs.existsSync(sib.artworkPath)) {
+            siblingCoverDirCache.set(entryDir, sib.artworkPath);
+            res.setHeader('Content-Type', getMimeType(path.extname(sib.artworkPath)));
+            res.setHeader('Cache-Control', 'public, max-age=3600');
+            fs.createReadStream(sib.artworkPath).pipe(res);
+            return;
+          }
+          if (sib.posterUrl && (await sendRemoteOrDataImage(sib.posterUrl, res))) {
+            return;
+          }
+          if (sib.hasEmbeddedCover !== false && fs.existsSync(sib.filePath)) {
+            try {
+              const sibMeta = await parseFile(sib.filePath, { skipCovers: false });
+              const sibPic = sibMeta.common.picture?.[0];
+              if (sibPic?.data) {
+                siblingCoverDirCache.set(entryDir, sib.filePath);
+                res.setHeader('Content-Type', sibPic.format || 'image/jpeg');
+                res.setHeader('Cache-Control', 'public, max-age=3600');
+                res.send(Buffer.from(sibPic.data));
+                return;
+              }
+            } catch {
+              // Ignore sibling parse failure
+            }
+          }
+        }
+        siblingCoverDirCache.set(entryDir, null);
+      }
+    }
+
+    // 5. Episode still / Video frame thumbnail fallback so videos never show blank icon boxes
     if (entry.episodeStillUrl && (await sendRemoteOrDataImage(entry.episodeStillUrl, res))) return;
     if (entry.kind === 'cinema' && VIDEO_EXTS.has(entry.extension.toLowerCase())) {
       const thumbFile = await ensureVideoFrameThumb(entry);
@@ -7028,6 +7339,7 @@ async function startServer() {
         libraryKey: entry.libraryKey,
         title: entry.title,
         artist: entry.artist,
+        albumArtist: entry.albumArtist,
         album: entry.album,
         year: entry.year,
         relativePath: path.basename(entry.filePath),

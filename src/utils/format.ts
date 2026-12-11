@@ -1,4 +1,11 @@
-import { LrcLine, MediaItem } from '../types/omnigrid';
+import { LrcLine, MediaItem, PlaybackProgress } from '../types/omnigrid';
+
+export function isMediaWatched(prog?: PlaybackProgress): boolean {
+  if (!prog) return false;
+  if (prog.completed) return true;
+  if (prog.durationSec > 0 && prog.positionSec >= prog.durationSec * 0.9) return true;
+  return false;
+}
 
 export function formatDuration(seconds: number): string {
   if (!Number.isFinite(seconds) || seconds < 0) return '0:00';
@@ -129,6 +136,39 @@ function getAlbumFolderKey(item: MediaItem): string {
   return dirParts.join('/').toLowerCase();
 }
 
+export function normalizeAlbumTitleForMatch(raw?: string): string {
+  const cleaned = (raw || '')
+    .trim()
+    .replace(/\s*[\[(](?:disc|cd|disk)\s*0*\d+(?:\s*of\s*\d+)?[\])]\s*$/i, '')
+    .replace(/\s*[-–:]\s*(?:disc|cd|disk)\s*0*\d+\s*$/i, '')
+    .replace(/\s*[\[(](?:explicit|clean|remaster(?:ed)?(?:\s+\d{4})?|deluxe(?:\s+edition)?|super\s+deluxe|expanded(?:\s+edition)?|bonus\s+track(?:s)?(?:\s+edition)?|anniversary(?:\s+edition)?)[\])]\s*/gi, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return cleaned;
+}
+
+const GENERIC_ALBUM_TITLES = new Set([
+  'single',
+  'singles',
+  'greatest hits',
+  'best of',
+  'live',
+  'unplugged',
+  'soundtrack',
+  'original soundtrack',
+  'ost',
+  'compilation',
+  'hits',
+  'ep',
+  'vol. 1',
+  'volume 1',
+  'vol 1',
+  'self-titled',
+  'music',
+  'downloads',
+  'unknown album',
+]);
+
 function getArtistTokens(raw?: string): string[] {
   if (!raw) return [];
   const lower = raw
@@ -149,40 +189,76 @@ export function groupMusicByAlbum(items: MediaItem[]): AlbumGroup[] {
     albumLower: string;
     folderKeys: Set<string>;
     artistTokens: Set<string>;
+    years: Set<string>;
   }
 
   const bucketsByAlbum = new Map<string, InternalGroup[]>();
 
+  const mergeGroups = (target: InternalGroup, source: InternalGroup) => {
+    target.group.tracks.push(...source.group.tracks);
+    for (const f of source.folderKeys) target.folderKeys.add(f);
+    for (const t of source.artistTokens) target.artistTokens.add(t);
+    for (const y of source.years) target.years.add(y);
+    if (
+      source.group.album.length < target.group.album.length &&
+      normalizeAlbumTitleForMatch(source.group.album).toLowerCase() === target.albumLower
+    ) {
+      target.group.album = source.group.album;
+    }
+    if (target.group.artist === 'Unknown Artist' && source.group.artist !== 'Unknown Artist') {
+      target.group.artist = source.group.artist;
+    } else if (
+      source.group.artist !== 'Unknown Artist' &&
+      source.group.artist.length < target.group.artist.length &&
+      target.group.artist.toLowerCase().includes(source.group.artist.toLowerCase())
+    ) {
+      target.group.artist = source.group.artist;
+    }
+    if (!target.group.artworkUrl && source.group.artworkUrl) {
+      target.group.artworkUrl = source.group.artworkUrl;
+    }
+    if (!target.group.year && source.group.year !== undefined) {
+      target.group.year = source.group.year;
+    }
+    if (!target.group.albumSort && source.group.albumSort) {
+      target.group.albumSort = source.group.albumSort;
+    }
+  };
+
   for (const item of items) {
-    const albumName =
+    const rawAlbumName =
       item.album?.trim() || getParentFolder(item.relativePath || item.filename) || 'Singles';
-    const albumLower = albumName.toLowerCase();
+    const cleanAlbumName = normalizeAlbumTitleForMatch(rawAlbumName) || rawAlbumName;
+    const albumLower = cleanAlbumName.toLowerCase();
     const isGenericSingle = albumLower === 'single' || albumLower === 'singles';
+    const isGenericTitle = GENERIC_ALBUM_TITLES.has(albumLower);
     const rawArtist = (item.albumArtist || item.artist)?.trim() || 'Unknown Artist';
     const folderKey = getAlbumFolderKey(item);
-    const tokens = getArtistTokens(item.albumArtist || item.artist);
+    const tokens = getArtistTokens(
+      [item.albumArtist, item.artist].filter(Boolean).join(', ') || rawArtist
+    );
+    const yearStr = item.year !== undefined && String(item.year).trim() ? String(item.year).trim() : '';
 
     const candidates = bucketsByAlbum.get(albumLower) || [];
-    let matched: InternalGroup | undefined;
+    const matchedList: InternalGroup[] = [];
 
     for (const cand of candidates) {
       if (isGenericSingle) {
         if (cand.group.artist.toLowerCase() === rawArtist.toLowerCase()) {
-          matched = cand;
-          break;
+          matchedList.push(cand);
         }
         continue;
       }
 
       // 1. Exact artist/albumArtist match
       if (cand.group.artist.toLowerCase() === rawArtist.toLowerCase()) {
-        matched = cand;
-        break;
+        matchedList.push(cand);
+        continue;
       }
       // 2. Shared non-root album directory folder (including CD1 / Disc 1 stripping)
       if (folderKey && cand.folderKeys.has(folderKey)) {
-        matched = cand;
-        break;
+        matchedList.push(cand);
+        continue;
       }
       // 3. Shared primary/featured artist token or placeholder artist
       if (
@@ -190,34 +266,59 @@ export function groupMusicByAlbum(items: MediaItem[]): AlbumGroup[] {
         cand.group.artist === 'Unknown Artist' ||
         tokens.some((t) => cand.artistTokens.has(t))
       ) {
-        matched = cand;
-        break;
+        matchedList.push(cand);
+        continue;
+      }
+      // 4. Distinctive non-generic album title released in the exact same year (catches collab albums where artist tags vary per track, e.g. "Bruno Mars" vs "Silk Sonic")
+      if (!isGenericTitle && albumLower.length >= 8 && yearStr && cand.years.has(yearStr)) {
+        matchedList.push(cand);
+        continue;
       }
     }
 
-    if (matched) {
-      matched.group.tracks.push(item);
-      if (folderKey) matched.folderKeys.add(folderKey);
-      for (const t of tokens) matched.artistTokens.add(t);
-      if (matched.group.artist === 'Unknown Artist' && rawArtist !== 'Unknown Artist') {
-        matched.group.artist = rawArtist;
-      } else if (item.albumArtist?.trim() && item.albumArtist.trim().length < matched.group.artist.length && matched.group.artist.toLowerCase().includes(item.albumArtist.trim().toLowerCase())) {
-        // Prefer concise primary albumArtist (e.g., "Bruno Mars" or "Silk Sonic" over featured credits)
-        matched.group.artist = item.albumArtist.trim();
+    if (matchedList.length > 0) {
+      const primary = matchedList[0];
+      primary.group.tracks.push(item);
+      if (folderKey) primary.folderKeys.add(folderKey);
+      for (const t of tokens) primary.artistTokens.add(t);
+      if (yearStr) primary.years.add(yearStr);
+      if (cleanAlbumName.length < primary.group.album.length) {
+        primary.group.album = cleanAlbumName;
       }
-      if (!matched.group.artworkUrl && item.artworkUrl) {
-        matched.group.artworkUrl = item.artworkUrl;
+      if (primary.group.artist === 'Unknown Artist' && rawArtist !== 'Unknown Artist') {
+        primary.group.artist = rawArtist;
+      } else if (
+        item.albumArtist?.trim() &&
+        item.albumArtist.trim().length < primary.group.artist.length &&
+        primary.group.artist.toLowerCase().includes(item.albumArtist.trim().toLowerCase())
+      ) {
+        primary.group.artist = item.albumArtist.trim();
       }
-      if (!matched.group.year && item.year !== undefined) {
-        matched.group.year = item.year;
+      if (!primary.group.artworkUrl && item.artworkUrl) {
+        primary.group.artworkUrl = item.artworkUrl;
       }
-      if (!matched.group.albumSort && item.albumSort) {
-        matched.group.albumSort = item.albumSort;
+      if (!primary.group.year && item.year !== undefined) {
+        primary.group.year = item.year;
+      }
+      if (!primary.group.albumSort && item.albumSort) {
+        primary.group.albumSort = item.albumSort;
+      }
+
+      // Transitively merge any secondary buckets bridged by this track
+      if (matchedList.length > 1) {
+        const extras = new Set(matchedList.slice(1));
+        for (const extra of extras) {
+          mergeGroups(primary, extra);
+        }
+        bucketsByAlbum.set(
+          albumLower,
+          candidates.filter((c) => !extras.has(c))
+        );
       }
     } else {
       const created: InternalGroup = {
         group: {
-          album: albumName,
+          album: cleanAlbumName,
           albumSort: item.albumSort,
           artist: rawArtist,
           artworkUrl: item.artworkUrl,
@@ -227,6 +328,7 @@ export function groupMusicByAlbum(items: MediaItem[]): AlbumGroup[] {
         albumLower,
         folderKeys: new Set(folderKey ? [folderKey] : []),
         artistTokens: new Set(tokens),
+        years: new Set(yearStr ? [yearStr] : []),
       };
       candidates.push(created);
       bucketsByAlbum.set(albumLower, candidates);
@@ -237,6 +339,9 @@ export function groupMusicByAlbum(items: MediaItem[]): AlbumGroup[] {
   for (const list of bucketsByAlbum.values()) {
     for (const entry of list) {
       entry.group.tracks.sort(compareMusicTracksByMetadata);
+      if (!entry.group.artworkUrl) {
+        entry.group.artworkUrl = entry.group.tracks.find((t) => Boolean(t.artworkUrl))?.artworkUrl;
+      }
       groups.push(entry.group);
     }
   }
@@ -252,7 +357,8 @@ export function groupMusicByAlbum(items: MediaItem[]): AlbumGroup[] {
 export function findMatchingAlbumForTrack(albums: AlbumGroup[], track: MediaItem): AlbumGroup | null {
   const byTrackId = albums.find((a) => a.tracks.some((t) => t.id === track.id));
   if (byTrackId) return byTrackId;
-  const albumLower = (track.album?.trim() || getParentFolder(track.relativePath || track.filename) || 'Singles').toLowerCase();
+  const rawAlbum = track.album?.trim() || getParentFolder(track.relativePath || track.filename) || 'Singles';
+  const albumLower = (normalizeAlbumTitleForMatch(rawAlbum) || rawAlbum).toLowerCase();
   const artistLower = ((track.albumArtist || track.artist)?.trim() || 'Unknown Artist').toLowerCase();
   return (
     albums.find((a) => a.album.toLowerCase() === albumLower && a.artist.toLowerCase() === artistLower) ||

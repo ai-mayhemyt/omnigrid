@@ -2490,4 +2490,191 @@ export function registerOmniGridMegaRoutes(ctx: FeatureRoutesContext) {
       repo: megaState.updateRepo,
     });
   });
+
+  const runShellCommand = (
+    cmd: string,
+    args: string[],
+    timeoutMs = 180_000
+  ): Promise<{ ok: boolean; code: number | null; output: string }> =>
+    new Promise((resolve) => {
+      let stdout = '';
+      let stderr = '';
+      let settled = false;
+      const child = spawn(cmd, args, {
+        cwd: process.cwd(),
+        env: process.env,
+        windowsHide: true,
+      });
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        try {
+          child.kill('SIGTERM');
+        } catch {
+          // ignore
+        }
+        resolve({ ok: false, code: null, output: `${stdout}\n${stderr}\nCommand timed out.`.trim() });
+      }, timeoutMs);
+
+      child.stdout?.on('data', (chunk) => {
+        stdout += String(chunk);
+        if (stdout.length > 8000) stdout = stdout.slice(-8000);
+      });
+      child.stderr?.on('data', (chunk) => {
+        stderr += String(chunk);
+        if (stderr.length > 8000) stderr = stderr.slice(-8000);
+      });
+      child.on('error', (err) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve({ ok: false, code: -1, output: err.message });
+      });
+      child.on('close', (code) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve({ ok: code === 0, code, output: `${stdout}\n${stderr}`.trim() });
+      });
+    });
+
+  app.post('/api/server/updates/apply', async (req: Request, res: Response) => {
+    const body = (req.body || {}) as { preferredChannel?: string; repo?: string };
+    const channel: 'release' | 'nightly' =
+      body.preferredChannel === 'nightly' ? 'nightly' : 'release';
+    const steps: Array<{ label: string; ok: boolean; detail: string }> = [];
+
+    const gitDir = path.join(process.cwd(), '.git');
+    if (!fs.existsSync(gitDir)) {
+      res.json({
+        ok: false,
+        applied: false,
+        restartRequired: false,
+        message:
+          'No .git repository detected in this installation. Clone via Git to enable 1-click self-updates.',
+        steps: [
+          {
+            label: 'Check Git installation',
+            ok: false,
+            detail: 'This instance is not running from a git clone.',
+          },
+        ],
+      });
+      return;
+    }
+
+    if (body.repo) {
+      const clean = String(body.repo).trim();
+      if (/^[A-Za-z0-9_.-]{1,60}\/[A-Za-z0-9_.-]{1,80}$/.test(clean)) {
+        megaState.updateRepo = clean;
+      }
+    }
+    megaState.updateChannel = channel;
+    persistMegaState();
+
+    const fetchRes = await runShellCommand('git', ['fetch', '--tags', 'origin'], 60_000);
+    steps.push({
+      label: 'Fetch latest tags & commits',
+      ok: fetchRes.ok,
+      detail: fetchRes.output.slice(0, 300) || (fetchRes.ok ? 'Fetched origin' : 'Fetch failed'),
+    });
+    if (!fetchRes.ok) {
+      res.json({
+        ok: false,
+        applied: false,
+        restartRequired: false,
+        message: 'Could not reach git remote origin to fetch updates.',
+        steps,
+      });
+      return;
+    }
+
+    let checkoutRes: { ok: boolean; code: number | null; output: string };
+    if (channel === 'nightly') {
+      const coMain = await runShellCommand('git', ['checkout', 'main'], 30_000);
+      const pullMain = coMain.ok
+        ? await runShellCommand('git', ['pull', '--ff-only', 'origin', 'main'], 60_000)
+        : coMain;
+      checkoutRes = pullMain;
+      steps.push({
+        label: 'Update main branch (Nightly)',
+        ok: pullMain.ok,
+        detail: pullMain.output.slice(0, 300) || 'Updated main branch',
+      });
+    } else {
+      const tagLookup = await runShellCommand('git', ['describe', '--tags', '--abbrev=0', 'origin/main'], 20_000);
+      const targetTag = tagLookup.ok ? tagLookup.output.trim().split(/\s+/)[0] : '';
+      if (!targetTag || !/^[A-Za-z0-9._-]+$/.test(targetTag)) {
+        const pullMain = await runShellCommand('git', ['pull', '--ff-only', 'origin', 'main'], 60_000);
+        checkoutRes = pullMain;
+        steps.push({
+          label: 'Update to latest commit (no release tags found)',
+          ok: pullMain.ok,
+          detail: pullMain.output.slice(0, 300) || 'Updated branch',
+        });
+      } else {
+        const coTag = await runShellCommand('git', ['checkout', targetTag], 30_000);
+        checkoutRes = coTag;
+        steps.push({
+          label: `Checkout release ${targetTag}`,
+          ok: coTag.ok,
+          detail: coTag.output.slice(0, 300) || `Checked out ${targetTag}`,
+        });
+      }
+    }
+
+    if (!checkoutRes.ok) {
+      res.json({
+        ok: false,
+        applied: false,
+        restartRequired: false,
+        message: 'Git update stopped because of local uncommitted changes or branch conflict.',
+        steps,
+      });
+      return;
+    }
+
+    const npmCmd = process.platform === 'win32' ? 'npm.cmd' : 'npm';
+    const installRes = await runShellCommand(
+      npmCmd,
+      ['install', '--no-audit', '--no-fund'],
+      240_000
+    );
+    steps.push({
+      label: 'Install dependencies',
+      ok: installRes.ok,
+      detail: installRes.ok ? 'Dependencies synced' : installRes.output.slice(-300),
+    });
+    if (!installRes.ok) {
+      res.json({
+        ok: false,
+        applied: false,
+        restartRequired: false,
+        message: 'npm install failed while updating.',
+        steps,
+      });
+      return;
+    }
+
+    const buildRes = await runShellCommand(npmCmd, ['run', 'build'], 240_000);
+    steps.push({
+      label: 'Rebuild OmniGrid production bundle',
+      ok: buildRes.ok,
+      detail: buildRes.ok ? 'Production build succeeded' : buildRes.output.slice(-300),
+    });
+
+    const revRes = await runShellCommand('git', ['rev-parse', '--short', 'HEAD'], 10_000);
+    const newCommit = revRes.ok ? revRes.output.trim() : undefined;
+
+    res.json({
+      ok: buildRes.ok,
+      applied: buildRes.ok,
+      restartRequired: buildRes.ok,
+      newCommit,
+      message: buildRes.ok
+        ? 'Update built cleanly! Restart your OmniGrid service (or systemd/PM2 process) and click Refresh PWA App.'
+        : 'Production build failed during update. Review steps below.',
+      steps,
+    });
+  });
 }

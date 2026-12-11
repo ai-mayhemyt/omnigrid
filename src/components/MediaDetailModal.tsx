@@ -48,6 +48,7 @@ import {
   formatDuration,
   getCleanMediaTitle,
   getParentFolder,
+  isMediaWatched,
   isTvEpisode,
   isYouTubeItem,
   parseTvEpisodeInfo,
@@ -63,6 +64,7 @@ interface MediaDetailModalProps {
   onPlayVideo: (item: MediaItem, quality: TranscodeQuality) => void;
   onOpenBookOrAudio: (item: MediaItem) => void;
   onSelectSuggestion: (item: MediaItem) => void;
+  onToggleWatched?: (item: MediaItem, watched: boolean) => void;
   onMetadataUpdated?: (itemId: string, patch: Partial<MediaItem>) => void;
   onOpenMetadataEditor?: (item: MediaItem) => void;
   collections?: MediaCollection[];
@@ -81,6 +83,7 @@ export const MediaDetailModal: React.FC<MediaDetailModalProps> = ({
   onPlayVideo,
   onOpenBookOrAudio,
   onSelectSuggestion,
+  onToggleWatched,
   onMetadataUpdated,
   onOpenMetadataEditor,
   collections = [],
@@ -321,7 +324,7 @@ export const MediaDetailModal: React.FC<MediaDetailModalProps> = ({
           <div className={isWideThumb ? 'w-64 shrink-0 sm:w-72 md:w-80' : 'w-40 shrink-0 sm:w-48 md:w-56'}>
             <MediaArtwork
               src={isWideThumb ? item.backdropUrl || item.artworkUrl : item.artworkUrl}
-              alt={item.title}
+              alt={getCleanMediaTitle(item)}
               kind={item.kind}
               aspectClass={isWideThumb ? 'aspect-video' : 'aspect-[2/3]'}
               className="rounded-xl border border-white/15 shadow-2xl"
@@ -335,7 +338,7 @@ export const MediaDetailModal: React.FC<MediaDetailModalProps> = ({
             {item.logoUrl && !logoFailed ? (
               <img
                 src={item.logoUrl}
-                alt={item.title}
+                alt={getCleanMediaTitle(item)}
                 referrerPolicy="no-referrer"
                 onError={() => setLogoFailed(true)}
                 className="max-h-24 w-auto max-w-md object-contain object-left drop-shadow-2xl md:max-h-32"
@@ -345,7 +348,7 @@ export const MediaDetailModal: React.FC<MediaDetailModalProps> = ({
                 className="font-display text-3xl font-extrabold tracking-tight text-white md:text-5xl"
                 style={{ textWrap: 'balance' }}
               >
-                {item.title}
+                {getCleanMediaTitle(item)}
               </h1>
             )}
 
@@ -373,7 +376,13 @@ export const MediaDetailModal: React.FC<MediaDetailModalProps> = ({
                 {item.description}
               </p>
             ) : (
-              <p className="font-mono-data text-xs text-[#94A3B8]">{item.relativePath}</p>
+              <p className="text-xs text-[#94A3B8]">
+                {item.seriesName
+                  ? `${item.seriesName}${item.seasonNumber ? ` · Season ${item.seasonNumber}` : ''}${
+                      item.episodeNumber ? ` Episode ${item.episodeNumber}` : ''
+                    }`
+                  : getParentFolder(item.relativePath || item.filename)}
+              </p>
             )}
 
             {item.cast && item.cast.length > 0 && (
@@ -408,6 +417,24 @@ export const MediaDetailModal: React.FC<MediaDetailModalProps> = ({
                   ? 'Listen'
                   : 'Open Reader'}
               </button>
+
+              {isVideo && onToggleWatched && (() => {
+                const watched = isMediaWatched(savedProgress);
+                return (
+                  <button
+                    type="button"
+                    onClick={() => onToggleWatched(item, !watched)}
+                    className={`inline-flex h-11 items-center gap-1.5 rounded-lg border px-4 text-xs font-semibold backdrop-blur-md transition-colors whitespace-nowrap shrink-0 ${
+                      watched
+                        ? 'border-emerald-500/50 bg-emerald-500/20 text-emerald-300 hover:bg-emerald-500/30'
+                        : 'border-white/15 bg-black/45 text-[#F1F5F9] hover:bg-white/10'
+                    }`}
+                  >
+                    <Check size={14} strokeWidth={watched ? 3 : 2} />
+                    {watched ? 'Watched' : 'Mark Watched'}
+                  </button>
+                );
+              })()}
 
               {isVideo && (item.trailerKey || item.trailerUrl) && (
                 <button
@@ -928,7 +955,7 @@ export const MediaDetailModal: React.FC<MediaDetailModalProps> = ({
             className="fixed inset-0 z-[60] flex items-center justify-center bg-black/90 p-4 backdrop-blur-md"
             role="dialog"
             aria-modal="true"
-            aria-label={`${item.title} Trailer`}
+            aria-label={`${getCleanMediaTitle(item)} Trailer`}
           >
             <div className="w-full max-w-4xl space-y-3">
               <div className="flex items-center justify-between">
@@ -947,7 +974,7 @@ export const MediaDetailModal: React.FC<MediaDetailModalProps> = ({
               <div className="aspect-video w-full overflow-hidden rounded-2xl border border-[#1E293B] bg-black shadow-2xl">
                 <iframe
                   src={`https://www.youtube-nocookie.com/embed/${encodeURIComponent(ytKey)}?autoplay=1&rel=0`}
-                  title={`${item.title} Trailer`}
+                  title={`${getCleanMediaTitle(item)} Trailer`}
                   allow="autoplay; encrypted-media; picture-in-picture"
                   allowFullScreen
                   className="h-full w-full border-0"

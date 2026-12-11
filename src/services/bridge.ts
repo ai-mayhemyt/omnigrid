@@ -332,12 +332,73 @@ const BRIDGE_TV_SIGNAL_REGEX = /\b(s\d{1,2}e\d{1,3}|\d{1,2}x\d{2}|season\s*\d+|e
 export async function fetchCatalog(
   settings: BridgeSettings,
   library: 'all' | 'cinema' | 'music' | 'audiobooks' | 'books' | 'radio' = 'all',
-  limit = 10000
+  limit = 50000
 ): Promise<CatalogResponse> {
-  const raw = await bridgeFetch<CatalogResponse>(
+  const raw = await bridgeFetch<CatalogResponse & { totalMusic?: number; counts?: Record<string, number> }>(
     settings,
     `/api/omnigrid/catalog?library=${encodeURIComponent(library)}&limit=${limit}`
   );
+
+  let rawMusic = Array.isArray(raw.music) ? [...raw.music] : [];
+  const reportedMusicTotal = Number(raw.totalMusic || raw.counts?.music || 0);
+
+  // Many MediaGrabber deployments clamp `library=all` (often at 1500 items per library).
+  // Paginate `library=music` directly so large music collections never drop tracks or split albums in half.
+  if (
+    (library === 'all' || library === 'music') &&
+    (reportedMusicTotal > rawMusic.length || rawMusic.length >= 250)
+  ) {
+    const seenIds = new Set(rawMusic.map((m) => m.id));
+    let offset = 0;
+    let page = 1;
+    let usePageParam = false;
+
+    for (let step = 0; step < 50; step += 1) {
+      try {
+        const qs = usePageParam
+          ? `/api/omnigrid/catalog?library=music&limit=5000&page=${page}`
+          : `/api/omnigrid/catalog?library=music&limit=10000&offset=${offset}`;
+        const chunk = await bridgeFetch<CatalogResponse>(settings, qs);
+        const batch = Array.isArray(chunk.music) ? chunk.music : [];
+        if (batch.length === 0) break;
+
+        let added = 0;
+        for (const item of batch) {
+          if (!seenIds.has(item.id)) {
+            seenIds.add(item.id);
+            rawMusic.push(item);
+            added += 1;
+          }
+        }
+
+        if (added === 0) {
+          // If offset=0 returned the exact same tracks already in `raw.music`, try offset=rawMusic.length once, or switch to page=2
+          if (!usePageParam && offset === 0) {
+            offset = rawMusic.length;
+            continue;
+          }
+          if (!usePageParam && step <= 2) {
+            usePageParam = true;
+            page = 2;
+            continue;
+          }
+          break;
+        }
+
+        if (reportedMusicTotal > 0 && rawMusic.length >= reportedMusicTotal) break;
+        if (batch.length < 250) break;
+
+        if (usePageParam) {
+          page += 1;
+        } else {
+          offset += batch.length;
+        }
+      } catch {
+        break;
+      }
+    }
+  }
+
   return {
     ...raw,
     cinema: (raw.cinema || []).map((i) => {
@@ -350,7 +411,7 @@ export async function fetchCatalog(
       }
       return hydrated;
     }),
-    music: (raw.music || []).map((i) => hydrateMediaItem(settings, i)),
+    music: rawMusic.map((i) => hydrateMediaItem(settings, i)),
     audiobooks: (raw.audiobooks || []).map((i) => hydrateMediaItem(settings, i)),
     books: (raw.books || []).map((i) => hydrateMediaItem(settings, i)),
     radio: raw.radio || [],
@@ -361,29 +422,37 @@ export async function enrichMetadataBatch(
   items: MediaItem[]
 ): Promise<Record<string, MetadataRecord>> {
   if (items.length === 0) return {};
-  try {
-    const res = await fetch('/api/metadata/enrich-batch', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        items: items.slice(0, 60).map((i) => ({
-          id: i.id,
-          kind: i.kind,
-          sourceLibrary: i.sourceLibrary,
-          title: i.title,
-          artist: i.artist,
-          album: i.album,
-          year: i.year,
-          relativePath: i.relativePath,
-        })),
-      }),
-    });
-    if (!res.ok) return {};
-    const data = (await res.json()) as { enriched?: Record<string, MetadataRecord> };
-    return data.enriched || {};
-  } catch {
-    return {};
+  const merged: Record<string, MetadataRecord> = {};
+  const capped = items.slice(0, 240);
+  for (let i = 0; i < capped.length; i += 60) {
+    const chunk = capped.slice(i, i + 60);
+    try {
+      const res = await fetch('/api/metadata/enrich-batch', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          items: chunk.map((it) => ({
+            id: it.id,
+            kind: it.kind,
+            sourceLibrary: it.sourceLibrary,
+            title: it.title,
+            artist: it.artist,
+            album: it.album,
+            year: it.year,
+            relativePath: it.relativePath,
+          })),
+        }),
+      });
+      if (!res.ok) continue;
+      const data = (await res.json()) as { enriched?: Record<string, MetadataRecord> };
+      if (data.enriched) {
+        Object.assign(merged, data.enriched);
+      }
+    } catch {
+      // Keep partial batch enrichment on transient error
+    }
   }
+  return merged;
 }
 
 export async function refreshAllMetadata(

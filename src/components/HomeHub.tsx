@@ -1148,7 +1148,7 @@ export const HomeHub: React.FC<HomeHubProps> = ({
                 <div className="relative overflow-hidden rounded-xl border border-[#1E293B] bg-[#111622]">
                   <MediaArtwork
                     src={item.artworkUrl}
-                    alt={item.title}
+                    alt={getCleanMediaTitle(item)}
                     kind="cinema"
                     aspectClass="aspect-video"
                     className="transition-transform duration-300 group-hover:scale-105"
@@ -1159,7 +1159,9 @@ export const HomeHub: React.FC<HomeHubProps> = ({
                     </div>
                   </div>
                 </div>
-                <p className="mt-2 truncate text-sm font-medium text-[#F1F5F9]">{item.title}</p>
+                <p className="mt-2 truncate text-sm font-medium text-[#F1F5F9]">
+                  {getCleanMediaTitle(item)}
+                </p>
                 <p className="font-mono-data truncate text-xs text-[#94A3B8]">
                   YouTube Folder · {formatBytes(item.sizeBytes)}
                 </p>

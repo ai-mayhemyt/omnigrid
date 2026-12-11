@@ -4,6 +4,7 @@ import { MediaKind } from '../types/omnigrid';
 
 interface MediaArtworkProps {
   src?: string;
+  fallbackSrc?: string;
   alt: string;
   kind: MediaKind | 'radio';
   className?: string;
@@ -36,17 +37,21 @@ const FALLBACK_STYLES: Record<MediaKind | 'radio', { gradient: string; accent: s
 
 export const MediaArtwork: React.FC<MediaArtworkProps> = ({
   src,
+  fallbackSrc,
   alt,
   kind,
   className = '',
   aspectClass = 'aspect-square',
   iconSize = 28,
 }) => {
-  const [failed, setFailed] = useState(false);
+  const [stage, setStage] = useState<'primary' | 'fallback' | 'none'>('primary');
 
   useEffect(() => {
-    setFailed(false);
-  }, [src]);
+    setStage(src ? 'primary' : fallbackSrc ? 'fallback' : 'none');
+  }, [src, fallbackSrc]);
+
+  const activeSrc =
+    stage === 'primary' ? src : stage === 'fallback' ? fallbackSrc : undefined;
 
   const style = FALLBACK_STYLES[kind];
 
@@ -70,13 +75,19 @@ export const MediaArtwork: React.FC<MediaArtworkProps> = ({
     <div
       className={`relative overflow-hidden bg-[#111622] ${aspectClass} ${className}`}
     >
-      {src && !failed ? (
+      {activeSrc && stage !== 'none' ? (
         <img
-          src={src}
+          src={activeSrc}
           alt={alt}
           referrerPolicy="no-referrer"
           loading="lazy"
-          onError={() => setFailed(true)}
+          onError={() => {
+            if (stage === 'primary' && fallbackSrc && fallbackSrc !== src) {
+              setStage('fallback');
+            } else {
+              setStage('none');
+            }
+          }}
           className="h-full w-full object-cover transition-transform duration-300"
         />
       ) : (

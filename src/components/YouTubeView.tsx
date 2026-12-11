@@ -125,6 +125,7 @@ export const YouTubeView: React.FC<YouTubeViewProps> = ({
   const [channelQuery, setChannelQuery] = useState('');
   const [addingChannel, setAddingChannel] = useState(false);
   const [isSyncingFolders, setIsSyncingFolders] = useState(false);
+  const [syncingFollowed, setSyncingFollowed] = useState(false);
   const [addError, setAddError] = useState<string | null>(null);
   const [refreshingId, setRefreshingId] = useState<string | null>(null);
 
@@ -337,6 +338,19 @@ export const YouTubeView: React.FC<YouTubeViewProps> = ({
       }
     }
     setIsSyncingFolders(false);
+  };
+
+  const handleSyncFollowedChannels = async () => {
+    const followed = channels.filter((c) => c.isFollowing !== false);
+    if (followed.length === 0) return;
+    setSyncingFollowed(true);
+    try {
+      for (const ch of followed) {
+        await onRefreshChannel(ch);
+      }
+    } finally {
+      setSyncingFollowed(false);
+    }
   };
 
   const handleGrabToMediaGrabber = async (videoUrl: string, key: string, title?: string) => {
@@ -710,6 +724,23 @@ export const YouTubeView: React.FC<YouTubeViewProps> = ({
                       </button>
                     ))}
                   </div>
+
+                  {channels.some((c) => c.isFollowing !== false) && (
+                    <div className="flex items-center gap-2">
+                      <span className="hidden font-mono-data text-[11px] text-[#64748B] sm:inline">
+                        Auto-sync 15m
+                      </span>
+                      <button
+                        type="button"
+                        disabled={syncingFollowed}
+                        onClick={() => void handleSyncFollowedChannels()}
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-[#1E293B] bg-[#111622] px-3 py-1.5 text-xs font-medium text-[#F1F5F9] hover:border-[#EF4444] disabled:opacity-50 whitespace-nowrap shrink-0"
+                      >
+                        <RefreshCw size={12} className={syncingFollowed ? 'animate-spin' : ''} />
+                        {syncingFollowed ? 'Syncing Followed...' : 'Sync Followed'}
+                      </button>
+                    </div>
+                  )}
                 </div>
               )}
 

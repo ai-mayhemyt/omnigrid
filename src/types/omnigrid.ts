@@ -488,6 +488,7 @@ export interface PlaybackProgress {
   artworkUrl?: string;
   positionSec: number;
   durationSec: number;
+  completed?: boolean;
   updatedAt: number;
 }
 

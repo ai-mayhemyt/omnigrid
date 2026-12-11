@@ -6,10 +6,12 @@ import {
   Captions,
   Cast,
   Check,
+  Clock,
   Cpu,
   Download,
   FastForward,
   Headphones,
+  HelpCircle,
   Languages,
   ListChecks,
   Maximize2,
@@ -246,6 +248,12 @@ export const VideoTheaterModal: React.FC<VideoTheaterModalProps> = ({
   const [upNextCountdown, setUpNextCountdown] = useState<number | null>(null);
   const [upNextCancelled, setUpNextCancelled] = useState(false);
 
+  // Theater Sleep Timer & Keyboard Shortcuts Modal
+  const [sleepTimerMode, setSleepTimerMode] = useState<'off' | '15' | '30' | '45' | '60' | 'end'>('off');
+  const [sleepRemainingSec, setSleepRemainingSec] = useState<number | null>(null);
+  const [showShortcutsHelp, setShowShortcutsHelp] = useState(false);
+  const [hotkeyToast, setHotkeyToast] = useState<string | null>(null);
+
   // Mega-Suite: Bias Lighting, Clip/GIF/PNG Exporter & Watch Party Chat
   const [localBiasGlow, setLocalBiasGlow] = useState(biasLighting);
   useEffect(() => {
@@ -397,8 +405,9 @@ export const VideoTheaterModal: React.FC<VideoTheaterModalProps> = ({
     hlsFallbackMp4Ref.current = false;
 
     if (!activeVideo) return;
-    setIdentifyQuery(activeVideo.title);
-    setSubSearchQuery(activeVideo.title);
+    const cleanTitle = getCleanMediaTitle(activeVideo);
+    setIdentifyQuery(cleanTitle);
+    setSubSearchQuery(cleanTitle);
     setIdentifyYear(activeVideo.year ? String(activeVideo.year) : '');
 
     if (!activeVideo.isLocal) {
@@ -670,38 +679,98 @@ export const VideoTheaterModal: React.FC<VideoTheaterModalProps> = ({
     }
   }, [watchPartyRoom?.updatedAt, watchPartyRoom?.paused, watchPartyRoom?.positionSec, isWatchPartyRemoteRef]);
 
+  // Theater Sleep Timer countdown
+  useEffect(() => {
+    if (sleepTimerMode === 'off' || sleepTimerMode === 'end') {
+      setSleepRemainingSec(null);
+      return;
+    }
+    setSleepRemainingSec(Number(sleepTimerMode) * 60);
+    const id = window.setInterval(() => {
+      setSleepRemainingSec((prev) => {
+        if (prev === null) return null;
+        if (prev <= 1) {
+          window.clearInterval(id);
+          videoRef.current?.pause();
+          setSleepTimerMode('off');
+          setHotkeyToast('Sleep timer ended — paused playback');
+          return null;
+        }
+        return prev - 1;
+      });
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [sleepTimerMode]);
+
+  useEffect(() => {
+    if (!hotkeyToast) return;
+    const t = window.setTimeout(() => setHotkeyToast(null), 2200);
+    return () => window.clearTimeout(t);
+  }, [hotkeyToast]);
+
+  const theaterHotkeyActionsRef = useRef({
+    skipIntroOrChapter: () => {},
+    toggleSubtitles: () => {},
+    cycleSpeed: (_delta: number) => {},
+  });
+
   useEffect(() => {
     if (!activeVideo) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) {
+      if (
+        e.target instanceof HTMLInputElement ||
+        e.target instanceof HTMLTextAreaElement ||
+        e.target instanceof HTMLSelectElement
+      ) {
+        return;
+      }
+      if (e.key === '?' || (e.key === '/' && e.shiftKey)) {
+        e.preventDefault();
+        setShowShortcutsHelp((v) => !v);
         return;
       }
       const el = videoRef.current;
       if (!el) return;
       if (e.key === 'Escape') {
-        onSelectVideo(null);
-      } else if (e.key === ' ' || e.key === 'k') {
+        if (showShortcutsHelp) setShowShortcutsHelp(false);
+        else onSelectVideo(null);
+      } else if (e.key === ' ' || e.key.toLowerCase() === 'k') {
         e.preventDefault();
         if (el.paused) el.play().catch(() => {});
         else el.pause();
-      } else if (e.key === 'ArrowRight') {
+      } else if (e.key === 'ArrowRight' || e.key.toLowerCase() === 'l') {
         e.preventDefault();
         el.currentTime = Math.min(el.duration || el.currentTime + 10, el.currentTime + 10);
-      } else if (e.key === 'ArrowLeft') {
+        setHotkeyToast('+10s');
+      } else if (e.key === 'ArrowLeft' || e.key.toLowerCase() === 'j') {
         e.preventDefault();
         el.currentTime = Math.max(0, el.currentTime - 10);
-      } else if (e.key === 'f') {
+        setHotkeyToast('-10s');
+      } else if (e.key === '[') {
+        e.preventDefault();
+        theaterHotkeyActionsRef.current.cycleSpeed(-0.25);
+      } else if (e.key === ']') {
+        e.preventDefault();
+        theaterHotkeyActionsRef.current.cycleSpeed(0.25);
+      } else if (e.key.toLowerCase() === 's') {
+        e.preventDefault();
+        theaterHotkeyActionsRef.current.skipIntroOrChapter();
+      } else if (e.key.toLowerCase() === 'c') {
+        e.preventDefault();
+        theaterHotkeyActionsRef.current.toggleSubtitles();
+      } else if (e.key.toLowerCase() === 'f') {
         e.preventDefault();
         el.requestFullscreen?.().catch(() => {});
-      } else if (e.key === 'm') {
+      } else if (e.key.toLowerCase() === 'm') {
         e.preventDefault();
         el.muted = !el.muted;
         setMuted(el.muted);
+        setHotkeyToast(el.muted ? 'Muted' : 'Unmuted');
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [activeVideo, onSelectVideo]);
+  }, [activeVideo, onSelectVideo, showShortcutsHelp]);
 
   const totalKnownDuration =
     probeInfo?.durationSec && probeInfo.durationSec > 0
@@ -796,6 +865,41 @@ export const VideoTheaterModal: React.FC<VideoTheaterModalProps> = ({
     if (!introWindow) return;
     setIntroDismissedForId(activeVideo.id);
     jumpToSeconds(introWindow.endSec);
+  };
+
+  theaterHotkeyActionsRef.current = {
+    skipIntroOrChapter: () => {
+      if (showSkipIntro && introWindow) {
+        handleSkipIntro();
+        setHotkeyToast('Skipped Intro');
+        return;
+      }
+      const activeCh = chapters.find(
+        (c) =>
+          (c.kind === 'intro' || c.kind === 'recap' || c.kind === 'credits') &&
+          currentTimeSec >= c.startSec &&
+          currentTimeSec < c.endSec - 1
+      );
+      if (activeCh) {
+        jumpToSeconds(activeCh.endSec);
+        setHotkeyToast(`Skipped ${activeCh.kind}`);
+      }
+    },
+    toggleSubtitles: () => {
+      setSubtitlesEnabled((prev) => {
+        const next = !prev;
+        setHotkeyToast(next ? 'Subtitles On' : 'Subtitles Off');
+        return next;
+      });
+    },
+    cycleSpeed: (delta: number) => {
+      setPlaybackRate((prev) => {
+        const next = Math.max(0.5, Math.min(2.5, Number((prev + delta).toFixed(2))));
+        if (videoRef.current) videoRef.current.playbackRate = next;
+        setHotkeyToast(`Speed ${next}x`);
+        return next;
+      });
+    },
   };
 
   const handleSaveIntroEndHere = () => {
@@ -1118,14 +1222,14 @@ export const VideoTheaterModal: React.FC<VideoTheaterModalProps> = ({
       className="fixed inset-0 z-50 flex flex-col bg-[#05070B]/98 backdrop-blur-md"
       role="dialog"
       aria-modal="true"
-      aria-label={`Playing ${activeVideo.title}`}
+      aria-label={`Playing ${getCleanMediaTitle(activeVideo)}`}
     >
       {/* Top Player Bar */}
       <div className="flex flex-wrap items-center justify-between gap-4 border-b border-[#1E293B] px-5 pt-[max(0.75rem,env(safe-area-inset-top))] pb-3">
         <div className="min-w-0 flex-1">
           <div className="flex items-center gap-2.5">
             <p className="truncate font-display text-base font-semibold text-[#F1F5F9]">
-              {activeVideo.title}
+              {getCleanMediaTitle(activeVideo)}
             </p>
             {activeVideo.year && (
               <span className="font-mono-data shrink-0 text-xs text-[#94A3B8]">
@@ -1437,6 +1541,51 @@ export const VideoTheaterModal: React.FC<VideoTheaterModalProps> = ({
               <Download size={15} />
             </a>
           )}
+
+          <div className="flex items-center gap-1 rounded-lg border border-[#1E293B] bg-[#111622] px-2 h-8">
+            <Clock size={13} className={sleepTimerMode !== 'off' ? 'text-amber-400' : 'text-[#94A3B8]'} />
+            <select
+              aria-label="Video Sleep Timer"
+              value={sleepTimerMode}
+              onChange={(e) =>
+                setSleepTimerMode(e.target.value as 'off' | '15' | '30' | '45' | '60' | 'end')
+              }
+              className="bg-transparent font-mono-data text-xs text-[#F1F5F9] focus:outline-none"
+            >
+              <option value="off" className="bg-[#0A0D14]">
+                Sleep: Off
+              </option>
+              <option value="15" className="bg-[#0A0D14]">
+                15m{sleepTimerMode === '15' && sleepRemainingSec !== null ? ` (${formatDuration(sleepRemainingSec)})` : ''}
+              </option>
+              <option value="30" className="bg-[#0A0D14]">
+                30m{sleepTimerMode === '30' && sleepRemainingSec !== null ? ` (${formatDuration(sleepRemainingSec)})` : ''}
+              </option>
+              <option value="45" className="bg-[#0A0D14]">
+                45m{sleepTimerMode === '45' && sleepRemainingSec !== null ? ` (${formatDuration(sleepRemainingSec)})` : ''}
+              </option>
+              <option value="60" className="bg-[#0A0D14]">
+                60m{sleepTimerMode === '60' && sleepRemainingSec !== null ? ` (${formatDuration(sleepRemainingSec)})` : ''}
+              </option>
+              <option value="end" className="bg-[#0A0D14]">
+                End of Video
+              </option>
+            </select>
+          </div>
+
+          <button
+            type="button"
+            onClick={() => setShowShortcutsHelp((v) => !v)}
+            aria-label="Keyboard Shortcuts"
+            title="Keyboard Shortcuts (?)"
+            className={`flex h-8 w-8 items-center justify-center rounded-lg border ${
+              showShortcutsHelp
+                ? 'border-[#38BDF8] bg-[#38BDF8]/15 text-[#38BDF8]'
+                : 'border-[#1E293B] bg-[#111622] text-[#94A3B8] hover:text-[#F1F5F9]'
+            }`}
+          >
+            <HelpCircle size={15} />
+          </button>
 
           <button
             type="button"
@@ -2148,6 +2297,13 @@ export const VideoTheaterModal: React.FC<VideoTheaterModalProps> = ({
                 clearStallTimer();
               }}
               onEnded={() => {
+                if (sleepTimerMode === 'end') {
+                  setSleepTimerMode('off');
+                  setUpNextCountdown(null);
+                  setUpNextCancelled(true);
+                  setHotkeyToast('Sleep timer ended after video');
+                  return;
+                }
                 if (nextEpisode && !upNextCancelled) {
                   onSelectVideo(nextEpisode);
                 }
@@ -2244,7 +2400,7 @@ export const VideoTheaterModal: React.FC<VideoTheaterModalProps> = ({
                     Up Next in {upNextCountdown}s
                   </p>
                   <p className="max-w-[180px] truncate text-xs font-semibold text-white">
-                    {nextEpisode.title}
+                    {getCleanMediaTitle(nextEpisode)}
                   </p>
                 </div>
                 <button
@@ -2490,7 +2646,7 @@ export const VideoTheaterModal: React.FC<VideoTheaterModalProps> = ({
                     <span className="font-mono-data w-5 shrink-0 text-[#94A3B8]">
                       {isCurrent ? <Play size={12} className="text-[#2563EB]" /> : idx + 1}
                     </span>
-                    <span className="truncate font-medium">{ep.title}</span>
+                    <span className="truncate font-medium">{getCleanMediaTitle(ep)}</span>
                   </button>
                 );
               })}
@@ -2498,6 +2654,59 @@ export const VideoTheaterModal: React.FC<VideoTheaterModalProps> = ({
           </aside>
         )}
       </div>
+
+      {hotkeyToast && (
+        <div className="pointer-events-none fixed bottom-24 left-1/2 z-[65] -translate-x-1/2 rounded-full border border-white/15 bg-black/85 px-4 py-1.5 font-mono-data text-xs font-semibold text-white shadow-xl backdrop-blur-md">
+          {hotkeyToast}
+        </div>
+      )}
+
+      {showShortcutsHelp && (
+        <div
+          className="fixed inset-0 z-[70] flex items-center justify-center bg-black/80 p-4 backdrop-blur-sm"
+          onClick={() => setShowShortcutsHelp(false)}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-md space-y-4 rounded-2xl border border-[#1E293B] bg-[#0B0F18] p-5 shadow-2xl"
+          >
+            <div className="flex items-center justify-between border-b border-[#1E293B] pb-3">
+              <h3 className="font-display text-sm font-bold text-white">Theater Keyboard Shortcuts</h3>
+              <button
+                type="button"
+                onClick={() => setShowShortcutsHelp(false)}
+                className="text-[#94A3B8] hover:text-white"
+              >
+                <X size={16} />
+              </button>
+            </div>
+            <div className="grid grid-cols-2 gap-2 text-xs">
+              {[
+                ['Space / K', 'Play or Pause'],
+                ['J / ←', 'Rewind 10s'],
+                ['L / →', 'Forward 10s'],
+                ['[ / ]', 'Speed -0.25x / +0.25x'],
+                ['S', 'Skip Intro / Recap'],
+                ['C', 'Toggle Subtitles'],
+                ['M', 'Mute / Unmute'],
+                ['F', 'Toggle Fullscreen'],
+                ['?', 'Shortcuts Help'],
+                ['Esc', 'Close Modal / Player'],
+              ].map(([keyLabel, desc]) => (
+                <div
+                  key={keyLabel}
+                  className="flex items-center justify-between rounded-lg border border-[#1E293B] bg-[#111622] px-3 py-2"
+                >
+                  <span className="text-[#CBD5E1]">{desc}</span>
+                  <kbd className="rounded bg-[#1E293B] px-1.5 py-0.5 font-mono-data text-[10px] font-semibold text-[#38BDF8]">
+                    {keyLabel}
+                  </kbd>
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

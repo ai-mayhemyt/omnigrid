@@ -535,3 +535,28 @@ export async function saveUpdateChannelConfig(
     repo: data.repo || 'ai-mayhemyt/omnigrid',
   };
 }
+
+export interface UpdateApplyResult {
+  ok: boolean;
+  applied: boolean;
+  restartRequired: boolean;
+  newCommit?: string;
+  message: string;
+  steps: Array<{ label: string; ok: boolean; detail: string }>;
+}
+
+export async function applyServerUpdate(
+  preferredChannel: UpdateChannel,
+  repo?: string
+): Promise<UpdateApplyResult> {
+  const res = await fetch('/api/server/updates/apply', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ preferredChannel, ...(repo ? { repo } : {}) }),
+  });
+  const data = (await res.json()) as UpdateApplyResult & { error?: string };
+  if (!res.ok) {
+    throw new Error(data.error || 'Failed to apply server update.');
+  }
+  return data;
+}

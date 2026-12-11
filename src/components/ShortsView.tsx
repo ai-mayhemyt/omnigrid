@@ -142,6 +142,7 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
   const [selectedCreatorKey, setSelectedCreatorKey] = useState<string | null>(null);
   const [creatorSubTab, setCreatorSubTab] = useState<'local' | 'online'>('local');
   const [refreshingFeedId, setRefreshingFeedId] = useState<string | null>(null);
+  const [syncingAllFeeds, setSyncingAllFeeds] = useState(false);
   const [activeOnlineShort, setActiveOnlineShort] = useState<{
     video: ShortsFeedVideo;
     creatorName: string;
@@ -429,6 +430,18 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
       setFeedError(err instanceof Error ? err.message : 'Unable to load Shorts creator feed.');
     } finally {
       setAddingFeed(false);
+    }
+  };
+
+  const handleSyncAllFeeds = async () => {
+    if (creatorFeeds.length === 0) return;
+    setSyncingAllFeeds(true);
+    try {
+      for (const feed of creatorFeeds) {
+        await onRefreshCreatorFeed(feed);
+      }
+    } finally {
+      setSyncingAllFeeds(false);
     }
   };
 
@@ -1020,6 +1033,23 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
               {feedError && (
                 <div className="rounded-xl border border-red-500/30 bg-red-950/25 px-4 py-3 text-xs text-red-200">
                   {feedError}
+                </div>
+              )}
+
+              {creatorFeeds.length > 0 && (
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#1E293B] bg-[#0B0F18] px-4 py-2.5 text-xs">
+                  <span className="text-[#94A3B8]">
+                    {creatorFeeds.length} creator {creatorFeeds.length === 1 ? 'feed' : 'feeds'} tracked · Auto-sync 15m
+                  </span>
+                  <button
+                    type="button"
+                    disabled={syncingAllFeeds}
+                    onClick={() => void handleSyncAllFeeds()}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-[#1E293B] bg-[#111622] px-3 py-1.5 text-xs font-medium text-[#F1F5F9] hover:border-[#EC4899] disabled:opacity-50"
+                  >
+                    <RefreshCw size={12} className={syncingAllFeeds ? 'animate-spin' : ''} />
+                    {syncingAllFeeds ? 'Syncing Feeds...' : 'Sync All Feeds'}
+                  </button>
                 </div>
               )}
 
