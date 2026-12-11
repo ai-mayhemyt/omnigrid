@@ -3,6 +3,7 @@ import {
   AlertCircle,
   CalendarClock,
   CheckCircle2,
+  Clipboard,
   DownloadCloud,
   Play,
   Plus,
@@ -10,6 +11,7 @@ import {
   Send,
   Sparkles,
   Trash2,
+  X,
 } from 'lucide-react';
 import { BridgeSettings, BridgeVerifyResponse, GrabberSchedule } from '../types/omnigrid';
 import { grabMedia } from '../services/bridge';
@@ -57,6 +59,7 @@ export const RemoteGrabView: React.FC<RemoteGrabViewProps> = ({
   const [playlistMode, setPlaylistMode] = useState<'single' | 'playlist'>('single');
   const [submitting, setSubmitting] = useState(false);
   const [history, setHistory] = useState<GrabHistoryItem[]>([]);
+  const [pasteNotice, setPasteNotice] = useState<string | null>(null);
 
   // Scheduled Channel / Playlist Auto-Sync
   const [schedules, setSchedules] = useState<GrabberSchedule[]>([]);
@@ -226,9 +229,50 @@ export const RemoteGrabView: React.FC<RemoteGrabViewProps> = ({
           className="space-y-5 rounded-xl border border-[#1E293B] bg-[#111622] p-6"
         >
           <div className="space-y-2">
-            <label htmlFor="grab-urls" className="block text-sm font-medium text-[#F1F5F9]">
-              Media URL(s) (one per line for batch)
-            </label>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <label htmlFor="grab-urls" className="block text-sm font-medium text-[#F1F5F9]">
+                Media URL(s) (one per line for batch)
+              </label>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={async () => {
+                    setPasteNotice(null);
+                    try {
+                      const clip = await navigator.clipboard?.readText();
+                      const trimmed = clip?.trim();
+                      if (!trimmed) {
+                        setPasteNotice('Clipboard is empty.');
+                        return;
+                      }
+                      setUrlInput((prev) => (prev.trim() ? `${prev.trimEnd()}\n${trimmed}` : trimmed));
+                    } catch {
+                      setPasteNotice('Browser blocked clipboard access — paste manually with Ctrl/Cmd+V.');
+                    }
+                  }}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-[#1E293B] bg-[#0A0D14] px-2.5 py-1 text-xs font-medium text-[#38BDF8] hover:border-[#38BDF8]"
+                >
+                  <Clipboard size={12} />
+                  Paste Clipboard
+                </button>
+                {urlInput.trim().length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setUrlInput('');
+                      setPasteNotice(null);
+                    }}
+                    className="inline-flex items-center gap-1 rounded-lg border border-[#1E293B] bg-[#0A0D14] px-2.5 py-1 text-xs font-medium text-[#94A3B8] hover:text-white"
+                  >
+                    <X size={12} />
+                    Clear
+                  </button>
+                )}
+              </div>
+            </div>
+            {pasteNotice && (
+              <p className="text-xs text-amber-300">{pasteNotice}</p>
+            )}
             <textarea
               id="grab-urls"
               rows={4}
@@ -368,9 +412,19 @@ export const RemoteGrabView: React.FC<RemoteGrabViewProps> = ({
 
       {history.length > 0 && (
         <div className="space-y-3">
-          <h2 className="font-display text-base font-semibold text-[#F1F5F9]">
-            Recent Submissions
-          </h2>
+          <div className="flex items-center justify-between">
+            <h2 className="font-display text-base font-semibold text-[#F1F5F9]">
+              Recent Submissions
+            </h2>
+            <button
+              type="button"
+              onClick={() => setHistory([])}
+              className="inline-flex items-center gap-1 rounded-lg border border-[#1E293B] bg-[#111622] px-2.5 py-1 text-xs font-medium text-[#94A3B8] hover:text-white"
+            >
+              <Trash2 size={12} />
+              Clear History
+            </button>
+          </div>
           <div className="space-y-2">
             {history.map((item) => (
               <div

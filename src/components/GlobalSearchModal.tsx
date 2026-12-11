@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   BookOpen,
+  Clock,
   Film,
   Headphones,
   Layers,
@@ -23,11 +24,27 @@ import { getCleanMediaTitle, getTvSeriesName, isTvEpisode } from '../utils/forma
 
 interface SearchResultEntry {
   id: string;
+  scope: 'video' | 'music' | 'books' | 'live' | 'feeds';
   kindLabel: string;
   title: string;
   subtitle: string;
   icon: React.ReactNode;
   onSelect: () => void;
+}
+
+type SearchScope = 'all' | 'video' | 'music' | 'books' | 'live' | 'feeds';
+
+const RECENT_SEARCHES_KEY = 'omnigrid_recent_searches_v1';
+
+function loadRecentSearches(): string[] {
+  try {
+    const raw = localStorage.getItem(RECENT_SEARCHES_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === 'string').slice(0, 6) : [];
+  } catch {
+    return [];
+  }
 }
 
 interface GlobalSearchModalProps {
@@ -72,18 +89,34 @@ export const GlobalSearchModal: React.FC<GlobalSearchModalProps> = ({
   onOpenCollections,
 }) => {
   const [query, setQuery] = useState('');
+  const [scope, setScope] = useState<SearchScope>('all');
+  const [recentSearches, setRecentSearches] = useState<string[]>(loadRecentSearches);
   const [selectedIndex, setSelectedIndex] = useState(0);
   const inputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
     if (isOpen) {
       setQuery('');
+      setScope('all');
       setSelectedIndex(0);
+      setRecentSearches(loadRecentSearches());
       setTimeout(() => inputRef.current?.focus(), 20);
     }
   }, [isOpen]);
 
-  const results = useMemo<SearchResultEntry[]>(() => {
+  const recordSearchTerm = (term: string) => {
+    const clean = term.trim();
+    if (clean.length < 2) return;
+    const next = [clean, ...recentSearches.filter((x) => x.toLowerCase() !== clean.toLowerCase())].slice(0, 6);
+    setRecentSearches(next);
+    try {
+      localStorage.setItem(RECENT_SEARCHES_KEY, JSON.stringify(next));
+    } catch {
+      // ignore storage quota
+    }
+  };
+
+  const allMatchedResults = useMemo<SearchResultEntry[]>(() => {
     const q = query.trim().toLowerCase();
     const out: SearchResultEntry[] = [];
     const pushIfMatch = (entry: SearchResultEntry, haystack: string) => {
@@ -98,6 +131,7 @@ export const GlobalSearchModal: React.FC<GlobalSearchModalProps> = ({
       pushIfMatch(
         {
           id: `cin_${item.id}`,
+          scope: 'video',
           kindLabel: item.sourceLibrary === 'youtube' ? 'YouTube' : isTv ? 'TV' : 'Movie',
           title: tvSeries && !cleanTitle.toLowerCase().includes(tvSeries.toLowerCase()) ? `${tvSeries} · ${cleanTitle}` : cleanTitle,
           subtitle: [item.year, item.genres?.slice(0, 2).join(', ')].filter(Boolean).join(' · ') || (item.artist || ''),
@@ -116,6 +150,7 @@ export const GlobalSearchModal: React.FC<GlobalSearchModalProps> = ({
       pushIfMatch(
         {
           id: `mus_${item.id}`,
+          scope: 'music',
           kindLabel: 'Music',
           title: item.title,
           subtitle: [item.artist, item.album].filter(Boolean).join(' · ') || 'Audio Track',
@@ -134,6 +169,7 @@ export const GlobalSearchModal: React.FC<GlobalSearchModalProps> = ({
       pushIfMatch(
         {
           id: `bk_${item.id}`,
+          scope: 'books',
           kindLabel: item.extension.toUpperCase().replace('.', ''),
           title: item.title,
           subtitle: item.artist || item.filename,
@@ -152,6 +188,7 @@ export const GlobalSearchModal: React.FC<GlobalSearchModalProps> = ({
       pushIfMatch(
         {
           id: `ab_${item.id}`,
+          scope: 'books',
           kindLabel: 'Audiobook',
           title: item.title,
           subtitle: item.artist || item.album || 'Audiobook',
@@ -170,6 +207,7 @@ export const GlobalSearchModal: React.FC<GlobalSearchModalProps> = ({
       pushIfMatch(
         {
           id: `tv_${ch.id}`,
+          scope: 'live',
           kindLabel: 'Live TV',
           title: ch.name,
           subtitle: ch.group || 'Live Broadcast',
@@ -188,6 +226,7 @@ export const GlobalSearchModal: React.FC<GlobalSearchModalProps> = ({
       pushIfMatch(
         {
           id: `rad_${st.id}`,
+          scope: 'live',
           kindLabel: 'Radio',
           title: st.name,
           subtitle: st.tags || st.country || 'Live Stream',
@@ -207,6 +246,7 @@ export const GlobalSearchModal: React.FC<GlobalSearchModalProps> = ({
         pushIfMatch(
           {
             id: `pod_${feed.id}_${ep.id}`,
+            scope: 'feeds',
             kindLabel: 'Podcast',
             title: ep.title,
             subtitle: feed.title,
@@ -226,6 +266,7 @@ export const GlobalSearchModal: React.FC<GlobalSearchModalProps> = ({
       pushIfMatch(
         {
           id: `col_${col.id}`,
+          scope: 'feeds',
           kindLabel: 'Collection',
           title: col.name,
           subtitle: col.description || `${col.itemIds.length} items`,
@@ -245,6 +286,7 @@ export const GlobalSearchModal: React.FC<GlobalSearchModalProps> = ({
       pushIfMatch(
         {
           id: `sht_${s.id}`,
+          scope: 'feeds',
           kindLabel: s.mediaType === 'image' ? 'Photo' : 'Short',
           title: cleanTitle,
           subtitle: s.creatorHandle || s.artist || 'Gallery',
@@ -258,7 +300,7 @@ export const GlobalSearchModal: React.FC<GlobalSearchModalProps> = ({
       );
     }
 
-    return out.slice(0, 24);
+    return out;
   }, [
     query,
     cinemaItems,
@@ -280,9 +322,29 @@ export const GlobalSearchModal: React.FC<GlobalSearchModalProps> = ({
     onClose,
   ]);
 
+  const scopeCounts = useMemo(() => {
+    const counts: Record<SearchScope, number> = {
+      all: allMatchedResults.length,
+      video: 0,
+      music: 0,
+      books: 0,
+      live: 0,
+      feeds: 0,
+    };
+    for (const item of allMatchedResults) {
+      counts[item.scope] += 1;
+    }
+    return counts;
+  }, [allMatchedResults]);
+
+  const results = useMemo(() => {
+    const scoped = scope === 'all' ? allMatchedResults : allMatchedResults.filter((r) => r.scope === scope);
+    return scoped.slice(0, 24);
+  }, [allMatchedResults, scope]);
+
   useEffect(() => {
     setSelectedIndex(0);
-  }, [query]);
+  }, [query, scope]);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -297,12 +359,13 @@ export const GlobalSearchModal: React.FC<GlobalSearchModalProps> = ({
         setSelectedIndex((i) => Math.max(0, i - 1));
       } else if (e.key === 'Enter' && results[selectedIndex]) {
         e.preventDefault();
+        recordSearchTerm(query);
         results[selectedIndex].onSelect();
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [isOpen, results, selectedIndex, onClose]);
+  }, [isOpen, results, selectedIndex, onClose, query]);
 
   if (!isOpen) return null;
 
@@ -340,7 +403,69 @@ export const GlobalSearchModal: React.FC<GlobalSearchModalProps> = ({
           </button>
         </div>
 
-        <div className="max-h-[60vh] overflow-y-auto p-2">
+        {/* Category Scope Filter Strip */}
+        <div className="flex flex-wrap items-center gap-1 border-b border-[#1E293B] bg-[#090D15] px-3 py-2">
+          {(
+            [
+              { id: 'all', label: 'All' },
+              { id: 'video', label: 'Movies & TV' },
+              { id: 'music', label: 'Music' },
+              { id: 'books', label: 'Books' },
+              { id: 'live', label: 'Live TV & Radio' },
+              { id: 'feeds', label: 'Podcasts & Shorts' },
+            ] as const
+          ).map((t) => (
+            <button
+              key={t.id}
+              type="button"
+              onClick={() => setScope(t.id)}
+              className={`rounded-md px-2.5 py-1 text-[11px] font-medium transition-colors whitespace-nowrap ${
+                scope === t.id
+                  ? 'bg-[#2563EB] text-white'
+                  : 'text-[#94A3B8] hover:bg-[#121824] hover:text-[#F1F5F9]'
+              }`}
+            >
+              {t.label} ({scopeCounts[t.id]})
+            </button>
+          ))}
+        </div>
+
+        {/* Recent Searches Strip */}
+        {!query.trim() && recentSearches.length > 0 && (
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#1E293B] bg-[#0B0F17] px-4 py-2">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="inline-flex items-center gap-1 text-[10px] font-semibold uppercase tracking-wider text-[#64748B]">
+                <Clock size={11} /> Recent:
+              </span>
+              {recentSearches.map((term) => (
+                <button
+                  key={term}
+                  type="button"
+                  onClick={() => setQuery(term)}
+                  className="rounded-md border border-[#1E293B] bg-[#121824] px-2 py-0.5 text-[11px] text-[#CBD5E1] hover:border-[#38BDF8] hover:text-white"
+                >
+                  {term}
+                </button>
+              ))}
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                setRecentSearches([]);
+                try {
+                  localStorage.removeItem(RECENT_SEARCHES_KEY);
+                } catch {
+                  // ignore
+                }
+              }}
+              className="text-[10px] text-[#64748B] hover:text-rose-400"
+            >
+              Clear
+            </button>
+          </div>
+        )}
+
+        <div className="max-h-[58vh] overflow-y-auto p-2">
           {results.length === 0 ? (
             <p className="py-10 text-center text-sm text-[#64748B]">
               No matching media, channels, or collections found.
@@ -350,7 +475,10 @@ export const GlobalSearchModal: React.FC<GlobalSearchModalProps> = ({
               <button
                 key={r.id}
                 type="button"
-                onClick={r.onSelect}
+                onClick={() => {
+                  recordSearchTerm(query);
+                  r.onSelect();
+                }}
                 onMouseEnter={() => setSelectedIndex(idx)}
                 className={`flex w-full items-center justify-between gap-3 rounded-xl px-3.5 py-2.5 text-left transition-colors ${
                   idx === selectedIndex ? 'bg-[#2563EB]/20 text-white' : 'hover:bg-[#121824]'

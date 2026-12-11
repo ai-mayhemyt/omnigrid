@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Activity,
   Bookmark,
@@ -19,7 +19,9 @@ import {
   RotateCcw,
   Search,
   Server,
+  Shuffle,
   Square,
+  Star,
   Trash2,
   Upload,
   UserCheck,
@@ -102,11 +104,66 @@ export const RadioView: React.FC<RadioViewProps> = ({
   onRestoreHiddenPresets,
 }) => {
   const [radioTab, setRadioTab] = useState<'stations' | 'directory' | 'schedules' | 'history'>('stations');
+  const [stationSearch, setStationSearch] = useState('');
+  const [favOnly, setFavOnly] = useState(false);
+  const [favStationIds, setFavStationIds] = useState<Record<string, boolean>>(() => {
+    try {
+      const raw = localStorage.getItem('omnigrid_radio_favs_v1');
+      return raw ? (JSON.parse(raw) as Record<string, boolean>) : {};
+    } catch {
+      return {};
+    }
+  });
   const [showAddForm, setShowAddForm] = useState(false);
   const [newName, setNewName] = useState('');
   const [newUrl, setNewUrl] = useState('');
   const [newTags, setNewTags] = useState('');
   const [newLogoUrl, setNewLogoUrl] = useState('');
+
+  const toggleFavStation = (stationId: string) => {
+    setFavStationIds((prev) => {
+      const next = { ...prev };
+      if (next[stationId]) {
+        delete next[stationId];
+      } else {
+        next[stationId] = true;
+      }
+      try {
+        localStorage.setItem('omnigrid_radio_favs_v1', JSON.stringify(next));
+      } catch {
+        // Ignore storage quota errors
+      }
+      return next;
+    });
+  };
+
+  const favCount = useMemo(
+    () => stations.filter((s) => Boolean(favStationIds[s.id])).length,
+    [stations, favStationIds]
+  );
+
+  const filteredStations = useMemo(() => {
+    const q = stationSearch.trim().toLowerCase();
+    return stations
+      .filter((s) => {
+        if (favOnly && !favStationIds[s.id]) return false;
+        if (!q) return true;
+        return (
+          s.name.toLowerCase().includes(q) ||
+          (s.tags || '').toLowerCase().includes(q) ||
+          s.url.toLowerCase().includes(q)
+        );
+      })
+      .sort((a, b) => Number(Boolean(favStationIds[b.id])) - Number(Boolean(favStationIds[a.id])));
+  }, [stations, stationSearch, favOnly, favStationIds]);
+
+  const handlePlayRandomStation = () => {
+    const pool = filteredStations.length > 0 ? filteredStations : stations;
+    if (pool.length === 0) return;
+    const candidates = pool.length > 1 ? pool.filter((s) => s.id !== activeStation?.id) : pool;
+    const pick = candidates[Math.floor(Math.random() * candidates.length)];
+    if (pick) onPlayStation(pick);
+  };
 
   // Full Station Edit Modal State
   const [editingStation, setEditingStation] = useState<RadioStation | null>(null);
@@ -871,26 +928,88 @@ export const RadioView: React.FC<RadioViewProps> = ({
               above or click Pin Preset to map 1–12.
             </p>
           </div>
-          {hiddenCount > 0 && onRestoreHiddenPresets && (
-            <button
-              type="button"
-              onClick={onRestoreHiddenPresets}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-[#1E293B] bg-[#111622] px-3 py-1.5 text-xs font-medium text-[#CBD5E1] hover:text-white"
-            >
-              <RotateCcw size={13} />
-              Restore {hiddenCount} Removed Preset{hiddenCount === 1 ? '' : 's'}
-            </button>
-          )}
+          <div className="flex flex-wrap items-center gap-2">
+            {stations.length > 0 && (
+              <>
+                <div className="relative">
+                  <Search size={13} className="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 text-[#64748B]" />
+                  <input
+                    type="text"
+                    value={stationSearch}
+                    onChange={(e) => setStationSearch(e.target.value)}
+                    placeholder="Filter stations or genre..."
+                    aria-label="Filter broadcast stations"
+                    className="h-8 w-44 rounded-lg border border-[#1E293B] bg-[#0B0E15] pl-8 pr-7 text-xs text-[#F1F5F9] placeholder:text-[#64748B] focus:border-[#F59E0B] focus:outline-none sm:w-52"
+                  />
+                  {stationSearch && (
+                    <button
+                      type="button"
+                      onClick={() => setStationSearch('')}
+                      aria-label="Clear station search"
+                      className="absolute top-1/2 right-2 -translate-y-1/2 text-[#64748B] hover:text-white"
+                    >
+                      <X size={12} />
+                    </button>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setFavOnly((v) => !v)}
+                  className={`inline-flex h-8 items-center gap-1.5 rounded-lg border px-3 text-xs font-medium transition ${
+                    favOnly
+                      ? 'border-[#F59E0B] bg-[#F59E0B]/20 text-[#FCD34D]'
+                      : 'border-[#1E293B] bg-[#111622] text-[#CBD5E1] hover:border-[#334155]'
+                  }`}
+                >
+                  <Star size={12} fill={favOnly ? 'currentColor' : 'none'} className="text-[#F59E0B]" />
+                  Favorites ({favCount})
+                </button>
+                <button
+                  type="button"
+                  onClick={handlePlayRandomStation}
+                  className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[#1E293B] bg-[#111622] px-3 text-xs font-medium text-[#CBD5E1] hover:border-[#F59E0B] hover:text-white"
+                >
+                  <Shuffle size={12} className="text-[#F59E0B]" />
+                  Random Tune
+                </button>
+              </>
+            )}
+            {hiddenCount > 0 && onRestoreHiddenPresets && (
+              <button
+                type="button"
+                onClick={onRestoreHiddenPresets}
+                className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[#1E293B] bg-[#111622] px-3 text-xs font-medium text-[#CBD5E1] hover:text-white"
+              >
+                <RotateCcw size={13} />
+                Restore {hiddenCount} Removed Preset{hiddenCount === 1 ? '' : 's'}
+              </button>
+            )}
+          </div>
         </div>
 
         {stations.length === 0 ? (
           <div className="rounded-xl border border-[#1E293B] bg-[#111622] p-12 text-center text-sm text-[#94A3B8]">
             No radio stations configured. Add a custom stream URL above or restore removed presets.
           </div>
+        ) : filteredStations.length === 0 ? (
+          <div className="flex flex-col items-center gap-3 rounded-xl border border-[#1E293B] bg-[#111622] p-10 text-center text-sm text-[#94A3B8]">
+            <p>No broadcast stations match your current filter.</p>
+            <button
+              type="button"
+              onClick={() => {
+                setStationSearch('');
+                setFavOnly(false);
+              }}
+              className="rounded-lg border border-[#1E293B] bg-[#0B0E15] px-3.5 py-1.5 text-xs font-medium text-[#FCD34D] hover:border-[#F59E0B]"
+            >
+              Show All Stations ({stations.length})
+            </button>
+          </div>
         ) : (
           <div className="grid grid-cols-2 gap-5 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5">
-            {stations.map((station) => {
+            {filteredStations.map((station) => {
               const isCurrent = activeStation?.id === station.id;
+              const isFav = Boolean(favStationIds[station.id]);
               const cardArt = isCurrent && nowPlaying?.artworkUrl ? nowPlaying.artworkUrl : station.favicon;
 
               return (
@@ -940,6 +1059,24 @@ export const RadioView: React.FC<RadioViewProps> = ({
                     <p className="truncate text-xs text-[#94A3B8]">
                       {station.tags || 'Live Radio'}
                     </p>
+                  </button>
+
+                  {/* Favorite Toggle */}
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      toggleFavStation(station.id);
+                    }}
+                    title={isFav ? 'Remove from Favorites' : 'Favorite Station'}
+                    aria-label={isFav ? `Unfavorite ${station.name}` : `Favorite ${station.name}`}
+                    className={`absolute top-2.5 left-2.5 flex h-8 w-8 items-center justify-center rounded-full bg-black/75 backdrop-blur-md transition-opacity ${
+                      isFav
+                        ? 'text-[#F59E0B] opacity-100'
+                        : 'text-[#CBD5E1] opacity-85 hover:text-[#F59E0B] sm:opacity-0 sm:group-hover:opacity-100'
+                    }`}
+                  >
+                    <Star size={13} fill={isFav ? 'currentColor' : 'none'} />
                   </button>
 
                   {/* Station Card Actions (Full Edit & Delete — persisted server-side + Navidrome bridge) */}

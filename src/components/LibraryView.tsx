@@ -100,6 +100,8 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
   onToggleOffline,
 }) => {
   const [filter, setFilter] = useState<'all' | 'ebooks' | 'comics' | 'audiobooks'>(initialFilter);
+  const [readStatusFilter, setReadStatusFilter] = useState<'all' | 'reading' | 'unstarted'>('all');
+  const [sortBy, setSortBy] = useState<'default' | 'title' | 'recent' | 'size'>('default');
   const [search, setSearch] = useState('');
 
   useEffect(() => {
@@ -140,6 +142,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
   const [cbzDoublePage, setCbzDoublePage] = useState(false);
   const [cbzWebtoonMode, setCbzWebtoonMode] = useState(false);
   const [cbzAutoTrim, setCbzAutoTrim] = useState(false);
+  const [cbzAutoFlipSec, setCbzAutoFlipSec] = useState<0 | 5 | 10>(0);
   const [showAniListDrawer, setShowAniListDrawer] = useState(false);
   const [anilistQuery, setAnilistQuery] = useState('');
   const [anilistMatches, setAnilistMatches] = useState<AniListMediaMatch[]>([]);
@@ -351,6 +354,21 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [activeCbz, cbzPageIdx, cbzPages.length, cbzRtl, cbzDoublePage]);
 
+  useEffect(() => {
+    if (!activeCbz || cbzAutoFlipSec <= 0 || cbzPages.length === 0 || cbzWebtoonMode) return;
+    const timer = window.setInterval(() => {
+      setCbzPageIdx((p) => {
+        const next = p + cbzStep;
+        if (next >= cbzPages.length) {
+          setCbzAutoFlipSec(0);
+          return p;
+        }
+        return next;
+      });
+    }, cbzAutoFlipSec * 1000);
+    return () => window.clearInterval(timer);
+  }, [activeCbz?.id, cbzAutoFlipSec, cbzPages.length, cbzStep, cbzWebtoonMode]);
+
   const combined = [...books, ...audiobooks].filter((item) => {
     const ext = item.extension.toLowerCase().replace('.', '');
     if (filter === 'ebooks') return ['epub', 'pdf', 'mobi', 'azw3'].includes(ext);
@@ -359,15 +377,37 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
     return true;
   });
 
-  const filtered = combined.filter((item) => {
-    const q = search.trim().toLowerCase();
-    if (!q) return true;
-    return (
-      item.title.toLowerCase().includes(q) ||
-      (item.artist || '').toLowerCase().includes(q) ||
-      item.filename.toLowerCase().includes(q)
-    );
-  });
+  const filtered = combined
+    .filter((item) => {
+      if (readStatusFilter !== 'all') {
+        const audioStarted = (progressMap[item.id]?.positionSec || 0) > 5;
+        const readStarted =
+          readingProgressMap[item.id]?.chapterIndex !== undefined ||
+          readingProgressMap[item.id]?.pageIndex !== undefined;
+        const started = audioStarted || readStarted;
+        if (readStatusFilter === 'reading' && !started) return false;
+        if (readStatusFilter === 'unstarted' && started) return false;
+      }
+      const q = search.trim().toLowerCase();
+      if (!q) return true;
+      return (
+        item.title.toLowerCase().includes(q) ||
+        (item.artist || '').toLowerCase().includes(q) ||
+        item.filename.toLowerCase().includes(q)
+      );
+    })
+    .sort((a, b) => {
+      if (sortBy === 'title') {
+        return a.title.localeCompare(b.title, undefined, { numeric: true, sensitivity: 'base' });
+      }
+      if (sortBy === 'recent') {
+        return (Date.parse(b.modifiedAt) || 0) - (Date.parse(a.modifiedAt) || 0);
+      }
+      if (sortBy === 'size') {
+        return (b.sizeBytes || 0) - (a.sizeBytes || 0);
+      }
+      return 0;
+    });
 
   const currentChapter = epubChapters[epubChapterIdx];
   const currentCbzEntry = cbzPages[cbzPageIdx];
@@ -460,6 +500,29 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
               className="h-9 w-56 rounded-lg border border-[#1E293B] bg-[#111622] pr-3 pl-9 text-sm text-[#F1F5F9] placeholder:text-[#94A3B8]/60"
             />
           </div>
+
+          <select
+            aria-label="Filter by reading status"
+            value={readStatusFilter}
+            onChange={(e) => setReadStatusFilter(e.target.value as 'all' | 'reading' | 'unstarted')}
+            className="h-9 rounded-lg border border-[#1E293B] bg-[#111622] px-2.5 text-xs font-medium text-[#F1F5F9]"
+          >
+            <option value="all">Status: All</option>
+            <option value="reading">In Progress</option>
+            <option value="unstarted">Unstarted</option>
+          </select>
+
+          <select
+            aria-label="Sort books and comics"
+            value={sortBy}
+            onChange={(e) => setSortBy(e.target.value as 'default' | 'title' | 'recent' | 'size')}
+            className="h-9 rounded-lg border border-[#1E293B] bg-[#111622] px-2.5 text-xs font-medium text-[#F1F5F9]"
+          >
+            <option value="default">Sort: Default</option>
+            <option value="title">Sort: Title (A–Z)</option>
+            <option value="recent">Sort: Recently Added</option>
+            <option value="size">Sort: File Size</option>
+          </select>
 
           <div className="flex items-center gap-1 rounded-lg border border-[#1E293B] bg-[#111622] p-1">
             {(
@@ -1176,6 +1239,22 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
               >
                 Fit: {cbzFitMode === 'height' ? 'Height' : 'Width'}
               </button>
+
+              {!cbzWebtoonMode && (
+                <button
+                  type="button"
+                  onClick={() => setCbzAutoFlipSec((s) => (s === 0 ? 5 : s === 5 ? 10 : 0))}
+                  className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs font-medium whitespace-nowrap shrink-0 ${
+                    cbzAutoFlipSec > 0
+                      ? 'border-emerald-500/60 bg-emerald-500/20 text-emerald-200'
+                      : 'border-[#1E293B] bg-[#111622] text-[#CBD5E1]'
+                  }`}
+                  title="Automatically flip comic pages every 5s or 10s"
+                >
+                  <Play size={12} />
+                  {cbzAutoFlipSec > 0 ? `Auto-Flip ${cbzAutoFlipSec}s` : 'Auto-Flip'}
+                </button>
+              )}
 
               <button
                 type="button"

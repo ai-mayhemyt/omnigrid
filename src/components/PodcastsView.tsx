@@ -1,12 +1,14 @@
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import {
   Bookmark,
+  Check,
   DownloadCloud,
   Pause,
   Play,
   Plus,
   Podcast,
   RefreshCw,
+  Search,
   Trash2,
   Zap,
 } from 'lucide-react';
@@ -90,11 +92,65 @@ export const PodcastsView: React.FC<PodcastsViewProps> = ({
 }) => {
   const [selectedId, setSelectedId] = useState<string | null>(feeds[0]?.id || null);
   const [feedUrl, setFeedUrl] = useState('');
+  const [episodeSearch, setEpisodeSearch] = useState('');
+  const [hidePlayed, setHidePlayed] = useState(false);
+  const [playedIds, setPlayedIds] = useState<Record<string, boolean>>(() => {
+    try {
+      const raw = localStorage.getItem('omnigrid_podcast_played_v1');
+      return raw ? (JSON.parse(raw) as Record<string, boolean>) : {};
+    } catch {
+      return {};
+    }
+  });
   const [busy, setBusy] = useState(false);
+  const [refreshingAll, setRefreshingAll] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [grabStatus, setGrabStatus] = useState<string | null>(null);
 
   const activeFeed = feeds.find((f) => f.id === selectedId) || feeds[0] || null;
+
+  const filteredEpisodes = useMemo(() => {
+    if (!activeFeed) return [];
+    const q = episodeSearch.trim().toLowerCase();
+    return activeFeed.episodes.filter((ep) => {
+      if (hidePlayed && playedIds[ep.id]) return false;
+      if (!q) return true;
+      return (
+        ep.title.toLowerCase().includes(q) ||
+        (ep.description || '').toLowerCase().includes(q)
+      );
+    });
+  }, [activeFeed, episodeSearch, hidePlayed, playedIds]);
+
+  const toggleEpisodePlayed = (epId: string) => {
+    setPlayedIds((prev) => {
+      const next = { ...prev, [epId]: !prev[epId] };
+      if (!next[epId]) delete next[epId];
+      try {
+        localStorage.setItem('omnigrid_podcast_played_v1', JSON.stringify(next));
+      } catch {
+        // ignore storage quota
+      }
+      return next;
+    });
+  };
+
+  const handleRefreshAll = async () => {
+    if (feeds.length === 0) return;
+    setRefreshingAll(true);
+    setError(null);
+    try {
+      let latest = feeds;
+      for (const feed of feeds) {
+        latest = await refreshPodcastFeed(feed.id);
+      }
+      onFeedsChange(latest);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed refreshing feeds.');
+    } finally {
+      setRefreshingAll(false);
+    }
+  };
 
   const handleSubscribe = async (urlToAdd: string) => {
     const clean = urlToAdd.trim();
@@ -155,6 +211,17 @@ export const PodcastsView: React.FC<PodcastsViewProps> = ({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          {feeds.length > 0 && (
+            <button
+              type="button"
+              disabled={refreshingAll || busy}
+              onClick={() => void handleRefreshAll()}
+              className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-[#1E293B] bg-[#111622] px-3 text-xs font-medium text-[#CBD5E1] hover:border-[#06B6D4] hover:text-white disabled:opacity-50 whitespace-nowrap"
+            >
+              <RefreshCw size={13} className={refreshingAll ? 'animate-spin' : ''} />
+              {refreshingAll ? 'Syncing All...' : 'Refresh All'}
+            </button>
+          )}
           {onToggleSilenceSkip && (
             <button
               type="button"
@@ -320,18 +387,52 @@ export const PodcastsView: React.FC<PodcastsViewProps> = ({
                   </div>
                 </div>
 
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="relative min-w-[200px] flex-1">
+                    <Search
+                      size={13}
+                      className="pointer-events-none absolute top-1/2 left-3 -translate-y-1/2 text-[#94A3B8]"
+                    />
+                    <input
+                      type="search"
+                      value={episodeSearch}
+                      onChange={(e) => setEpisodeSearch(e.target.value)}
+                      placeholder="Filter episodes in this show..."
+                      className="h-8 w-full rounded-lg border border-[#1E293B] bg-[#07090F] pr-3 pl-8 text-xs text-[#F1F5F9] placeholder:text-[#64748B]"
+                    />
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setHidePlayed((v) => !v)}
+                    className={`inline-flex h-8 items-center gap-1.5 rounded-lg border px-3 text-xs font-medium whitespace-nowrap ${
+                      hidePlayed
+                        ? 'border-[#06B6D4] bg-[#06B6D4]/20 text-[#22D3EE]'
+                        : 'border-[#1E293B] bg-[#07090F] text-[#94A3B8] hover:text-white'
+                    }`}
+                  >
+                    <Check size={12} />
+                    {hidePlayed ? 'Hiding Played' : 'Hide Played'}
+                  </button>
+                </div>
+
                 <div className="divide-y divide-[#1E293B] max-h-[60vh] overflow-y-auto pr-1">
-                  {activeFeed.episodes.map((ep) => {
+                  {filteredEpisodes.length === 0 ? (
+                    <p className="py-10 text-center text-xs text-[#94A3B8]">
+                      No episodes match your current filter.
+                    </p>
+                  ) : filteredEpisodes.map((ep) => {
                     const isActive = activeAudioId === ep.id;
+                    const isPlayed = Boolean(playedIds[ep.id]);
                     const chapters = parsePodcastChapters(ep.description);
                     return (
-                      <div key={ep.id} className="flex flex-col gap-2 py-3">
+                      <div key={ep.id} className={`flex flex-col gap-2 py-3 ${isPlayed ? 'opacity-60' : ''}`}>
                         <div className="flex items-center justify-between gap-4">
                           <div className="min-w-0 flex-1">
                             <p className="truncate text-sm font-medium text-[#F1F5F9]">{ep.title}</p>
                             <p className="mt-0.5 text-xs text-[#94A3B8]">
                               {ep.pubDate ? ep.pubDate.slice(0, 16) : 'Recent'}
                               {ep.durationSec ? ` · ${formatDuration(ep.durationSec)}` : ''}
+                              {isPlayed ? ' · Played' : ''}
                             </p>
                             {ep.description && (
                               <p className="mt-1 line-clamp-1 text-[11px] text-[#94A3B8]/80">
@@ -340,6 +441,19 @@ export const PodcastsView: React.FC<PodcastsViewProps> = ({
                             )}
                           </div>
                           <div className="flex items-center gap-2 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => toggleEpisodePlayed(ep.id)}
+                              title={isPlayed ? 'Mark Episode Unplayed' : 'Mark Episode Played'}
+                              aria-label={isPlayed ? `Mark ${ep.title} unplayed` : `Mark ${ep.title} played`}
+                              className={`flex h-8 w-8 items-center justify-center rounded-lg border transition-colors ${
+                                isPlayed
+                                  ? 'border-emerald-500/50 bg-emerald-500/20 text-emerald-300'
+                                  : 'border-[#1E293B] bg-[#07090F] text-[#94A3B8] hover:text-white'
+                              }`}
+                            >
+                              <Check size={13} strokeWidth={2.5} />
+                            </button>
                             <button
                               type="button"
                               onClick={() => {

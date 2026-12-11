@@ -2,6 +2,8 @@ import React, { useEffect, useMemo, useState } from 'react';
 import {
   BookOpen,
   Cast,
+  ChevronLeft,
+  ChevronRight,
   DownloadCloud,
   Film,
   FolderOpen,
@@ -601,20 +603,47 @@ export const HomeHub: React.FC<HomeHubProps> = ({
             </div>
 
             {spotlightCandidates.length > 1 && (
-              <div className="mt-6 flex items-center gap-2">
-                {spotlightCandidates.map((_, idx) => (
+              <div className="mt-6 flex items-center gap-3">
+                <div className="flex items-center gap-1">
                   <button
-                    key={idx}
                     type="button"
-                    aria-label={`Spotlight ${idx + 1}`}
-                    onClick={() => setSpotlightIdx(idx)}
-                    className={`h-1.5 rounded-full transition-all ${
-                      idx === spotlightIdx % spotlightCandidates.length
-                        ? 'w-7 bg-white'
-                        : 'w-2 bg-white/30 hover:bg-white/60'
-                    }`}
-                  />
-                ))}
+                    aria-label="Previous Spotlight"
+                    onClick={() =>
+                      setSpotlightIdx(
+                        (prev) =>
+                          (prev - 1 + spotlightCandidates.length) % spotlightCandidates.length
+                      )
+                    }
+                    className="flex h-7 w-7 items-center justify-center rounded-full border border-white/15 bg-black/50 text-[#CBD5E1] backdrop-blur-md transition-colors hover:bg-white/15 hover:text-white"
+                  >
+                    <ChevronLeft size={14} />
+                  </button>
+                  <button
+                    type="button"
+                    aria-label="Next Spotlight"
+                    onClick={() =>
+                      setSpotlightIdx((prev) => (prev + 1) % spotlightCandidates.length)
+                    }
+                    className="flex h-7 w-7 items-center justify-center rounded-full border border-white/15 bg-black/50 text-[#CBD5E1] backdrop-blur-md transition-colors hover:bg-white/15 hover:text-white"
+                  >
+                    <ChevronRight size={14} />
+                  </button>
+                </div>
+                <div className="flex items-center gap-2">
+                  {spotlightCandidates.map((_, idx) => (
+                    <button
+                      key={idx}
+                      type="button"
+                      aria-label={`Spotlight ${idx + 1}`}
+                      onClick={() => setSpotlightIdx(idx)}
+                      className={`h-1.5 rounded-full transition-all ${
+                        idx === spotlightIdx % spotlightCandidates.length
+                          ? 'w-7 bg-white'
+                          : 'w-2 bg-white/30 hover:bg-white/60'
+                      }`}
+                    />
+                  ))}
+                </div>
               </div>
             )}
           </div>

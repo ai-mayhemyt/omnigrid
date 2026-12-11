@@ -13,6 +13,7 @@ import {
   Plus,
   Radio,
   RefreshCw,
+  Search,
   Settings,
   Star,
   Trash2,
@@ -130,18 +131,39 @@ export const YouTubeView: React.FC<YouTubeViewProps> = ({
   const [refreshingId, setRefreshingId] = useState<string | null>(null);
 
   const [liveUrlInput, setLiveUrlInput] = useState('');
+  const [recentSearch, setRecentSearch] = useState('');
+  const [recentSort, setRecentSort] = useState<'recent' | 'title' | 'size'>('recent');
   const [activeEmbed, setActiveEmbed] = useState<ActiveEmbed | null>(null);
   const [grabStatusMap, setGrabStatusMap] = useState<Record<string, 'queued' | 'error'>>({});
 
   const attemptedFolderSyncRef = useRef<Set<string>>(new Set());
 
-  const recentDownloadedVideos = useMemo(
-    () =>
-      [...downloadedVideos].sort(
-        (a, b) => (Date.parse(b.modifiedAt) || 0) - (Date.parse(a.modifiedAt) || 0)
-      ),
-    [downloadedVideos]
-  );
+  const recentDownloadedVideos = useMemo(() => {
+    const q = recentSearch.trim().toLowerCase();
+    const base = !q
+      ? downloadedVideos
+      : downloadedVideos.filter((v) => {
+          const clean = getCleanMediaTitle(v).toLowerCase();
+          return (
+            clean.includes(q) ||
+            v.title.toLowerCase().includes(q) ||
+            (v.artist || '').toLowerCase().includes(q) ||
+            v.relativePath.toLowerCase().includes(q)
+          );
+        });
+    return [...base].sort((a, b) => {
+      if (recentSort === 'title') {
+        return getCleanMediaTitle(a).localeCompare(getCleanMediaTitle(b), undefined, {
+          numeric: true,
+          sensitivity: 'base',
+        });
+      }
+      if (recentSort === 'size') {
+        return (b.sizeBytes || 0) - (a.sizeBytes || 0);
+      }
+      return (Date.parse(b.modifiedAt) || 0) - (Date.parse(a.modifiedAt) || 0);
+    });
+  }, [downloadedVideos, recentSearch, recentSort]);
 
   const folderGroups = useMemo(
     () => groupYouTubeFolderByChannel(downloadedVideos, youtubeFolderHint),
@@ -622,7 +644,35 @@ export const YouTubeView: React.FC<YouTubeViewProps> = ({
                 </div>
               )}
 
-              {recentDownloadedVideos.length === 0 ? (
+              {downloadedVideos.length > 0 && (
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="relative w-full max-w-xs sm:w-64">
+                    <Search
+                      size={14}
+                      className="pointer-events-none absolute top-1/2 left-3 -translate-y-1/2 text-[#94A3B8]"
+                    />
+                    <input
+                      type="search"
+                      value={recentSearch}
+                      onChange={(e) => setRecentSearch(e.target.value)}
+                      placeholder="Filter downloaded videos..."
+                      className="h-9 w-full rounded-lg border border-[#1E293B] bg-[#111622] pr-3 pl-9 text-xs text-[#F1F5F9] placeholder:text-[#94A3B8]/60"
+                    />
+                  </div>
+                  <select
+                    aria-label="Sort YouTube downloads"
+                    value={recentSort}
+                    onChange={(e) => setRecentSort(e.target.value as 'recent' | 'title' | 'size')}
+                    className="h-9 rounded-lg border border-[#1E293B] bg-[#111622] px-2.5 text-xs font-medium text-[#F1F5F9]"
+                  >
+                    <option value="recent">Sort: Newest Downloaded</option>
+                    <option value="title">Sort: Title (A–Z)</option>
+                    <option value="size">Sort: File Size</option>
+                  </select>
+                </div>
+              )}
+
+              {downloadedVideos.length === 0 ? (
                 <div className="rounded-2xl border border-[#1E293B] bg-[#111622] p-8 text-center">
                   <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-xl bg-[#EF4444]/15 text-[#EF4444]">
                     <Youtube size={24} />
@@ -653,6 +703,10 @@ export const YouTubeView: React.FC<YouTubeViewProps> = ({
                       Add Local Video Files
                     </button>
                   </div>
+                </div>
+              ) : recentDownloadedVideos.length === 0 ? (
+                <div className="rounded-xl border border-[#1E293B] bg-[#111622] p-10 text-center text-sm text-[#94A3B8]">
+                  No downloaded YouTube videos match &ldquo;{recentSearch}&rdquo;.
                 </div>
               ) : (
                 <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">

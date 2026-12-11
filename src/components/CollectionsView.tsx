@@ -13,9 +13,11 @@ import {
   ListMusic,
   Play,
   Plus,
+  Search,
   Share2,
   Sparkles,
   Trash2,
+  X,
 } from 'lucide-react';
 import {
   MediaCollection,
@@ -135,6 +137,8 @@ export const CollectionsView: React.FC<CollectionsViewProps> = ({
   const [watchYear, setWatchYear] = useState('');
   const [collectionShareUrl, setCollectionShareUrl] = useState<string | null>(null);
   const [copiedColShare, setCopiedColShare] = useState(false);
+  const [collectionFilter, setCollectionFilter] = useState('');
+  const [savedGenreKey, setSavedGenreKey] = useState<string | null>(null);
 
   useEffect(() => {
     fetchWatchlist().then(setWatchlist);
@@ -517,7 +521,43 @@ export const CollectionsView: React.FC<CollectionsViewProps> = ({
                       <p className="text-xs text-[#94A3B8]">{activeCollection.description}</p>
                     )}
                   </div>
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
+                    {activeCollection.items.length > 0 && (
+                      <>
+                        <div className="relative">
+                          <Search
+                            size={12}
+                            className="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 text-[#64748B]"
+                          />
+                          <input
+                            type="text"
+                            value={collectionFilter}
+                            onChange={(e) => setCollectionFilter(e.target.value)}
+                            placeholder="Filter items..."
+                            aria-label="Filter collection items"
+                            className="h-8 w-36 rounded-lg border border-[#1E293B] bg-[#0A0D14] pl-7 pr-6 text-xs text-[#F1F5F9] placeholder:text-[#64748B] focus:border-[#2563EB] focus:outline-none sm:w-44"
+                          />
+                          {collectionFilter && (
+                            <button
+                              type="button"
+                              onClick={() => setCollectionFilter('')}
+                              aria-label="Clear filter"
+                              className="absolute top-1/2 right-2 -translate-y-1/2 text-[#64748B] hover:text-white"
+                            >
+                              <X size={11} />
+                            </button>
+                          )}
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => onPlayMediaItem(activeCollection.items[0])}
+                          className="inline-flex items-center gap-1.5 rounded-lg bg-[#2563EB] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#1D4ED8]"
+                        >
+                          <Play size={12} fill="currentColor" />
+                          Play First
+                        </button>
+                      </>
+                    )}
                     <button
                       type="button"
                       onClick={async () => {
@@ -561,33 +601,72 @@ export const CollectionsView: React.FC<CollectionsViewProps> = ({
                   <p className="py-10 text-center text-xs text-[#94A3B8]">
                     This collection has no matching items yet.
                   </p>
-                ) : (
-                  <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-4">
-                    {activeCollection.items.map((item) => (
-                      <button
-                        key={item.id}
-                        type="button"
-                        onClick={() => onPlayMediaItem(item)}
-                        className="group text-left"
-                      >
-                        <div className="overflow-hidden rounded-xl border border-[#1E293B] bg-[#07090F]">
-                          <MediaArtwork
-                            src={item.artworkUrl}
-                            alt={item.title}
-                            kind={item.kind}
-                            aspectClass={item.kind === 'cinema' ? 'aspect-video' : 'aspect-square'}
-                          />
+                ) : (() => {
+                  const q = collectionFilter.trim().toLowerCase();
+                  const visibleItems = q
+                    ? activeCollection.items.filter(
+                        (it) =>
+                          it.title.toLowerCase().includes(q) ||
+                          (it.artist || '').toLowerCase().includes(q) ||
+                          String(it.year || '').includes(q)
+                      )
+                    : activeCollection.items;
+                  if (visibleItems.length === 0) {
+                    return (
+                      <p className="py-8 text-center text-xs text-[#94A3B8]">
+                        No items match "{collectionFilter}".
+                      </p>
+                    );
+                  }
+                  return (
+                    <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-4">
+                      {visibleItems.map((item) => (
+                        <div key={item.id} className="group relative text-left">
+                          <button
+                            type="button"
+                            onClick={() => onPlayMediaItem(item)}
+                            className="w-full text-left"
+                          >
+                            <div className="overflow-hidden rounded-xl border border-[#1E293B] bg-[#07090F]">
+                              <MediaArtwork
+                                src={item.artworkUrl}
+                                alt={item.title}
+                                kind={item.kind}
+                                aspectClass={item.kind === 'cinema' ? 'aspect-video' : 'aspect-square'}
+                              />
+                            </div>
+                            <p className="mt-2 truncate text-xs font-medium text-[#F1F5F9]">
+                              {item.title}
+                            </p>
+                            <p className="truncate text-[11px] text-[#94A3B8]">
+                              {item.artist || item.year || item.sourceLibrary}
+                            </p>
+                          </button>
+                          {activeCollection.kind === 'manual' && (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                void onSaveCollection({
+                                  id: activeCollection.id,
+                                  name: activeCollection.name,
+                                  description: activeCollection.description,
+                                  kind: 'manual',
+                                  itemIds: (activeCollection.itemIds || []).filter((id) => id !== item.id),
+                                });
+                              }}
+                              title="Remove from Collection"
+                              aria-label={`Remove ${item.title} from ${activeCollection.name}`}
+                              className="absolute top-2 right-2 flex h-7 w-7 items-center justify-center rounded-full bg-black/75 text-[#CBD5E1] opacity-90 backdrop-blur-md transition-opacity hover:text-red-400 sm:opacity-0 sm:group-hover:opacity-100"
+                            >
+                              <X size={13} />
+                            </button>
+                          )}
                         </div>
-                        <p className="mt-2 truncate text-xs font-medium text-[#F1F5F9]">
-                          {item.title}
-                        </p>
-                        <p className="truncate text-[11px] text-[#94A3B8]">
-                          {item.artist || item.year || item.sourceLibrary}
-                        </p>
-                      </button>
-                    ))}
-                  </div>
-                )}
+                      ))}
+                    </div>
+                  );
+                })()}
               </div>
             ) : (
               <div className="flex h-full min-h-[220px] items-center justify-center rounded-xl border border-[#1E293B] bg-[#111622] p-8 text-center text-xs text-[#94A3B8]">
@@ -670,7 +749,7 @@ export const CollectionsView: React.FC<CollectionsViewProps> = ({
           ) : (
             autoSmartCollections.map(({ genre, items }) => (
               <section key={genre} className="space-y-3">
-                <div className="flex items-center justify-between">
+                <div className="flex items-center justify-between gap-3">
                   <div className="flex items-center gap-2">
                     <Layers size={15} className="text-[#38BDF8]" />
                     <h2 className="font-display text-base font-bold text-[#F1F5F9]">
@@ -680,6 +759,23 @@ export const CollectionsView: React.FC<CollectionsViewProps> = ({
                       · {items.length}
                     </span>
                   </div>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      await onSaveCollection({
+                        name: `${genre} Mix`,
+                        description: `Auto-saved from ${genre} genre`,
+                        kind: 'manual',
+                        itemIds: items.map((i) => i.id),
+                      });
+                      setSavedGenreKey(genre);
+                      window.setTimeout(() => setSavedGenreKey((cur) => (cur === genre ? null : cur)), 2500);
+                    }}
+                    className="inline-flex items-center gap-1 rounded-lg border border-[#1E293B] bg-[#111622] px-2.5 py-1 text-[11px] font-medium text-[#CBD5E1] hover:border-[#2563EB] hover:text-white"
+                  >
+                    {savedGenreKey === genre ? <Check size={12} className="text-emerald-400" /> : <Plus size={12} />}
+                    {savedGenreKey === genre ? 'Saved' : 'Save List'}
+                  </button>
                 </div>
                 <div className="flex gap-4 overflow-x-auto pb-2 no-scrollbar">
                   {items.slice(0, 12).map((item) => (
