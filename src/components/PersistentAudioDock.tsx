@@ -24,6 +24,7 @@ import { MediaArtwork } from './MediaArtwork';
 interface PersistentAudioDockProps {
   session: ActiveAudioSession | null;
   nowPlaying: RadioNowPlaying | null;
+  fallbackArtworkUrl?: string;
   isPlaying: boolean;
   currentTime: number;
   duration: number;
@@ -57,6 +58,7 @@ interface PersistentAudioDockProps {
 export const PersistentAudioDock: React.FC<PersistentAudioDockProps> = ({
   session,
   nowPlaying,
+  fallbackArtworkUrl,
   isPlaying,
   currentTime,
   duration,
@@ -122,6 +124,7 @@ export const PersistentAudioDock: React.FC<PersistentAudioDockProps> = ({
         >
           <MediaArtwork
             src={artwork}
+            fallbackSrc={isRadio ? undefined : fallbackArtworkUrl}
             alt={title}
             kind={kind}
             className="h-11 w-11 shrink-0 rounded-lg border border-[#1E293B] transition-transform group-hover:scale-105"

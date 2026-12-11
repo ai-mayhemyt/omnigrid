@@ -67,6 +67,8 @@ export const CinemaView: React.FC<CinemaViewProps> = ({
   const [hoveredId, setHoveredId] = useState<string | null>(null);
   const [search, setSearch] = useState('');
   const [watchFilter, setWatchFilter] = useState<'all' | 'unwatched' | 'in_progress' | 'watched'>('all');
+  const [selectedGenre, setSelectedGenre] = useState<string>('all');
+  const [sortBy, setSortBy] = useState<'default' | 'title' | 'year-desc' | 'rating' | 'recent' | 'size'>('default');
   const [activeTab, setActiveTab] = useState<'library' | 'suggestions'>('library');
   const [viewMode, setViewMode] = useState<'rails' | 'grid'>(mode === 'movies' ? 'grid' : 'rails');
   const [thumbLayout, setThumbLayout] = useState<'poster' | 'landscape'>(
@@ -77,9 +79,23 @@ export const CinemaView: React.FC<CinemaViewProps> = ({
   const [selectedBoxsetKey, setSelectedBoxsetKey] = useState<string | null>(null);
   const [logoFailed, setLogoFailed] = useState(false);
 
+  const availableGenres = useMemo(() => {
+    const set = new Set<string>();
+    for (const item of items) {
+      for (const g of item.genres || []) {
+        const clean = g.trim();
+        if (clean) set.add(clean);
+      }
+    }
+    return Array.from(set).sort((a, b) => a.localeCompare(b));
+  }, [items]);
+
   const filteredItems = useMemo(() => {
     const q = search.trim().toLowerCase();
-    return items.filter((i) => {
+    const matched = items.filter((i) => {
+      if (selectedGenre !== 'all' && !(i.genres || []).some((g) => g.trim() === selectedGenre)) {
+        return false;
+      }
       if (watchFilter !== 'all') {
         const prog = progressMap[i.id];
         const watched = isMediaWatched(prog);
@@ -101,7 +117,26 @@ export const CinemaView: React.FC<CinemaViewProps> = ({
         (i.genres || []).some((g) => g.toLowerCase().includes(q))
       );
     });
-  }, [items, search, mode, watchFilter, progressMap]);
+    if (sortBy === 'default') return matched;
+    return [...matched].sort((a, b) => {
+      if (sortBy === 'title') {
+        return getCleanMediaTitle(a).localeCompare(getCleanMediaTitle(b), undefined, { numeric: true, sensitivity: 'base' });
+      }
+      if (sortBy === 'year-desc') {
+        return (Number(b.year) || 0) - (Number(a.year) || 0);
+      }
+      if (sortBy === 'rating') {
+        return (parseFloat(b.rating || '0') || 0) - (parseFloat(a.rating || '0') || 0);
+      }
+      if (sortBy === 'recent') {
+        return (Date.parse(b.modifiedAt) || 0) - (Date.parse(a.modifiedAt) || 0);
+      }
+      if (sortBy === 'size') {
+        return (b.sizeBytes || 0) - (a.sizeBytes || 0);
+      }
+      return 0;
+    });
+  }, [items, search, mode, watchFilter, selectedGenre, sortBy, progressMap]);
 
   const movieBoxsets = useMemo<MovieBoxsetGroup[]>(
     () => (mode === 'movies' || mode === 'all' ? groupMoviesByBoxset(filteredItems) : []),
@@ -113,10 +148,28 @@ export const CinemaView: React.FC<CinemaViewProps> = ({
     [movieBoxsets, selectedBoxsetKey]
   );
 
-  const tvSeriesGroups = useMemo(
-    () => (mode === 'tv' ? groupTvShowsBySeries(filteredItems) : []),
-    [mode, filteredItems]
-  );
+  const tvSeriesGroups = useMemo(() => {
+    if (mode !== 'tv') return [];
+    const grouped = groupTvShowsBySeries(filteredItems);
+    if (sortBy === 'default' || sortBy === 'size') return grouped;
+    return [...grouped].sort((a, b) => {
+      if (sortBy === 'title') {
+        return a.seriesName.localeCompare(b.seriesName, undefined, { numeric: true, sensitivity: 'base' });
+      }
+      if (sortBy === 'year-desc') {
+        return (Number(b.year) || 0) - (Number(a.year) || 0);
+      }
+      if (sortBy === 'rating') {
+        return (parseFloat(b.rating || '0') || 0) - (parseFloat(a.rating || '0') || 0);
+      }
+      if (sortBy === 'recent') {
+        const aMax = Math.max(...a.episodes.map((e) => Date.parse(e.modifiedAt) || 0), 0);
+        const bMax = Math.max(...b.episodes.map((e) => Date.parse(e.modifiedAt) || 0), 0);
+        return bMax - aMax;
+      }
+      return 0;
+    });
+  }, [mode, filteredItems, sortBy]);
 
   const activeSeries: TvSeriesGroup | null = useMemo(() => {
     if (mode !== 'tv' || !selectedSeriesKey) return null;
@@ -429,6 +482,14 @@ export const CinemaView: React.FC<CinemaViewProps> = ({
       activeSeries.seasons.find((s) => s.seasonNumber === selectedSeasonNum) ||
       activeSeries.seasons[0];
     const firstEp = activeSeason?.episodes[0] || activeSeries.episodes[0];
+    const inProgressEp = activeSeries.episodes.find((ep) => {
+      const p = progressMap[ep.id];
+      return p && !isMediaWatched(p) && p.positionSec > 5;
+    });
+    const nextUnwatchedEp = activeSeries.episodes.find((ep) => !isMediaWatched(progressMap[ep.id]));
+    const nextUpEp = inProgressEp || nextUnwatchedEp || firstEp;
+    const nextUpCode = nextUpEp ? parseTvEpisodeInfo(nextUpEp).episodeCode : '';
+    const nextUpIsResume = Boolean(inProgressEp && nextUpEp && inProgressEp.id === nextUpEp.id);
 
     return (
       <div className="space-y-6 pb-12">
@@ -496,19 +557,23 @@ export const CinemaView: React.FC<CinemaViewProps> = ({
                     {activeSeries.description}
                   </p>
                 )}
-                {firstEp && (
+                {nextUpEp && (
                   <div className="flex flex-wrap items-center gap-2.5 pt-1">
                     <button
                       type="button"
-                      onClick={() => (onQuickPlay ? onQuickPlay(firstEp) : onSelectVideo(firstEp))}
+                      onClick={() => (onQuickPlay ? onQuickPlay(nextUpEp) : onSelectVideo(nextUpEp))}
                       className="inline-flex items-center gap-2 rounded-lg bg-white px-5 py-2 text-xs font-semibold text-[#0A0D14] hover:bg-[#F1F5F9] whitespace-nowrap shrink-0"
                     >
                       <Play size={14} fill="currentColor" />
-                      Play {parseTvEpisodeInfo(firstEp).episodeCode || 'First Episode'}
+                      {nextUpIsResume
+                        ? `Resume ${nextUpCode || 'Episode'}`
+                        : nextUnwatchedEp && firstEp && nextUnwatchedEp.id !== firstEp.id
+                        ? `Next Up ${nextUpCode || 'Episode'}`
+                        : `Play ${nextUpCode || 'First Episode'}`}
                     </button>
                     <button
                       type="button"
-                      onClick={() => onSelectVideo(firstEp)}
+                      onClick={() => onSelectVideo(nextUpEp)}
                       className="inline-flex items-center gap-2 rounded-lg border border-white/15 bg-black/50 px-4 py-2 text-xs font-medium text-[#F1F5F9] hover:bg-white/10 whitespace-nowrap shrink-0"
                     >
                       <Info size={14} />
@@ -541,27 +606,46 @@ export const CinemaView: React.FC<CinemaViewProps> = ({
               ))}
             </div>
 
-            {onMarkManyWatched && activeSeason && (() => {
-              const seasonAllWatched =
-                activeSeason.episodes.length > 0 &&
-                activeSeason.episodes.every((ep) => isMediaWatched(progressMap[ep.id]));
-              return (
-                <button
-                  type="button"
-                  onClick={() => onMarkManyWatched(activeSeason.episodes, !seasonAllWatched)}
-                  className={`inline-flex items-center gap-1.5 rounded-lg border px-3.5 py-2 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
-                    seasonAllWatched
-                      ? 'border-emerald-500/50 bg-emerald-500/20 text-emerald-300 hover:bg-emerald-500/30'
-                      : 'border-[#1E293B] bg-[#111622] text-[#CBD5E1] hover:border-emerald-500/50 hover:text-white'
-                  }`}
-                >
-                  <Check size={14} />
-                  {seasonAllWatched
-                    ? `${activeSeason.label} Watched`
-                    : `Mark ${activeSeason.label} Watched`}
-                </button>
-              );
-            })()}
+            <div className="flex flex-wrap items-center gap-2">
+              {onQuickPlay && activeSeason && (() => {
+                const seasonNextEp =
+                  activeSeason.episodes.find((ep) => !isMediaWatched(progressMap[ep.id])) ||
+                  activeSeason.episodes[0];
+                if (!seasonNextEp) return null;
+                const hasUnwatched = activeSeason.episodes.some((ep) => !isMediaWatched(progressMap[ep.id]));
+                return (
+                  <button
+                    type="button"
+                    onClick={() => onQuickPlay(seasonNextEp)}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-[#2563EB] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[#1D4ED8] whitespace-nowrap shrink-0"
+                  >
+                    <Play size={13} fill="currentColor" />
+                    {hasUnwatched ? `Play Unwatched` : `Play ${activeSeason.label}`}
+                  </button>
+                );
+              })()}
+              {onMarkManyWatched && activeSeason && (() => {
+                const seasonAllWatched =
+                  activeSeason.episodes.length > 0 &&
+                  activeSeason.episodes.every((ep) => isMediaWatched(progressMap[ep.id]));
+                return (
+                  <button
+                    type="button"
+                    onClick={() => onMarkManyWatched(activeSeason.episodes, !seasonAllWatched)}
+                    className={`inline-flex items-center gap-1.5 rounded-lg border px-3.5 py-2 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
+                      seasonAllWatched
+                        ? 'border-emerald-500/50 bg-emerald-500/20 text-emerald-300 hover:bg-emerald-500/30'
+                        : 'border-[#1E293B] bg-[#111622] text-[#CBD5E1] hover:border-emerald-500/50 hover:text-white'
+                    }`}
+                  >
+                    <Check size={14} />
+                    {seasonAllWatched
+                      ? `${activeSeason.label} Watched`
+                      : `Mark ${activeSeason.label} Watched`}
+                  </button>
+                );
+              })()}
+            </div>
           </div>
         )}
 
@@ -884,6 +968,38 @@ export const CinemaView: React.FC<CinemaViewProps> = ({
                   </button>
                 ))}
               </div>
+
+              {availableGenres.length > 0 && (
+                <select
+                  aria-label="Filter by genre"
+                  value={selectedGenre}
+                  onChange={(e) => setSelectedGenre(e.target.value)}
+                  className="h-9 rounded-lg border border-[#1E293B] bg-[#111622] px-2.5 text-xs font-medium text-[#F1F5F9]"
+                >
+                  <option value="all">All Genres</option>
+                  {availableGenres.map((genre) => (
+                    <option key={genre} value={genre}>
+                      {genre}
+                    </option>
+                  ))}
+                </select>
+              )}
+
+              <select
+                aria-label="Sort library"
+                value={sortBy}
+                onChange={(e) =>
+                  setSortBy(e.target.value as 'default' | 'title' | 'year-desc' | 'rating' | 'recent' | 'size')
+                }
+                className="h-9 rounded-lg border border-[#1E293B] bg-[#111622] px-2.5 text-xs font-medium text-[#F1F5F9]"
+              >
+                <option value="default">Sort: Default</option>
+                <option value="title">Sort: Title (A–Z)</option>
+                <option value="year-desc">Sort: Release Year</option>
+                <option value="rating">Sort: Highest Rated</option>
+                <option value="recent">Sort: Recently Added</option>
+                {mode !== 'tv' && <option value="size">Sort: File Size</option>}
+              </select>
 
               <div className="flex items-center gap-1 rounded-lg border border-[#1E293B] bg-[#111622] p-1">
                 <button

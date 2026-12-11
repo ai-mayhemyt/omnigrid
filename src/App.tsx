@@ -115,6 +115,7 @@ import {
   isShortOrVerticalItem,
   isTvEpisode,
   isYouTubeItem,
+  normalizeAlbumTitleForMatch,
   splitBooksAndComics,
   splitCinemaCategories,
 } from './utils/format';
@@ -2357,6 +2358,37 @@ export default function App() {
       ? lyricsCache[audioSession.item.id] || audioSession.item.localLyricsText || null
       : null;
 
+  const activeAudioFallbackArtwork = useMemo(() => {
+    const active = audioSession?.item;
+    if (!active || audioSession?.mode === 'radio') return undefined;
+    const bridgePatchArt = bridgeMetadataMap[active.id]?.artworkUrl;
+    if (bridgePatchArt && bridgePatchArt !== active.artworkUrl) return bridgePatchArt;
+
+    const targetAlb = (
+      normalizeAlbumTitleForMatch(active.album) ||
+      active.album ||
+      ''
+    )
+      .trim()
+      .toLowerCase();
+    const isGeneric = !targetAlb || targetAlb === 'single' || targetAlb === 'singles';
+    const pool = [...(audioSession.queue || []), ...musicItems, ...audiobookItems];
+    for (const candidate of pool) {
+      if (!candidate.artworkUrl || candidate.artworkUrl === active.artworkUrl) continue;
+      if (!isGeneric) {
+        const candAlb = (
+          normalizeAlbumTitleForMatch(candidate.album) ||
+          candidate.album ||
+          ''
+        )
+          .trim()
+          .toLowerCase();
+        if (candAlb === targetAlb) return candidate.artworkUrl;
+      }
+    }
+    return bridgePatchArt || undefined;
+  }, [audioSession, bridgeMetadataMap, musicItems, audiobookItems]);
+
   const globalResults = useMemo(() => {
     const q = globalQuery.trim().toLowerCase();
     if (!q) {
@@ -3846,6 +3878,7 @@ export default function App() {
       <SpotifyFullPlayerModal
         isOpen={showSpotifyPlayer}
         session={audioSession}
+        fallbackArtworkUrl={activeAudioFallbackArtwork}
         isPlaying={isAudioPlaying}
         currentTime={audioCurrentTime}
         duration={audioDuration}
@@ -3896,6 +3929,7 @@ export default function App() {
       <PersistentAudioDock
         session={audioSession}
         nowPlaying={radioNowPlaying}
+        fallbackArtworkUrl={activeAudioFallbackArtwork}
         isPlaying={isAudioPlaying}
         currentTime={audioCurrentTime}
         duration={audioDuration}

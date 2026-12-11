@@ -110,8 +110,19 @@ export const MusicView: React.FC<MusicViewProps> = ({
   const [selectedPlaylistId, setSelectedPlaylistId] = useState<string | null>(null);
   const [newPlaylistName, setNewPlaylistName] = useState('');
   const [playlistStatus, setPlaylistStatus] = useState<string | null>(null);
+  const [albumQueueNotice, setAlbumQueueNotice] = useState<string | null>(null);
   const lrcInputRef = useRef<HTMLInputElement | null>(null);
   const m3uInputRef = useRef<HTMLInputElement | null>(null);
+
+  const playShuffledList = (list: MediaItem[]) => {
+    if (list.length === 0) return;
+    const copy = [...list];
+    for (let i = copy.length - 1; i > 0; i -= 1) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [copy[i], copy[j]] = [copy[j], copy[i]];
+    }
+    onPlayTrack(copy[0], copy);
+  };
 
   const filteredTracks = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -425,6 +436,17 @@ export const MusicView: React.FC<MusicViewProps> = ({
         </div>
 
         <div className="flex flex-wrap items-center gap-3">
+          {filteredTracks.length > 1 && (
+            <button
+              type="button"
+              onClick={() => playShuffledList(filteredTracks)}
+              className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-[#06B6D4] px-3 text-xs font-semibold text-[#07090F] hover:bg-[#22D3EE] whitespace-nowrap shrink-0"
+            >
+              <Shuffle size={13} />
+              Shuffle All
+            </button>
+          )}
+
           {activeTrack && onOpenFullPlayer && (
             <button
               type="button"
@@ -637,6 +659,30 @@ export const MusicView: React.FC<MusicViewProps> = ({
                     <Play size={16} fill="currentColor" />
                     Play Album
                   </button>
+                  {selectedAlbum.tracks.length > 1 && (
+                    <button
+                      type="button"
+                      onClick={() => playShuffledList(selectedAlbum.tracks)}
+                      className="inline-flex h-11 items-center gap-2 rounded-full border border-white/15 bg-black/40 px-5 text-sm font-medium text-white backdrop-blur-md hover:bg-white/10 whitespace-nowrap shrink-0"
+                    >
+                      <Shuffle size={15} />
+                      Shuffle Album
+                    </button>
+                  )}
+                  {onAddToQueue && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        selectedAlbum.tracks.forEach((t) => onAddToQueue(t));
+                        setAlbumQueueNotice(`Queued ${selectedAlbum.tracks.length} tracks`);
+                        window.setTimeout(() => setAlbumQueueNotice(null), 2600);
+                      }}
+                      className="inline-flex h-11 items-center gap-2 rounded-full border border-white/15 bg-black/40 px-5 text-sm font-medium text-white backdrop-blur-md hover:bg-white/10 whitespace-nowrap shrink-0"
+                    >
+                      {albumQueueNotice ? <Check size={15} className="text-emerald-400" /> : <ListPlus size={15} />}
+                      {albumQueueNotice || 'Queue Album'}
+                    </button>
+                  )}
                   {onOpenFullPlayer && activeTrack && (
                     <button
                       type="button"
@@ -957,6 +1003,7 @@ export const MusicView: React.FC<MusicViewProps> = ({
                       isPlaying={isPlaying}
                       favoriteSet={favoriteSet}
                       playlists={musicPlaylists}
+                      albumArtworkMap={albumArtworkByTrackId}
                       onToggleFavorite={onToggleFavorite}
                       onAddToPlaylist={onAddToPlaylist}
                       onPlayTrack={(t) => onPlayTrack(t, activePlaylist.resolvedTracks)}
@@ -1040,6 +1087,7 @@ export const MusicView: React.FC<MusicViewProps> = ({
                     >
                       <MediaArtwork
                         src={track.artworkUrl}
+                        fallbackSrc={albumArtworkByTrackId.get(track.id)}
                         alt={track.title}
                         kind="music"
                         className="h-12 w-12 rounded-lg"

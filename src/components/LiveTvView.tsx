@@ -8,6 +8,8 @@ import {
   CalendarDays,
   CalendarClock,
   Check,
+  ChevronLeft,
+  ChevronRight,
   CircleDot,
   Clock,
   Download,
@@ -450,6 +452,40 @@ export const LiveTvView: React.FC<LiveTvViewProps> = ({
       })
       .sort((a, b) => Number(favoriteSet.has(b.id)) - Number(favoriteSet.has(a.id)));
   }, [channels, groupFilter, searchQuery, favoritesOnly, showHiddenChannels, favoriteSet, hiddenSet]);
+
+  const surfChannels = filteredChannels.length > 0 ? filteredChannels : channels;
+  const activeChannelIndex = activeChannel
+    ? surfChannels.findIndex((c) => c.id === activeChannel.id)
+    : -1;
+
+  const stepChannel = (delta: -1 | 1) => {
+    if (surfChannels.length <= 1) return;
+    const base = activeChannelIndex >= 0 ? activeChannelIndex : 0;
+    const nextIdx = (base + delta + surfChannels.length) % surfChannels.length;
+    selectChannel(surfChannels[nextIdx]);
+  };
+
+  useEffect(() => {
+    if (!activeChannel) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (
+        e.target instanceof HTMLInputElement ||
+        e.target instanceof HTMLTextAreaElement ||
+        e.target instanceof HTMLSelectElement
+      ) {
+        return;
+      }
+      if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        stepChannel(-1);
+      } else if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        stepChannel(1);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  });
 
   const handleCheckChannelHealth = async () => {
     if (filteredChannels.length === 0) return;
@@ -1735,6 +1771,36 @@ export const LiveTvView: React.FC<LiveTvViewProps> = ({
             </div>
 
             <div className="flex flex-wrap items-center gap-2 shrink-0">
+              {surfChannels.length > 1 && (
+                <div className="flex items-center gap-1 rounded-lg border border-[#1E293B] bg-[#111622] p-0.5 text-xs">
+                  <button
+                    type="button"
+                    onClick={() => stepChannel(-1)}
+                    aria-label="Previous Channel"
+                    title="Previous Channel (ArrowUp)"
+                    className="inline-flex h-7 items-center gap-1 rounded-md px-2 text-[#CBD5E1] hover:bg-[#1E293B] hover:text-white"
+                  >
+                    <ChevronLeft size={14} />
+                    Prev
+                  </button>
+                  {activeChannelIndex >= 0 && (
+                    <span className="px-1.5 font-mono-data text-[11px] text-[#94A3B8]">
+                      {activeChannelIndex + 1}/{surfChannels.length}
+                    </span>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => stepChannel(1)}
+                    aria-label="Next Channel"
+                    title="Next Channel (ArrowDown)"
+                    className="inline-flex h-7 items-center gap-1 rounded-md px-2 text-[#CBD5E1] hover:bg-[#1E293B] hover:text-white"
+                  >
+                    Next
+                    <ChevronRight size={14} />
+                  </button>
+                </div>
+              )}
+
               <div className="flex items-center gap-1 rounded-lg border border-[#1E293B] bg-[#111622] p-0.5 text-[11px]">
                 {(
                   [

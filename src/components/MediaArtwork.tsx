@@ -44,7 +44,9 @@ export const MediaArtwork: React.FC<MediaArtworkProps> = ({
   aspectClass = 'aspect-square',
   iconSize = 28,
 }) => {
-  const [stage, setStage] = useState<'primary' | 'fallback' | 'none'>('primary');
+  const [stage, setStage] = useState<'primary' | 'fallback' | 'none'>(() =>
+    src ? 'primary' : fallbackSrc ? 'fallback' : 'none'
+  );
 
   useEffect(() => {
     setStage(src ? 'primary' : fallbackSrc ? 'fallback' : 'none');

@@ -45,6 +45,7 @@ import { MediaArtwork } from './MediaArtwork';
 interface SpotifyFullPlayerModalProps {
   isOpen: boolean;
   session: ActiveAudioSession | null;
+  fallbackArtworkUrl?: string;
   isPlaying: boolean;
   currentTime: number;
   duration: number;
@@ -86,6 +87,7 @@ interface SpotifyFullPlayerModalProps {
 export const SpotifyFullPlayerModal: React.FC<SpotifyFullPlayerModalProps> = ({
   isOpen,
   session,
+  fallbackArtworkUrl,
   isPlaying,
   currentTime,
   duration,
@@ -232,9 +234,9 @@ export const SpotifyFullPlayerModal: React.FC<SpotifyFullPlayerModalProps> = ({
       aria-label={`Now Playing: ${track.title}`}
     >
       {/* Dynamic Blurred Album Artwork Backdrop */}
-      {track.artworkUrl && (
+      {(track.artworkUrl || fallbackArtworkUrl) && (
         <img
-          src={track.artworkUrl}
+          src={track.artworkUrl || fallbackArtworkUrl}
           alt=""
           aria-hidden="true"
           referrerPolicy="no-referrer"
@@ -382,6 +384,7 @@ export const SpotifyFullPlayerModal: React.FC<SpotifyFullPlayerModalProps> = ({
           >
             <MediaArtwork
               src={track.artworkUrl}
+              fallbackSrc={fallbackArtworkUrl}
               alt={track.title}
               kind={isAudiobook ? 'audiobook' : 'music'}
               aspectClass="aspect-square"

@@ -1,5 +1,5 @@
 import JSZip from 'jszip';
-import { parseBlob } from 'music-metadata';
+import { parseBlob, selectCover } from 'music-metadata';
 import {
   CbzPageEntry,
   EpubBlock,
@@ -95,12 +95,22 @@ export async function ingestLocalFiles(fileList: FileList | File[]): Promise<Med
           durationSec = Math.round(meta.format.duration);
           runtimeMin = Math.max(1, Math.round(meta.format.duration / 60));
         }
-        const pic = meta.common.picture?.[0];
-        if (pic?.data) {
-          const blobBytes = new Uint8Array(pic.data);
-          artworkUrl = URL.createObjectURL(
-            new Blob([blobBytes], { type: pic.format || 'image/jpeg' })
-          );
+        const pictures = meta.common.picture || [];
+        const preferredPic = selectCover(pictures);
+        const candidates = preferredPic
+          ? [preferredPic, ...pictures.filter((p) => p !== preferredPic)]
+          : pictures;
+        const validPic = candidates.find(
+          (p) => p && p.format !== '-->' && p.data && p.data.length > 32
+        );
+        if (validPic?.data) {
+          const blobBytes = new Uint8Array(validPic.data);
+          let mime = validPic.format || 'image/jpeg';
+          if (blobBytes[0] === 0xff && blobBytes[1] === 0xd8 && blobBytes[2] === 0xff) mime = 'image/jpeg';
+          else if (blobBytes[0] === 0x89 && blobBytes[1] === 0x50 && blobBytes[2] === 0x4e && blobBytes[3] === 0x47) mime = 'image/png';
+          else if (blobBytes[0] === 0x47 && blobBytes[1] === 0x49 && blobBytes[2] === 0x46) mime = 'image/gif';
+          else if (blobBytes[0] === 0x52 && blobBytes[1] === 0x49 && blobBytes[8] === 0x57 && blobBytes[9] === 0x45) mime = 'image/webp';
+          artworkUrl = URL.createObjectURL(new Blob([blobBytes], { type: mime }));
         }
       } catch {
         // Keep filename/folder fallback if browser tag parsing fails
@@ -136,6 +146,31 @@ export async function ingestLocalFiles(fileList: FileList | File[]): Promise<Med
       isLocal: true,
       localFile: file,
     });
+  }
+
+  // Share embedded cover artwork across sibling tracks in the same local album or folder
+  const albumCoverMap = new Map<string, string>();
+  const folderCoverMap = new Map<string, string>();
+  for (const it of items) {
+    if ((it.kind !== 'music' && it.kind !== 'audiobook') || !it.artworkUrl) continue;
+    const alb = (it.album || '').trim().toLowerCase();
+    if (alb && alb !== 'single' && alb !== 'singles' && alb !== 'local files' && !albumCoverMap.has(alb)) {
+      albumCoverMap.set(alb, it.artworkUrl);
+    }
+    const dir = (it.relativePath || '').includes('/')
+      ? it.relativePath.slice(0, it.relativePath.lastIndexOf('/'))
+      : '';
+    if (dir && !folderCoverMap.has(dir)) {
+      folderCoverMap.set(dir, it.artworkUrl);
+    }
+  }
+  for (const it of items) {
+    if ((it.kind !== 'music' && it.kind !== 'audiobook') || it.artworkUrl) continue;
+    const alb = (it.album || '').trim().toLowerCase();
+    const dir = (it.relativePath || '').includes('/')
+      ? it.relativePath.slice(0, it.relativePath.lastIndexOf('/'))
+      : '';
+    it.artworkUrl = (alb ? albumCoverMap.get(alb) : undefined) || (dir ? folderCoverMap.get(dir) : undefined);
   }
 
   return items;
@@ -262,12 +297,22 @@ export async function loadSavedLocalItemsFromDb(): Promise<MediaItem[]> {
       ) {
         try {
           const meta = await parseBlob(rec.localFile, { skipCovers: false });
-          const pic = meta.common.picture?.[0];
-          if (pic?.data) {
-            const blobBytes = new Uint8Array(pic.data);
-            artworkUrl = URL.createObjectURL(
-              new Blob([blobBytes], { type: pic.format || 'image/jpeg' })
-            );
+          const pictures = meta.common.picture || [];
+          const preferredPic = selectCover(pictures);
+          const candidates = preferredPic
+            ? [preferredPic, ...pictures.filter((p) => p !== preferredPic)]
+            : pictures;
+          const validPic = candidates.find(
+            (p) => p && p.format !== '-->' && p.data && p.data.length > 32
+          );
+          if (validPic?.data) {
+            const blobBytes = new Uint8Array(validPic.data);
+            let mime = validPic.format || 'image/jpeg';
+            if (blobBytes[0] === 0xff && blobBytes[1] === 0xd8 && blobBytes[2] === 0xff) mime = 'image/jpeg';
+            else if (blobBytes[0] === 0x89 && blobBytes[1] === 0x50 && blobBytes[2] === 0x4e && blobBytes[3] === 0x47) mime = 'image/png';
+            else if (blobBytes[0] === 0x47 && blobBytes[1] === 0x49 && blobBytes[2] === 0x46) mime = 'image/gif';
+            else if (blobBytes[0] === 0x52 && blobBytes[1] === 0x49 && blobBytes[8] === 0x57 && blobBytes[9] === 0x45) mime = 'image/webp';
+            artworkUrl = URL.createObjectURL(new Blob([blobBytes], { type: mime }));
           }
         } catch {
           // Ignore tag read error on restore
@@ -281,6 +326,21 @@ export async function loadSavedLocalItemsFromDb(): Promise<MediaItem[]> {
         isLocal: true,
         localFile: rec.localFile,
       });
+    }
+    const restoredAlbumCoverMap = new Map<string, string>();
+    for (const it of hydrated) {
+      if ((it.kind !== 'music' && it.kind !== 'audiobook') || !it.artworkUrl) continue;
+      const alb = (it.album || '').trim().toLowerCase();
+      if (alb && alb !== 'single' && alb !== 'singles' && alb !== 'local files' && !restoredAlbumCoverMap.has(alb)) {
+        restoredAlbumCoverMap.set(alb, it.artworkUrl);
+      }
+    }
+    for (const it of hydrated) {
+      if ((it.kind !== 'music' && it.kind !== 'audiobook') || it.artworkUrl) continue;
+      const alb = (it.album || '').trim().toLowerCase();
+      if (alb && restoredAlbumCoverMap.has(alb)) {
+        it.artworkUrl = restoredAlbumCoverMap.get(alb);
+      }
     }
     return hydrated;
   } finally {

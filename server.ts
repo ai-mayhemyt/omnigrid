@@ -7,7 +7,7 @@ import fs from 'fs';
 import http from 'http';
 import https from 'https';
 import JSZip from 'jszip';
-import { parseFile } from 'music-metadata';
+import { parseFile, selectCover } from 'music-metadata';
 import os from 'os';
 import path from 'path';
 import { Readable } from 'stream';
@@ -1665,6 +1665,7 @@ async function startServer() {
     genres?: string[];
     rating?: string;
     artworkPath?: string;
+    exactArtworkPath?: string;
     thumbPath?: string;
     backdropPath?: string;
     logoPath?: string;
@@ -1689,6 +1690,8 @@ async function startServer() {
     trailerKey?: string;
     trailerUrl?: string;
     hasEmbeddedCover?: boolean;
+    mtimeMs?: number;
+    sizeBytes?: number;
   }
 
   const DEFAULT_TRANSCODING_CONFIG: TranscodingConfig = {
@@ -1885,10 +1888,12 @@ async function startServer() {
   const SERVER_CATALOG_CACHE_PATH = path.join(DATA_DIR, 'server-catalog-cache.json');
   const SERVER_INDEX_CACHE_PATH = path.join(DATA_DIR, 'server-index-cache.json');
   const THUMBS_DIR = path.join(DATA_DIR, 'thumbs');
+  const COVERS_DIR = path.join(DATA_DIR, 'covers');
   try {
     fs.mkdirSync(THUMBS_DIR, { recursive: true });
+    fs.mkdirSync(COVERS_DIR, { recursive: true });
   } catch {
-    // Non-fatal if thumbs dir created later
+    // Non-fatal if thumbs/covers dir created later
   }
 
   function migrateLegacyDataFiles(): void {
@@ -2066,7 +2071,7 @@ async function startServer() {
     }, 1800);
   }
 
-  const siblingCoverDirCache = new Map<string, string | null>();
+  const siblingCoverDirCache = new Map<string, { path: string | null; checkedAt: number }>();
 
   function isMaskedSecret(value?: string): boolean {
     if (!value) return false;
@@ -3652,13 +3657,26 @@ async function startServer() {
     return undefined;
   }
 
-  function findSidecarArtwork(dirPath: string, baseName: string, libraryKey = ''): string | undefined {
+  function findExactSidecarArtwork(dirPath: string, baseName: string): string | undefined {
     for (const ext of IMAGE_EXTS) {
       const exact = path.join(dirPath, `${baseName}${ext}`);
       if (fs.existsSync(exact)) return exact;
     }
+    return undefined;
+  }
+
+  function findSidecarArtwork(
+    dirPath: string,
+    baseName: string,
+    libraryKey = '',
+    allowGenericInCurrentDir = true
+  ): string | undefined {
+    const exact = findExactSidecarArtwork(dirPath, baseName);
+    if (exact) return exact;
+
     const genericNames = ['cover', 'folder', 'poster', 'thumbnail', 'thumb', 'albumart'];
-    const dirsToCheck = [dirPath];
+    const dirsToCheck: string[] = [];
+    if (allowGenericInCurrentDir) dirsToCheck.push(dirPath);
     const parentSeriesDir = resolveSeriesParentDir(dirPath, libraryKey);
     if (parentSeriesDir) dirsToCheck.push(parentSeriesDir);
 
@@ -4199,7 +4217,7 @@ async function startServer() {
               const rec = uncachedAudio[idx];
               if (!rec) break;
               try {
-                const skipCovers = rec.fileStat.size > 160 * 1024 * 1024;
+                const skipCovers = rec.fileStat.size > 512 * 1024 * 1024;
                 const meta = await parseFile(rec.fullPath, { skipCovers, duration: true });
                 const resolvedArtist =
                   meta.common.artist?.trim() ||
@@ -4222,6 +4240,9 @@ async function startServer() {
                   );
                   if (yrMatch) parsedYear = Number(yrMatch[1]);
                 }
+                const validPics = (meta.common.picture || []).filter(
+                  (p) => p && p.data && p.data.length > 0
+                );
                 const parsed: CachedAudioTag = {
                   title: meta.common.title?.trim() || undefined,
                   artist: resolvedArtist,
@@ -4242,7 +4263,7 @@ async function startServer() {
                       : undefined,
                   year: parsedYear,
                   genres: meta.common.genres?.length ? meta.common.genres : undefined,
-                  hasEmbeddedCover: Boolean(meta.common.picture && meta.common.picture.length > 0),
+                  hasEmbeddedCover: skipCovers ? undefined : validPics.length > 0,
                 };
                 rec.parsedTag = parsed;
                 audioTagCache.set(rec.tagCacheKey, parsed);
@@ -4292,9 +4313,14 @@ async function startServer() {
           : undefined;
       const artworkLibHint =
         effectiveMode === 'tv' ? 'tv' : effectiveMode === 'youtube' ? 'youtube' : libraryKey;
+      const isLooseRootAudio =
+        (itemKind === 'music' || itemKind === 'audiobook') && path.resolve(currentDir) === resolvedRoot;
+      const exactArtworkPath = isGalleryImage
+        ? fullPath
+        : findExactSidecarArtwork(currentDir, baseName);
       const artworkPath = isGalleryImage
         ? fullPath
-        : findSidecarArtwork(currentDir, baseName, artworkLibHint);
+        : findSidecarArtwork(currentDir, baseName, artworkLibHint, !isLooseRootAudio);
       const thumbPath =
         effectiveMode === 'tv' && !isGalleryImage
           ? findEpisodeThumbSidecar(currentDir, baseName)
@@ -4536,6 +4562,7 @@ async function startServer() {
         genres,
         rating,
         artworkPath,
+        exactArtworkPath,
         thumbPath,
         backdropPath,
         logoPath,
@@ -4560,12 +4587,18 @@ async function startServer() {
         trailerKey,
         trailerUrl,
         hasEmbeddedCover,
+        mtimeMs: Math.trunc(fileStat.mtimeMs),
+        sizeBytes: fileStat.size,
       });
 
-      const stamp = cachedMeta?.updatedAt ? `&v=${cachedMeta.updatedAt}` : '';
+      const artVersion =
+        cachedMeta?.updatedAt ||
+        (itemKind === 'music' || itemKind === 'audiobook' ? Math.trunc(fileStat.mtimeMs) : '');
+      const stamp = artVersion ? `&v=${artVersion}` : '';
       const hasVideoThumbCapability = itemKind === 'cinema' && !isGalleryImage && VIDEO_EXTS.has(ext);
       const resolvedArtworkUrl =
         artworkPath ||
+        exactArtworkPath ||
         hasEmbeddedCover ||
         posterUrl ||
         hasVideoThumbCapability ||
@@ -6825,6 +6858,174 @@ async function startServer() {
     return task;
   }
 
+  function detectImageMimeAndExt(buf: Buffer, declaredFormat?: string): { mime: string; ext: string } {
+    if (buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
+      return { mime: 'image/jpeg', ext: '.jpg' };
+    }
+    if (buf.length >= 4 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) {
+      return { mime: 'image/png', ext: '.png' };
+    }
+    if (
+      buf.length >= 12 &&
+      buf.subarray(0, 4).toString('ascii') === 'RIFF' &&
+      buf.subarray(8, 12).toString('ascii') === 'WEBP'
+    ) {
+      return { mime: 'image/webp', ext: '.webp' };
+    }
+    if (buf.length >= 4 && buf.subarray(0, 4).toString('ascii') === 'GIF8') {
+      return { mime: 'image/gif', ext: '.gif' };
+    }
+    if (buf.length >= 2 && buf[0] === 0x42 && buf[1] === 0x4d) {
+      return { mime: 'image/bmp', ext: '.bmp' };
+    }
+    const fmt = (declaredFormat || '').toLowerCase().trim();
+    if (fmt.includes('png')) return { mime: 'image/png', ext: '.png' };
+    if (fmt.includes('webp')) return { mime: 'image/webp', ext: '.webp' };
+    if (fmt.includes('gif')) return { mime: 'image/gif', ext: '.gif' };
+    return { mime: 'image/jpeg', ext: '.jpg' };
+  }
+
+  const inflightCoverExtractions = new Map<string, Promise<{ data: Buffer; mime: string } | { externalUrl: string } | null>>();
+
+  async function extractEmbeddedAudioCover(
+    filePath: string,
+    cacheId?: string,
+    mtimeMs?: number,
+    sizeBytes?: number
+  ): Promise<{ data: Buffer; mime: string } | { externalUrl: string } | null> {
+    if (!filePath || !fs.existsSync(filePath)) return null;
+
+    let effMtime = mtimeMs;
+    let effSize = sizeBytes;
+    if (effMtime === undefined || effSize === undefined) {
+      try {
+        const st = fs.statSync(filePath);
+        effMtime = Math.trunc(st.mtimeMs);
+        effSize = st.size;
+      } catch {
+        return null;
+      }
+    }
+
+    const baseKey = cacheId || crypto.createHash('sha1').update(filePath).digest('hex').slice(0, 16);
+    const cacheStem = `${baseKey}_${effSize}_${effMtime}`;
+
+    // Check persistent disk cache first
+    for (const [ext, mime] of [
+      ['.jpg', 'image/jpeg'],
+      ['.png', 'image/png'],
+      ['.webp', 'image/webp'],
+      ['.gif', 'image/gif'],
+    ] as const) {
+      const cachedPath = path.join(COVERS_DIR, `${cacheStem}${ext}`);
+      if (fs.existsSync(cachedPath)) {
+        try {
+          const data = fs.readFileSync(cachedPath);
+          if (data.length > 0) return { data, mime };
+        } catch {
+          // Ignore corrupt cache file and re-extract
+        }
+      }
+    }
+
+    const inflight = inflightCoverExtractions.get(cacheStem);
+    if (inflight) return inflight;
+
+    const task = (async (): Promise<{ data: Buffer; mime: string } | { externalUrl: string } | null> => {
+      const persistCover = (buf: Buffer, ext: string) => {
+        try {
+          fs.mkdirSync(COVERS_DIR, { recursive: true });
+          const outPath = path.join(COVERS_DIR, `${cacheStem}${ext}`);
+          const tmpPath = `${outPath}.tmp.${process.pid}`;
+          fs.writeFileSync(tmpPath, buf);
+          fs.renameSync(tmpPath, outPath);
+        } catch {
+          // Non-fatal if disk cache write fails
+        }
+      };
+
+      // 1. Parse embedded metadata pictures using music-metadata (selectCover prefers Front Cover)
+      try {
+        const meta = await parseFile(filePath, { skipCovers: false });
+        const pictures = meta.common.picture || [];
+        const preferred = selectCover(pictures);
+        const candidates = preferred
+          ? [preferred, ...pictures.filter((p) => p !== preferred)]
+          : pictures;
+
+        for (const pic of candidates) {
+          if (!pic) continue;
+          if (pic.format === '-->' && pic.data?.length) {
+            const urlText = Buffer.from(pic.data).toString('utf8').trim();
+            if (isValidHttpUrl(urlText)) {
+              return { externalUrl: urlText };
+            }
+            continue;
+          }
+          if (pic.data && pic.data.length > 32) {
+            const buf = Buffer.from(pic.data);
+            const { mime, ext } = detectImageMimeAndExt(buf, pic.format);
+            persistCover(buf, ext);
+            return { data: buf, mime };
+          }
+        }
+      } catch {
+        // Fall through to ffmpeg attached-pic fallback
+      }
+
+      // 2. Fallback: extract attached cover artwork stream via ffmpeg (handles quirky ID3, Opus/Ogg, WAV, M4A)
+      try {
+        const cfg = loadServerConfig();
+        const ffmpeg = await resolveBinaryPath(cfg.transcoding?.ffmpegPath || '', 'ffmpeg');
+        if (ffmpeg.path) {
+          fs.mkdirSync(COVERS_DIR, { recursive: true });
+          const tmpOut = path.join(COVERS_DIR, `${cacheStem}.fftmp.${process.pid}.jpg`);
+          await execFileAsync(
+            ffmpeg.path,
+            ['-y', '-v', 'error', '-i', filePath, '-an', '-frames:v', '1', '-f', 'mjpeg', tmpOut],
+            7000
+          );
+          if (fs.existsSync(tmpOut)) {
+            const buf = fs.readFileSync(tmpOut);
+            try {
+              fs.unlinkSync(tmpOut);
+            } catch {}
+            if (buf.length > 64) {
+              const { mime, ext } = detectImageMimeAndExt(buf, 'image/jpeg');
+              persistCover(buf, ext);
+              return { data: buf, mime };
+            }
+          }
+        }
+      } catch {
+        // No attached video/cover stream in audio file
+      }
+
+      return null;
+    })();
+
+    inflightCoverExtractions.set(cacheStem, task);
+    try {
+      return await task;
+    } finally {
+      inflightCoverExtractions.delete(cacheStem);
+    }
+  }
+
+  async function sendExtractedCover(
+    extracted: { data: Buffer; mime: string } | { externalUrl: string } | null,
+    res: Response
+  ): Promise<boolean> {
+    if (!extracted) return false;
+    if ('externalUrl' in extracted) {
+      return await sendRemoteOrDataImage(extracted.externalUrl, res);
+    }
+    res.setHeader('Content-Type', extracted.mime || 'image/jpeg');
+    res.setHeader('Cache-Control', 'public, max-age=86400');
+    res.send(extracted.data);
+    return true;
+  }
+
   app.get('/api/server/artwork', async (req: Request, res: Response) => {
     await ensureServerIndexPopulated();
     const id = String(req.query.id || '').trim();
@@ -6906,60 +7107,52 @@ async function startServer() {
 
     if (entry.manualPoster && (await sendRemoteOrDataImage(entry.posterUrl, res))) return;
 
-    // 1. Sidecar image file on disk
-    if (entry.artworkPath && fs.existsSync(entry.artworkPath)) {
-      res.setHeader('Content-Type', getMimeType(path.extname(entry.artworkPath)));
-      res.setHeader('Cache-Control', 'public, max-age=3600');
-      fs.createReadStream(entry.artworkPath).pipe(res);
-      return;
-    }
-
-    // 2. Embedded cover artwork inside MP3 / FLAC / M4A / M4B tags
-    if ((entry.kind === 'music' || entry.kind === 'audiobook') && fs.existsSync(entry.filePath)) {
-      try {
-        const meta = await parseFile(entry.filePath, { skipCovers: false });
-        const pic = meta.common.picture?.[0];
-        if (pic?.data) {
-          res.setHeader('Content-Type', pic.format || 'image/jpeg');
-          res.setHeader('Cache-Control', 'public, max-age=3600');
-          res.send(Buffer.from(pic.data));
-          return;
-        }
-      } catch {
-        // Fall through to fetched online metadata poster
-      }
-    }
-
-    // 3. Cached/fetched Jellyfin-style online poster (proxy via server so remote CORS/referrers never fail)
-    if (await sendRemoteOrDataImage(entry.posterUrl, res)) return;
-
-    // 4. Sibling album/folder artwork fallback for music/audiobook tracks missing embedded covers
+    // For music & audiobooks: ALWAYS prefer embedded cover artwork from the file's own metadata FIRST
     if (entry.kind === 'music' || entry.kind === 'audiobook') {
+      // 1. Embedded cover artwork inside the audio file itself (ID3 APIC, Vorbis picture, MP4 covr, ffmpeg fallback)
+      const ownCover = await extractEmbeddedAudioCover(
+        entry.filePath,
+        entry.id,
+        entry.mtimeMs,
+        entry.sizeBytes
+      );
+      if (await sendExtractedCover(ownCover, res)) return;
+
+      // 2. Exact track-basename sidecar image (e.g. TrackName.jpg next to TrackName.mp3)
+      if (entry.exactArtworkPath && fs.existsSync(entry.exactArtworkPath)) {
+        res.setHeader('Content-Type', getMimeType(path.extname(entry.exactArtworkPath)));
+        res.setHeader('Cache-Control', 'public, max-age=3600');
+        fs.createReadStream(entry.exactArtworkPath).pipe(res);
+        return;
+      }
+
+      // 3. Album folder sidecar image (cover.jpg, folder.jpg, albumart.jpg, etc.)
+      if (entry.artworkPath && fs.existsSync(entry.artworkPath)) {
+        res.setHeader('Content-Type', getMimeType(path.extname(entry.artworkPath)));
+        res.setHeader('Cache-Control', 'public, max-age=3600');
+        fs.createReadStream(entry.artworkPath).pipe(res);
+        return;
+      }
+
+      // 4. Sibling track embedded cover or sidecar in the same folder or album
       const entryDir = path.dirname(entry.filePath);
-      const cachedHint = siblingCoverDirCache.get(entryDir);
-      if (cachedHint && fs.existsSync(cachedHint)) {
-        const hintExt = path.extname(cachedHint).toLowerCase();
+      const cachedDirHint = siblingCoverDirCache.get(entryDir);
+      if (cachedDirHint && cachedDirHint.path && fs.existsSync(cachedDirHint.path)) {
+        const hintExt = path.extname(cachedDirHint.path).toLowerCase();
         if (['.jpg', '.jpeg', '.png', '.webp', '.gif'].includes(hintExt)) {
           res.setHeader('Content-Type', getMimeType(hintExt));
           res.setHeader('Cache-Control', 'public, max-age=3600');
-          fs.createReadStream(cachedHint).pipe(res);
+          fs.createReadStream(cachedDirHint.path).pipe(res);
           return;
         }
-        try {
-          const meta = await parseFile(cachedHint, { skipCovers: false });
-          const pic = meta.common.picture?.[0];
-          if (pic?.data) {
-            res.setHeader('Content-Type', pic.format || 'image/jpeg');
-            res.setHeader('Cache-Control', 'public, max-age=3600');
-            res.send(Buffer.from(pic.data));
-            return;
-          }
-        } catch {
-          // Ignore stale hint
-        }
+        const cachedSibCover = await extractEmbeddedAudioCover(cachedDirHint.path);
+        if (await sendExtractedCover(cachedSibCover, res)) return;
       }
 
-      if (cachedHint !== null) {
+      const skipNegativeCache =
+        cachedDirHint && cachedDirHint.path === null && Date.now() - cachedDirHint.checkedAt < 30_000;
+
+      if (!skipNegativeCache) {
         const normAlbum = normalizeAlbumTitleServer(entry.album).toLowerCase();
         const isGenericAlbum = !normAlbum || normAlbum === 'single' || normAlbum === 'singles';
         const siblings: IndexedServerFile[] = [];
@@ -6973,40 +7166,58 @@ async function startServer() {
             siblings.push(candidate);
           }
         }
-        siblings.sort((a, b) => Number(Boolean(b.hasEmbeddedCover)) - Number(Boolean(a.hasEmbeddedCover)));
+        siblings.sort((a, b) => {
+          const scoreA = a.hasEmbeddedCover === true ? 2 : a.hasEmbeddedCover === undefined ? 1 : 0;
+          const scoreB = b.hasEmbeddedCover === true ? 2 : b.hasEmbeddedCover === undefined ? 1 : 0;
+          return scoreB - scoreA;
+        });
 
-        for (const sib of siblings.slice(0, 12)) {
-          if (sib.artworkPath && fs.existsSync(sib.artworkPath)) {
-            siblingCoverDirCache.set(entryDir, sib.artworkPath);
-            res.setHeader('Content-Type', getMimeType(path.extname(sib.artworkPath)));
-            res.setHeader('Cache-Control', 'public, max-age=3600');
-            fs.createReadStream(sib.artworkPath).pipe(res);
-            return;
-          }
-          if (sib.posterUrl && (await sendRemoteOrDataImage(sib.posterUrl, res))) {
-            return;
-          }
-          if (sib.hasEmbeddedCover !== false && fs.existsSync(sib.filePath)) {
-            try {
-              const sibMeta = await parseFile(sib.filePath, { skipCovers: false });
-              const sibPic = sibMeta.common.picture?.[0];
-              if (sibPic?.data) {
-                siblingCoverDirCache.set(entryDir, sib.filePath);
-                res.setHeader('Content-Type', sibPic.format || 'image/jpeg');
-                res.setHeader('Cache-Control', 'public, max-age=3600');
-                res.send(Buffer.from(sibPic.data));
-                return;
-              }
-            } catch {
-              // Ignore sibling parse failure
+        for (const sib of siblings.slice(0, 32)) {
+          const sibCover = await extractEmbeddedAudioCover(
+            sib.filePath,
+            sib.id,
+            sib.mtimeMs,
+            sib.sizeBytes
+          );
+          if (sibCover) {
+            if (path.dirname(sib.filePath) === entryDir) {
+              siblingCoverDirCache.set(entryDir, { path: sib.filePath, checkedAt: Date.now() });
             }
+            if (await sendExtractedCover(sibCover, res)) return;
+          }
+          const sibSidecar = sib.exactArtworkPath || sib.artworkPath;
+          if (sibSidecar && fs.existsSync(sibSidecar)) {
+            if (path.dirname(sib.filePath) === entryDir) {
+              siblingCoverDirCache.set(entryDir, { path: sibSidecar, checkedAt: Date.now() });
+            }
+            res.setHeader('Content-Type', getMimeType(path.extname(sibSidecar)));
+            res.setHeader('Cache-Control', 'public, max-age=3600');
+            fs.createReadStream(sibSidecar).pipe(res);
+            return;
           }
         }
-        siblingCoverDirCache.set(entryDir, null);
+        siblingCoverDirCache.set(entryDir, { path: null, checkedAt: Date.now() });
       }
+
+      // 5. Online metadata poster (only when file metadata & local album tracks have no artwork)
+      if (await sendRemoteOrDataImage(entry.posterUrl, res)) return;
+
+      res.status(404).end();
+      return;
     }
 
-    // 5. Episode still / Video frame thumbnail fallback so videos never show blank icon boxes
+    // Non-audio libraries (Cinema, TV, Books, Comics, Gallery): Sidecar image file on disk first
+    if (entry.artworkPath && fs.existsSync(entry.artworkPath)) {
+      res.setHeader('Content-Type', getMimeType(path.extname(entry.artworkPath)));
+      res.setHeader('Cache-Control', 'public, max-age=3600');
+      fs.createReadStream(entry.artworkPath).pipe(res);
+      return;
+    }
+
+    // Cached/fetched Jellyfin-style online poster (proxy via server so remote CORS/referrers never fail)
+    if (await sendRemoteOrDataImage(entry.posterUrl, res)) return;
+
+    // Episode still / Video frame thumbnail fallback so videos never show blank icon boxes
     if (entry.episodeStillUrl && (await sendRemoteOrDataImage(entry.episodeStillUrl, res))) return;
     if (entry.kind === 'cinema' && VIDEO_EXTS.has(entry.extension.toLowerCase())) {
       const thumbFile = await ensureVideoFrameThumb(entry);

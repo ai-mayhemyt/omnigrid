@@ -11,6 +11,7 @@ import {
   DownloadCloud,
   Edit3,
   ExternalLink,
+  FastForward,
   Film,
   Folder,
   FolderOpen,
@@ -22,6 +23,7 @@ import {
   Play,
   Plus,
   RefreshCw,
+  Repeat,
   Settings,
   Smartphone,
   Trash2,
@@ -128,6 +130,8 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
   const [activeIndex, setActiveIndex] = useState(0);
   const [muted, setMuted] = useState(false);
   const [pausedByTap, setPausedByTap] = useState(false);
+  const [autoAdvance, setAutoAdvance] = useState(false);
+  const [playbackRate, setPlaybackRate] = useState<0.75 | 1 | 1.5 | 2>(1);
 
   // Gallery Photos Lightbox state
   const [lightboxImage, setLightboxImage] = useState<MediaItem | null>(null);
@@ -351,6 +355,7 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
     videoRefs.current.forEach((v, idx) => {
       if (!v) return;
       v.muted = muted;
+      v.playbackRate = playbackRate;
       if (idx === activeIndex && !pausedByTap) {
         v.play().catch(() => {
           v.muted = true;
@@ -361,7 +366,13 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
         v.pause();
       }
     });
-  }, [activeIndex, muted, pausedByTap, activeTab, shortsLayout, filteredShorts]);
+  }, [activeIndex, muted, pausedByTap, playbackRate, activeTab, shortsLayout, filteredShorts]);
+
+  const cyclePlaybackRate = () => {
+    const order: Array<0.75 | 1 | 1.5 | 2> = [1, 1.5, 2, 0.75];
+    const nextIdx = (order.indexOf(playbackRate) + 1) % order.length;
+    setPlaybackRate(order[nextIdx]);
+  };
 
   const scrollToSlide = (targetIdx: number) => {
     const clamped = Math.max(0, Math.min(filteredShorts.length - 1, targetIdx));
@@ -539,32 +550,59 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
           </div>
 
           {activeTab === 'shorts' && (
-            <div className="flex items-center gap-1 rounded-lg border border-[#1E293B] bg-[#111622] p-1">
-              <button
-                type="button"
-                onClick={() => setShortsLayout('feed')}
-                className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-xs font-medium whitespace-nowrap ${
-                  shortsLayout === 'feed'
-                    ? 'bg-[#1E293B] text-white'
-                    : 'text-[#94A3B8] hover:text-white'
-                }`}
-              >
-                <Play size={12} />
-                Swipe
-              </button>
-              <button
-                type="button"
-                onClick={() => setShortsLayout('grid')}
-                className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-xs font-medium whitespace-nowrap ${
-                  shortsLayout === 'grid'
-                    ? 'bg-[#1E293B] text-white'
-                    : 'text-[#94A3B8] hover:text-white'
-                }`}
-              >
-                <Grid size={12} />
-                Grid
-              </button>
-            </div>
+            <>
+              <div className="flex items-center gap-1 rounded-lg border border-[#1E293B] bg-[#111622] p-1">
+                <button
+                  type="button"
+                  onClick={() => setShortsLayout('feed')}
+                  className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-xs font-medium whitespace-nowrap ${
+                    shortsLayout === 'feed'
+                      ? 'bg-[#1E293B] text-white'
+                      : 'text-[#94A3B8] hover:text-white'
+                  }`}
+                >
+                  <Play size={12} />
+                  Swipe
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShortsLayout('grid')}
+                  className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-xs font-medium whitespace-nowrap ${
+                    shortsLayout === 'grid'
+                      ? 'bg-[#1E293B] text-white'
+                      : 'text-[#94A3B8] hover:text-white'
+                  }`}
+                >
+                  <Grid size={12} />
+                  Grid
+                </button>
+              </div>
+              {shortsLayout === 'feed' && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => setAutoAdvance((a) => !a)}
+                    title={autoAdvance ? 'Auto-Advance to next short' : 'Loop current short'}
+                    className={`inline-flex h-9 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium whitespace-nowrap shrink-0 ${
+                      autoAdvance
+                        ? 'border-[#EC4899]/60 bg-[#EC4899]/15 text-pink-200'
+                        : 'border-[#1E293B] bg-[#111622] text-[#CBD5E1] hover:text-white'
+                    }`}
+                  >
+                    {autoAdvance ? <FastForward size={12} /> : <Repeat size={12} />}
+                    {autoAdvance ? 'Auto-Next' : 'Loop Clip'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={cyclePlaybackRate}
+                    title="Cycle Shorts playback speed"
+                    className="inline-flex h-9 items-center rounded-lg border border-[#1E293B] bg-[#111622] px-2.5 font-mono-data text-xs font-semibold text-[#F1F5F9] hover:border-[#EC4899]/60 whitespace-nowrap shrink-0"
+                  >
+                    {playbackRate}x
+                  </button>
+                </>
+              )}
+            </>
           )}
 
           {activeTab !== 'channels' && (
@@ -732,7 +770,12 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
                           src={Math.abs(idx - activeIndex) <= 1 ? item.streamUrl : undefined}
                           poster={item.thumbUrl || item.artworkUrl}
                           playsInline
-                          loop
+                          loop={!autoAdvance}
+                          onEnded={() => {
+                            if (autoAdvance && idx < filteredShorts.length - 1) {
+                              scrollToSlide(idx + 1);
+                            }
+                          }}
                           muted={muted}
                           preload="metadata"
                           onClick={() => {
@@ -837,6 +880,30 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
                             className="flex h-11 w-11 items-center justify-center rounded-full border border-white/15 bg-black/60 text-white backdrop-blur-md hover:bg-black/80 disabled:opacity-35"
                           >
                             <ArrowUp size={18} />
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={() => setAutoAdvance((a) => !a)}
+                            aria-label={autoAdvance ? 'Switch to Loop Clip' : 'Switch to Auto-Advance Next'}
+                            title={autoAdvance ? 'Auto-Advance ON' : 'Loop Clip ON'}
+                            className={`flex h-11 w-11 items-center justify-center rounded-full border backdrop-blur-md transition-colors ${
+                              autoAdvance
+                                ? 'border-[#EC4899]/70 bg-[#EC4899]/80 text-white'
+                                : 'border-white/15 bg-black/60 text-white hover:bg-black/80'
+                            }`}
+                          >
+                            {autoAdvance ? <FastForward size={17} /> : <Repeat size={17} />}
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={cyclePlaybackRate}
+                            aria-label={`Playback speed ${playbackRate}x`}
+                            title="Cycle Speed (0.75x / 1x / 1.5x / 2x)"
+                            className="flex h-11 w-11 items-center justify-center rounded-full border border-white/15 bg-black/60 font-mono-data text-[11px] font-bold text-white backdrop-blur-md hover:bg-black/80"
+                          >
+                            {playbackRate}x
                           </button>
 
                           <button
