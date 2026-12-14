@@ -20,7 +20,14 @@ export interface ServerIndexedEntry {
   album?: string;
   albumSort?: string;
   trackNumber?: number;
+  trackTotal?: number;
   discNumber?: number;
+  discTotal?: number;
+  releaseType?: 'album' | 'single' | 'ep' | 'compilation' | 'live' | 'soundtrack' | 'remix' | 'other';
+  releaseTypesRaw?: string[];
+  releaseStatus?: string;
+  isCompilation?: boolean;
+  releaseTypeSource?: 'tag' | 'inferred';
   durationSec?: number;
   year?: string | number;
   overview?: string;

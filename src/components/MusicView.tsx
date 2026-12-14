@@ -1,11 +1,15 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Check,
+  ChevronDown,
+  ChevronUp,
+  Database,
   Disc3,
   Download,
   FileText,
   FolderOpen,
   Heart,
+  Info,
   ListMusic,
   ListPlus,
   Maximize2,
@@ -18,17 +22,25 @@ import {
   Shuffle,
   SkipForward,
   Sparkles,
+  Tag,
   Trash2,
   Upload,
+  X,
 } from 'lucide-react';
-import { LrcLine, MediaCollection, MediaItem } from '../types/omnigrid';
+import { parseBlob } from 'music-metadata';
+import { LrcLine, MediaCollection, MediaItem, MusicReleaseType } from '../types/omnigrid';
 import {
+  AlbumGroup,
   compareLibraryTracksByMetadata,
+  extractReleaseMetadataFromTags,
   findMatchingAlbumForTrack,
   formatBytes,
   formatDuration,
   getParentFolder,
+  getReleaseBucket,
+  getReleaseTypeLabel,
   groupMusicByAlbum,
+  MusicReleaseBucket,
   normalizeAlbumTitleForMatch,
   parseLrc,
   stripExtension,
@@ -72,6 +84,48 @@ export function computeTrackAlbumKey(track: MediaItem): string {
   return `${albumName}::${artistName}`;
 }
 
+const RELEASE_OVERRIDES_STORAGE_KEY = 'omnigrid_release_type_overrides_v1';
+
+interface InspectedTrackReleaseInfo {
+  id: string;
+  title: string;
+  trackNumber?: number;
+  trackTotal?: number;
+  discNumber?: number;
+  discTotal?: number;
+  releaseType?: MusicReleaseType;
+  releaseTypesRaw: string[];
+  releaseStatus?: string;
+  isCompilation: boolean;
+  releaseTypeSource?: 'tag' | 'inferred';
+  container?: string;
+  codec?: string;
+  tagTypes: string[];
+  nativeReleaseTags: Array<{ format: string; id: string; value: string }>;
+  error?: string;
+}
+
+function getReleaseBadgeStyle(type: MusicReleaseType): string {
+  switch (type) {
+    case 'single':
+      return 'border-amber-400/40 bg-amber-500/15 text-amber-300';
+    case 'ep':
+      return 'border-violet-400/40 bg-violet-500/15 text-violet-300';
+    case 'compilation':
+      return 'border-sky-400/40 bg-sky-500/15 text-sky-300';
+    case 'live':
+      return 'border-emerald-400/40 bg-emerald-500/15 text-emerald-300';
+    case 'soundtrack':
+      return 'border-pink-400/40 bg-pink-500/15 text-pink-300';
+    case 'remix':
+      return 'border-fuchsia-400/40 bg-fuchsia-500/15 text-fuchsia-300';
+    case 'other':
+      return 'border-slate-400/40 bg-slate-500/15 text-slate-300';
+    default:
+      return 'border-[#06B6D4]/40 bg-[#06B6D4]/15 text-[#67E8F9]';
+  }
+}
+
 export const MusicView: React.FC<MusicViewProps> = ({
   titleOverride,
   tracks,
@@ -106,6 +160,22 @@ export const MusicView: React.FC<MusicViewProps> = ({
     'albums' | 'artists' | 'tracks' | 'favorites' | 'playlists' | 'suggestions' | 'lyrics'
   >('albums');
   const [albumSort, setAlbumSort] = useState<'title' | 'year-desc' | 'year-asc' | 'artist' | 'recent'>('title');
+  const [releaseFilter, setReleaseFilter] = useState<'all' | MusicReleaseBucket>('all');
+  const [showReleaseInspectorModal, setShowReleaseInspectorModal] = useState(false);
+  const [showAlbumMetaPanel, setShowAlbumMetaPanel] = useState(false);
+  const [releaseOverrides, setReleaseOverrides] = useState<Record<string, MusicReleaseType>>(() => {
+    try {
+      const raw = localStorage.getItem(RELEASE_OVERRIDES_STORAGE_KEY);
+      const parsed = raw ? JSON.parse(raw) : {};
+      return parsed && typeof parsed === 'object' ? parsed : {};
+    } catch {
+      return {};
+    }
+  });
+  const [liveReleaseScanByTrackId, setLiveReleaseScanByTrackId] = useState<
+    Record<string, InspectedTrackReleaseInfo>
+  >({});
+  const [isInspectingRelease, setIsInspectingRelease] = useState(false);
   const [selectedAlbumKey, setSelectedAlbumKey] = useState<string | null>(null);
   const [selectedPlaylistId, setSelectedPlaylistId] = useState<string | null>(null);
   const [newPlaylistName, setNewPlaylistName] = useState('');
@@ -113,6 +183,23 @@ export const MusicView: React.FC<MusicViewProps> = ({
   const [albumQueueNotice, setAlbumQueueNotice] = useState<string | null>(null);
   const lrcInputRef = useRef<HTMLInputElement | null>(null);
   const m3uInputRef = useRef<HTMLInputElement | null>(null);
+
+  const persistReleaseOverride = useCallback((albumKeyLower: string, nextType: MusicReleaseType | 'auto') => {
+    setReleaseOverrides((prev) => {
+      const next = { ...prev };
+      if (nextType === 'auto') {
+        delete next[albumKeyLower];
+      } else {
+        next[albumKeyLower] = nextType;
+      }
+      try {
+        localStorage.setItem(RELEASE_OVERRIDES_STORAGE_KEY, JSON.stringify(next));
+      } catch {
+        // Ignore storage errors
+      }
+      return next;
+    });
+  }, []);
 
   const playShuffledList = (list: MediaItem[]) => {
     if (list.length === 0) return;
@@ -139,8 +226,72 @@ export const MusicView: React.FC<MusicViewProps> = ({
     return [...matched].sort(compareLibraryTracksByMetadata);
   }, [tracks, search]);
 
-  const albums = useMemo(() => {
-    const grouped = groupMusicByAlbum(filteredTracks);
+  const applyOverridesAndLiveMeta = useCallback(
+    (groups: AlbumGroup[]): (AlbumGroup & { releaseBucket: MusicReleaseBucket; isOverridden: boolean })[] => {
+      return groups.map((g) => {
+        const overrideKey = `${g.album.toLowerCase()}::${g.artist.toLowerCase()}`;
+        const overrideType = releaseOverrides[overrideKey];
+
+        // Incorporate any live-scanned track release metadata if user inspected this release
+        const liveScanned = g.tracks
+          .map((t) => liveReleaseScanByTrackId[t.id])
+          .filter((info): info is InspectedTrackReleaseInfo => Boolean(info && !info.error));
+
+        let releaseType = g.releaseType;
+        let releaseTypesRaw = g.releaseTypesRaw;
+        let releaseStatus = g.releaseStatus;
+        let isCompilation = g.isCompilation;
+        let releaseTypeSource = g.releaseTypeSource;
+        let releaseReason = g.releaseReason;
+        let trackTotal = g.trackTotal;
+        let discTotal = g.discTotal;
+
+        if (liveScanned.length > 0) {
+          const tagged = liveScanned.find((l) => l.releaseTypeSource === 'tag' && l.releaseType);
+          const firstRaw = Array.from(new Set(liveScanned.flatMap((l) => l.releaseTypesRaw || [])));
+          if (firstRaw.length > 0) releaseTypesRaw = firstRaw;
+          const firstStatus = liveScanned.find((l) => l.releaseStatus)?.releaseStatus;
+          if (firstStatus) releaseStatus = firstStatus;
+          if (liveScanned.some((l) => l.isCompilation)) isCompilation = true;
+          const maxTT = Math.max(trackTotal || 0, ...liveScanned.map((l) => l.trackTotal || 0));
+          if (maxTT > 0) trackTotal = maxTT;
+          const maxDT = Math.max(discTotal || 0, ...liveScanned.map((l) => l.discTotal || 0));
+          if (maxDT > 0) discTotal = maxDT;
+          if (tagged?.releaseType) {
+            releaseType = tagged.releaseType;
+            releaseTypeSource = 'tag';
+            releaseReason =
+              firstRaw.length > 0
+                ? `Live file tag: ${firstRaw.join(', ')}`
+                : `Live file tag: ${getReleaseTypeLabel(tagged.releaseType)}`;
+          }
+        }
+
+        if (overrideType) {
+          releaseType = overrideType;
+          releaseReason = `Manual override: ${getReleaseTypeLabel(overrideType)}`;
+        }
+
+        return {
+          ...g,
+          releaseType,
+          releaseTypesRaw,
+          releaseStatus,
+          isCompilation,
+          releaseTypeSource,
+          releaseReason,
+          trackTotal,
+          discTotal,
+          releaseBucket: getReleaseBucket(releaseType),
+          isOverridden: Boolean(overrideType),
+        };
+      });
+    },
+    [releaseOverrides, liveReleaseScanByTrackId]
+  );
+
+  const sortedFilteredGroups = useMemo(() => {
+    const grouped = applyOverridesAndLiveMeta(groupMusicByAlbum(filteredTracks));
     if (albumSort === 'year-desc') {
       return [...grouped].sort((a, b) => {
         const ya = Number(a.year) || 0;
@@ -175,8 +326,46 @@ export const MusicView: React.FC<MusicViewProps> = ({
       });
     }
     return grouped;
-  }, [filteredTracks, albumSort]);
-  const allAlbums = useMemo(() => groupMusicByAlbum(tracks), [tracks]);
+  }, [filteredTracks, albumSort, applyOverridesAndLiveMeta]);
+
+  const releaseBucketCounts = useMemo(() => {
+    const counts = { all: sortedFilteredGroups.length, album: 0, single: 0, ep: 0, other: 0 };
+    for (const g of sortedFilteredGroups) {
+      counts[g.releaseBucket] += 1;
+    }
+    return counts;
+  }, [sortedFilteredGroups]);
+
+  const albums = useMemo(() => {
+    if (releaseFilter === 'all') return sortedFilteredGroups;
+    return sortedFilteredGroups.filter((g) => g.releaseBucket === releaseFilter);
+  }, [sortedFilteredGroups, releaseFilter]);
+
+  const separatedReleaseSections = useMemo(() => {
+    if (releaseFilter !== 'all') return [];
+    const defs: Array<{ bucket: MusicReleaseBucket; title: string; subtitle: string }> = [
+      { bucket: 'album', title: 'Albums', subtitle: 'Studio LPs and full-length releases' },
+      { bucket: 'single', title: 'Singles', subtitle: 'Standalone tracks and 1–2 track single releases' },
+      { bucket: 'ep', title: 'EPs', subtitle: 'Extended plays (3–6 tracks)' },
+      { bucket: 'other', title: 'Compilations, Live & Other Releases', subtitle: 'Greatest hits, live recordings, soundtracks, and remixes' },
+    ];
+    return defs
+      .map((def) => ({
+        ...def,
+        items: sortedFilteredGroups.filter((g) => g.releaseBucket === def.bucket),
+      }))
+      .filter((sec) => sec.items.length > 0);
+  }, [sortedFilteredGroups, releaseFilter]);
+
+  const allAlbums = useMemo(() => applyOverridesAndLiveMeta(groupMusicByAlbum(tracks)), [tracks, applyOverridesAndLiveMeta]);
+
+  const allReleaseCounts = useMemo(() => {
+    const counts = { all: allAlbums.length, album: 0, single: 0, ep: 0, other: 0 };
+    for (const g of allAlbums) {
+      counts[g.releaseBucket] += 1;
+    }
+    return counts;
+  }, [allAlbums]);
 
   const albumArtworkByTrackId = useMemo(() => {
     const map = new Map<string, string>();
@@ -418,8 +607,181 @@ export const MusicView: React.FC<MusicViewProps> = ({
     );
   };
 
+  const inspectReleaseTracks = useCallback(async (albumTracks: MediaItem[]) => {
+    if (albumTracks.length === 0) return;
+    setIsInspectingRelease(true);
+    try {
+      const sample = albumTracks.slice(0, 20);
+      const nextEntries: Record<string, InspectedTrackReleaseInfo> = {};
+      await Promise.all(
+        sample.map(async (track) => {
+          if (track.isLocal && track.localFile) {
+            try {
+              const meta = await parseBlob(track.localFile, { skipCovers: true });
+              const extracted = extractReleaseMetadataFromTags(meta, {
+                album: track.album,
+                albumArtist: track.albumArtist,
+                relativePath: track.relativePath,
+                trackNumber: track.trackNumber,
+                trackTotal: track.trackTotal,
+              });
+              const nativeReleaseTags: Array<{ format: string; id: string; value: string }> = [];
+              if (meta.native && typeof meta.native === 'object') {
+                for (const [format, tagList] of Object.entries(meta.native)) {
+                  if (!Array.isArray(tagList)) continue;
+                  for (const tag of tagList) {
+                    const id = String(tag?.id || '');
+                    if (/release.?type|release.?status|musicbrainz|tcmp|cpil|compilation|album.?type/i.test(id)) {
+                      nativeReleaseTags.push({
+                        format,
+                        id,
+                        value:
+                          typeof tag.value === 'string' || typeof tag.value === 'number' || typeof tag.value === 'boolean'
+                            ? String(tag.value)
+                            : JSON.stringify(tag.value),
+                      });
+                    }
+                  }
+                }
+              }
+              nextEntries[track.id] = {
+                id: track.id,
+                title: track.title,
+                trackNumber: meta.common.trackNumber || track.trackNumber,
+                trackTotal: meta.common.trackTotal || track.trackTotal,
+                discNumber: meta.common.discNumber || track.discNumber,
+                discTotal: meta.common.discTotal || track.discTotal,
+                releaseType: extracted.releaseType || track.releaseType,
+                releaseTypesRaw: extracted.releaseTypesRaw || track.releaseTypesRaw || [],
+                releaseStatus: extracted.releaseStatus || track.releaseStatus,
+                isCompilation: Boolean(extracted.isCompilation || track.isCompilation),
+                releaseTypeSource: extracted.releaseTypeSource || track.releaseTypeSource,
+                container: meta.format.container,
+                codec: meta.format.codec,
+                tagTypes: meta.format.tagTypes || [],
+                nativeReleaseTags,
+              };
+            } catch (err) {
+              nextEntries[track.id] = {
+                id: track.id,
+                title: track.title,
+                releaseTypesRaw: track.releaseTypesRaw || [],
+                isCompilation: Boolean(track.isCompilation),
+                tagTypes: [],
+                nativeReleaseTags: [],
+                error: err instanceof Error ? err.message : 'Unable to parse local audio tags',
+              };
+            }
+          } else {
+            try {
+              const resp = await fetch(`/api/server/music/release-metadata?id=${encodeURIComponent(track.id)}`);
+              const data = (await resp.json()) as Partial<InspectedTrackReleaseInfo> & { ok?: boolean; error?: string };
+              if (!resp.ok || !data.ok) {
+                nextEntries[track.id] = {
+                  id: track.id,
+                  title: track.title,
+                  releaseTypesRaw: track.releaseTypesRaw || [],
+                  isCompilation: Boolean(track.isCompilation),
+                  tagTypes: [],
+                  nativeReleaseTags: [],
+                  error: data.error || 'Unable to inspect server audio tags',
+                };
+              } else {
+                nextEntries[track.id] = {
+                  id: track.id,
+                  title: data.title || track.title,
+                  trackNumber: data.trackNumber,
+                  trackTotal: data.trackTotal,
+                  discNumber: data.discNumber,
+                  discTotal: data.discTotal,
+                  releaseType: data.releaseType,
+                  releaseTypesRaw: data.releaseTypesRaw || [],
+                  releaseStatus: data.releaseStatus,
+                  isCompilation: Boolean(data.isCompilation),
+                  releaseTypeSource: data.releaseTypeSource,
+                  container: data.container,
+                  codec: data.codec,
+                  tagTypes: data.tagTypes || [],
+                  nativeReleaseTags: data.nativeReleaseTags || [],
+                };
+              }
+            } catch (err) {
+              nextEntries[track.id] = {
+                id: track.id,
+                title: track.title,
+                releaseTypesRaw: track.releaseTypesRaw || [],
+                isCompilation: Boolean(track.isCompilation),
+                tagTypes: [],
+                nativeReleaseTags: [],
+                error: err instanceof Error ? err.message : 'Network error inspecting track tags',
+              };
+            }
+          }
+        })
+      );
+      setLiveReleaseScanByTrackId((prev) => ({ ...prev, ...nextEntries }));
+    } finally {
+      setIsInspectingRelease(false);
+    }
+  }, []);
+
   const selectedAlbumYear = selectedAlbum?.tracks.find((t) => t.year)?.year;
   const selectedAlbumGenre = selectedAlbum?.tracks.find((t) => t.genres?.length)?.genres?.[0];
+
+  const renderReleaseCard = (album: AlbumGroup & { releaseBucket: MusicReleaseBucket; isOverridden: boolean }) => {
+    const key = `${album.album}::${album.artist}`;
+    const showBadge = album.releaseType !== 'album' || releaseFilter === 'all';
+    return (
+      <div key={key} className="group relative text-left">
+        <button
+          type="button"
+          onClick={() => {
+            setSelectedAlbumKey(key);
+            setShowAlbumMetaPanel(false);
+          }}
+          className="w-full text-left"
+        >
+          <div className="relative overflow-hidden rounded-xl border border-[#1E293B] bg-[#111622]">
+            <MediaArtwork
+              src={album.artworkUrl}
+              alt={album.album}
+              kind="music"
+              aspectClass="aspect-square"
+              className="transition-transform duration-300 group-hover:scale-105"
+            />
+            {showBadge && (
+              <span
+                className={`absolute bottom-2 left-2 rounded-md border px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wider backdrop-blur-md ${getReleaseBadgeStyle(
+                  album.releaseType
+                )}`}
+              >
+                {getReleaseTypeLabel(album.releaseType)}
+              </span>
+            )}
+          </div>
+          <p className="mt-2.5 truncate text-sm font-semibold text-[#F1F5F9] group-hover:text-[#06B6D4]">
+            {album.album}
+          </p>
+          <p className="truncate text-xs text-[#94A3B8]">
+            {album.artist}
+            {album.year ? ` · ${album.year}` : ''} · {album.tracks.length}{' '}
+            {album.tracks.length === 1 ? 'track' : 'tracks'}
+          </p>
+        </button>
+        <button
+          type="button"
+          aria-label={`Play ${album.album}`}
+          onClick={(e) => {
+            e.stopPropagation();
+            onPlayTrack(album.tracks[0], album.tracks);
+          }}
+          className="absolute right-3 bottom-14 flex h-11 w-11 translate-y-2 items-center justify-center rounded-full bg-[#06B6D4] text-[#07090F] opacity-0 shadow-xl transition-all group-hover:translate-y-0 group-hover:opacity-100"
+        >
+          <Play size={18} fill="currentColor" />
+        </button>
+      </div>
+    );
+  };
 
   return (
     <div className="space-y-6 pb-10">
@@ -430,8 +792,15 @@ export const MusicView: React.FC<MusicViewProps> = ({
             {titleOverride || 'Music Studio'}
           </h1>
           <p className="text-xs text-[#94A3B8]">
-            {tracks.length} tracks · {allAlbums.length} albums · Click any cover art to open its Album Page or launch Full-Screen
-            Player
+            {[
+              `${tracks.length} tracks`,
+              `${allReleaseCounts.album} albums`,
+              allReleaseCounts.single > 0 ? `${allReleaseCounts.single} singles` : null,
+              allReleaseCounts.ep > 0 ? `${allReleaseCounts.ep} EPs` : null,
+              allReleaseCounts.other > 0 ? `${allReleaseCounts.other} other releases` : null,
+            ]
+              .filter(Boolean)
+              .join(' · ')}
           </p>
         </div>
 
@@ -554,48 +923,205 @@ export const MusicView: React.FC<MusicViewProps> = ({
           </button>
         </div>
       ) : tab === 'albums' && !selectedAlbum ? (
-        <div className="grid grid-cols-2 gap-5 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5">
-          {albums.map((album) => {
-            const key = `${album.album}::${album.artist}`;
-            return (
-              <div key={key} className="group relative text-left">
+        <div className="space-y-6">
+          {/* Release Type Filter Bar & Metadata Audit Trigger */}
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#1E293B] bg-[#111622]/80 px-3.5 py-2.5">
+            <div className="flex flex-wrap items-center gap-1.5">
+              {([
+                { id: 'all', label: `All Releases (${releaseBucketCounts.all})` },
+                { id: 'album', label: `Albums (${releaseBucketCounts.album})` },
+                { id: 'single', label: `Singles (${releaseBucketCounts.single})` },
+                { id: 'ep', label: `EPs (${releaseBucketCounts.ep})` },
+                { id: 'other', label: `Other Releases (${releaseBucketCounts.other})` },
+              ] as const).map((chip) => (
                 <button
+                  key={chip.id}
                   type="button"
-                  onClick={() => setSelectedAlbumKey(key)}
-                  className="w-full text-left"
+                  onClick={() => setReleaseFilter(chip.id)}
+                  className={`rounded-lg px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                    releaseFilter === chip.id
+                      ? 'bg-[#06B6D4] font-semibold text-[#07090F]'
+                      : 'border border-[#1E293B] bg-[#0B0F18] text-[#94A3B8] hover:border-[#334155] hover:text-[#F1F5F9]'
+                  }`}
                 >
-                  <div className="relative overflow-hidden rounded-xl border border-[#1E293B] bg-[#111622]">
-                    <MediaArtwork
-                      src={album.artworkUrl}
-                      alt={album.album}
-                      kind="music"
-                      aspectClass="aspect-square"
-                      className="transition-transform duration-300 group-hover:scale-105"
-                    />
-                  </div>
-                  <p className="mt-2.5 truncate text-sm font-semibold text-[#F1F5F9] group-hover:text-[#06B6D4]">
-                    {album.album}
-                  </p>
-                  <p className="truncate text-xs text-[#94A3B8]">
-                    {album.artist}
-                    {album.year ? ` · ${album.year}` : ''} · {album.tracks.length}{' '}
-                    {album.tracks.length === 1 ? 'track' : 'tracks'}
-                  </p>
+                  {chip.label}
                 </button>
+              ))}
+            </div>
+
+            <button
+              type="button"
+              onClick={() => setShowReleaseInspectorModal((v) => !v)}
+              className={`inline-flex h-8 items-center gap-1.5 rounded-lg border px-3 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                showReleaseInspectorModal
+                  ? 'border-[#06B6D4] bg-[#06B6D4]/15 text-[#67E8F9]'
+                  : 'border-[#1E293B] bg-[#0B0F18] text-[#CBD5E1] hover:border-[#06B6D4]/60 hover:text-white'
+              }`}
+            >
+              <Tag size={13} />
+              {showReleaseInspectorModal ? 'Hide Release Metadata Check' : 'Check Release Metadata'}
+            </button>
+          </div>
+
+          {/* Expandable Release Metadata Audit Table */}
+          {showReleaseInspectorModal && (
+            <div className="space-y-3 rounded-2xl border border-[#1E293B] bg-[#0B111C] p-4">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h2 className="font-display text-sm font-bold text-white">
+                    Release Type Metadata Inspector ({albums.length} shown)
+                  </h2>
+                  <p className="text-xs text-[#94A3B8]">
+                    Inspect embedded <span className="font-mono-data text-[#CBD5E1]">RELEASETYPE</span> / MusicBrainz album tags, track totals, and compilation flags, or reclassify any release.
+                  </p>
+                </div>
                 <button
                   type="button"
-                  aria-label={`Play ${album.album}`}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    onPlayTrack(album.tracks[0], album.tracks);
-                  }}
-                  className="absolute right-3 bottom-14 flex h-11 w-11 translate-y-2 items-center justify-center rounded-full bg-[#06B6D4] text-[#07090F] opacity-0 shadow-xl transition-all group-hover:translate-y-0 group-hover:opacity-100"
+                  onClick={() => setShowReleaseInspectorModal(false)}
+                  aria-label="Close release metadata inspector"
+                  className="rounded-lg border border-[#1E293B] bg-[#111622] p-1.5 text-[#94A3B8] hover:text-white"
                 >
-                  <Play size={18} fill="currentColor" />
+                  <X size={14} />
                 </button>
               </div>
-            );
-          })}
+              <div className="max-h-80 overflow-auto rounded-xl border border-[#1E293B] bg-[#07090F]">
+                <table className="w-full text-left text-xs">
+                  <thead className="sticky top-0 border-b border-[#1E293B] bg-[#111622] text-[#94A3B8]">
+                    <tr>
+                      <th className="px-3 py-2 font-medium">Release</th>
+                      <th className="px-3 py-2 font-medium">Detected Type</th>
+                      <th className="hidden px-3 py-2 font-medium md:table-cell">Source & Reason</th>
+                      <th className="hidden px-3 py-2 font-medium lg:table-cell">Raw Tags</th>
+                      <th className="px-3 py-2 text-right font-medium">Classification</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[#1E293B]/60">
+                    {albums.map((alb) => {
+                      const overrideKey = `${alb.album.toLowerCase()}::${alb.artist.toLowerCase()}`;
+                      const currentOverride = releaseOverrides[overrideKey] || 'auto';
+                      return (
+                        <tr key={`audit_${overrideKey}`} className="hover:bg-white/[0.03]">
+                          <td className="px-3 py-2">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setSelectedAlbumKey(`${alb.album}::${alb.artist}`);
+                                setShowAlbumMetaPanel(true);
+                              }}
+                              className="text-left hover:text-[#06B6D4]"
+                            >
+                              <p className="font-semibold text-[#F1F5F9]">{alb.album}</p>
+                              <p className="text-[11px] text-[#64748B]">
+                                {alb.artist} · {alb.tracks.length}
+                                {alb.trackTotal ? `/${alb.trackTotal}` : ''} tracks
+                              </p>
+                            </button>
+                          </td>
+                          <td className="px-3 py-2">
+                            <span
+                              className={`inline-flex rounded-md border px-2 py-0.5 text-[10px] font-bold uppercase ${getReleaseBadgeStyle(
+                                alb.releaseType
+                              )}`}
+                            >
+                              {getReleaseTypeLabel(alb.releaseType)}
+                            </span>
+                          </td>
+                          <td className="hidden px-3 py-2 text-[#94A3B8] md:table-cell">
+                            <span
+                              className={`mr-1.5 rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase ${
+                                alb.isOverridden
+                                  ? 'bg-[#06B6D4]/20 text-[#67E8F9]'
+                                  : alb.releaseTypeSource === 'tag'
+                                    ? 'bg-emerald-500/15 text-emerald-300'
+                                    : 'bg-slate-700/60 text-slate-300'
+                              }`}
+                            >
+                              {alb.isOverridden ? 'Override' : alb.releaseTypeSource === 'tag' ? 'File Tag' : 'Inferred'}
+                            </span>
+                            <span>{alb.releaseReason}</span>
+                          </td>
+                          <td className="hidden px-3 py-2 font-mono-data text-[11px] text-[#94A3B8] lg:table-cell">
+                            {alb.releaseTypesRaw.length > 0
+                              ? alb.releaseTypesRaw.join(', ')
+                              : alb.isCompilation
+                                ? 'compilation=true'
+                                : '—'}
+                          </td>
+                          <td className="px-3 py-2 text-right">
+                            <select
+                              aria-label={`Set release type for ${alb.album}`}
+                              value={currentOverride}
+                              onChange={(e) =>
+                                persistReleaseOverride(
+                                  overrideKey,
+                                  e.target.value as MusicReleaseType | 'auto'
+                                )
+                              }
+                              className="h-7 rounded-md border border-[#1E293B] bg-[#111622] px-2 text-[11px] text-[#F1F5F9]"
+                            >
+                              <option value="auto">Auto</option>
+                              <option value="album">Album</option>
+                              <option value="single">Single</option>
+                              <option value="ep">EP</option>
+                              <option value="compilation">Compilation</option>
+                              <option value="live">Live</option>
+                              <option value="soundtrack">Soundtrack</option>
+                              <option value="remix">Remix</option>
+                              <option value="other">Other</option>
+                            </select>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+
+          {albums.length === 0 ? (
+            <div className="rounded-2xl border border-[#1E293B] bg-[#111622] px-6 py-12 text-center">
+              <Disc3 size={26} className="mx-auto text-[#06B6D4]" />
+              <p className="mt-3 text-sm font-semibold text-[#F1F5F9]">
+                No releases match this filter
+              </p>
+              <p className="mt-1 text-xs text-[#94A3B8]">
+                Switch back to All Releases or adjust your search query.
+              </p>
+            </div>
+          ) : releaseFilter === 'all' && separatedReleaseSections.length > 1 ? (
+            <div className="space-y-8">
+              {separatedReleaseSections.map((section) => (
+                <section key={section.bucket} className="space-y-4">
+                  <div className="flex flex-wrap items-end justify-between gap-2 border-b border-[#1E293B] pb-2">
+                    <div>
+                      <h2 className="font-display text-lg font-bold text-[#F1F5F9]">
+                        {section.title}{' '}
+                        <span className="font-mono-data text-sm font-medium text-[#06B6D4]">
+                          ({section.items.length})
+                        </span>
+                      </h2>
+                      <p className="text-xs text-[#64748B]">{section.subtitle}</p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setReleaseFilter(section.bucket)}
+                      className="text-xs font-medium text-[#06B6D4] hover:underline"
+                    >
+                      Show Only {section.title}
+                    </button>
+                  </div>
+                  <div className="grid grid-cols-2 gap-5 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5">
+                    {section.items.map((album) => renderReleaseCard(album))}
+                  </div>
+                </section>
+              ))}
+            </div>
+          ) : (
+            <div className="grid grid-cols-2 gap-5 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5">
+              {albums.map((album) => renderReleaseCard(album))}
+            </div>
+          )}
         </div>
       ) : tab === 'albums' && selectedAlbum ? (
         <div className="space-y-6">
@@ -619,13 +1145,32 @@ export const MusicView: React.FC<MusicViewProps> = ({
                 className="h-44 w-44 shrink-0 rounded-xl shadow-2xl"
               />
               <div className="space-y-2">
-                <button
-                  type="button"
-                  onClick={() => setSelectedAlbumKey(null)}
-                  className="text-xs font-medium text-[#06B6D4] hover:underline"
-                >
-                  All Albums
-                </button>
+                <div className="flex flex-wrap items-center gap-2.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSelectedAlbumKey(null);
+                      setShowAlbumMetaPanel(false);
+                    }}
+                    className="text-xs font-medium text-[#06B6D4] hover:underline"
+                  >
+                    All Releases
+                  </button>
+                  <span
+                    className={`rounded-md border px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider ${getReleaseBadgeStyle(
+                      selectedAlbum.releaseType
+                    )}`}
+                  >
+                    {getReleaseTypeLabel(selectedAlbum.releaseType)}
+                  </span>
+                  <span className="text-[11px] text-[#94A3B8]">
+                    {selectedAlbum.isOverridden
+                      ? 'Manual override'
+                      : selectedAlbum.releaseTypeSource === 'tag'
+                        ? 'Embedded tag'
+                        : 'Inferred'}
+                  </span>
+                </div>
                 <h2 className="font-display text-3xl font-extrabold text-white">
                   {selectedAlbum.album}
                 </h2>
@@ -644,7 +1189,7 @@ export const MusicView: React.FC<MusicViewProps> = ({
                   {[
                     selectedAlbumYear ? String(selectedAlbumYear) : null,
                     selectedAlbumGenre || null,
-                    `${selectedAlbum.tracks.length} tracks`,
+                    `${selectedAlbum.tracks.length}${selectedAlbum.trackTotal ? `/${selectedAlbum.trackTotal}` : ''} tracks`,
                   ]
                     .filter(Boolean)
                     .map((p) => ` · ${p}`)
@@ -657,7 +1202,7 @@ export const MusicView: React.FC<MusicViewProps> = ({
                     className="inline-flex h-11 items-center gap-2 rounded-full bg-[#06B6D4] px-6 text-sm font-semibold text-[#07090F] transition-transform hover:scale-[1.03] hover:bg-[#22D3EE] whitespace-nowrap shrink-0"
                   >
                     <Play size={16} fill="currentColor" />
-                    Play Album
+                    Play {getReleaseTypeLabel(selectedAlbum.releaseType)}
                   </button>
                   {selectedAlbum.tracks.length > 1 && (
                     <button
@@ -666,7 +1211,7 @@ export const MusicView: React.FC<MusicViewProps> = ({
                       className="inline-flex h-11 items-center gap-2 rounded-full border border-white/15 bg-black/40 px-5 text-sm font-medium text-white backdrop-blur-md hover:bg-white/10 whitespace-nowrap shrink-0"
                     >
                       <Shuffle size={15} />
-                      Shuffle Album
+                      Shuffle
                     </button>
                   )}
                   {onAddToQueue && (
@@ -680,9 +1225,28 @@ export const MusicView: React.FC<MusicViewProps> = ({
                       className="inline-flex h-11 items-center gap-2 rounded-full border border-white/15 bg-black/40 px-5 text-sm font-medium text-white backdrop-blur-md hover:bg-white/10 whitespace-nowrap shrink-0"
                     >
                       {albumQueueNotice ? <Check size={15} className="text-emerald-400" /> : <ListPlus size={15} />}
-                      {albumQueueNotice || 'Queue Album'}
+                      {albumQueueNotice || 'Queue'}
                     </button>
                   )}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const next = !showAlbumMetaPanel;
+                      setShowAlbumMetaPanel(next);
+                      if (next) {
+                        void inspectReleaseTracks(selectedAlbum.tracks);
+                      }
+                    }}
+                    className={`inline-flex h-11 items-center gap-2 rounded-full border px-5 text-sm font-medium backdrop-blur-md transition-colors whitespace-nowrap shrink-0 ${
+                      showAlbumMetaPanel
+                        ? 'border-[#06B6D4] bg-[#06B6D4]/20 text-[#67E8F9]'
+                        : 'border-white/15 bg-black/40 text-white hover:bg-white/10'
+                    }`}
+                  >
+                    <Info size={15} />
+                    Release Metadata
+                    {showAlbumMetaPanel ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
+                  </button>
                   {onOpenFullPlayer && activeTrack && (
                     <button
                       type="button"
@@ -697,6 +1261,170 @@ export const MusicView: React.FC<MusicViewProps> = ({
               </div>
             </div>
           </div>
+
+          {/* Release Metadata Inspector Drawer for Selected Release */}
+          {showAlbumMetaPanel && (
+            <div className="space-y-4 rounded-2xl border border-[#1E293B] bg-[#0B111C] p-5">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="flex items-center gap-2">
+                  <Database size={16} className="text-[#06B6D4]" />
+                  <h3 className="font-display text-base font-bold text-white">
+                    Release Type Metadata Inspector
+                  </h3>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <label className="flex items-center gap-2 text-xs text-[#94A3B8]">
+                    <span>Classification:</span>
+                    <select
+                      aria-label="Override release classification"
+                      value={
+                        releaseOverrides[
+                          `${selectedAlbum.album.toLowerCase()}::${selectedAlbum.artist.toLowerCase()}`
+                        ] || 'auto'
+                      }
+                      onChange={(e) =>
+                        persistReleaseOverride(
+                          `${selectedAlbum.album.toLowerCase()}::${selectedAlbum.artist.toLowerCase()}`,
+                          e.target.value as MusicReleaseType | 'auto'
+                        )
+                      }
+                      className="h-8 rounded-lg border border-[#1E293B] bg-[#111622] px-2.5 text-xs font-medium text-[#F1F5F9]"
+                    >
+                      <option value="auto">Auto (Tags + Heuristics)</option>
+                      <option value="album">Album</option>
+                      <option value="single">Single</option>
+                      <option value="ep">EP</option>
+                      <option value="compilation">Compilation</option>
+                      <option value="live">Live</option>
+                      <option value="soundtrack">Soundtrack</option>
+                      <option value="remix">Remix</option>
+                      <option value="other">Other Release</option>
+                    </select>
+                  </label>
+                  <button
+                    type="button"
+                    disabled={isInspectingRelease}
+                    onClick={() => void inspectReleaseTracks(selectedAlbum.tracks)}
+                    className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[#06B6D4]/40 bg-[#06B6D4]/15 px-3 text-xs font-medium text-[#67E8F9] hover:bg-[#06B6D4]/25 disabled:opacity-50"
+                  >
+                    <RefreshCw size={12} className={isInspectingRelease ? 'animate-spin' : ''} />
+                    {isInspectingRelease ? 'Reading File Tags...' : 'Re-Scan File Tags'}
+                  </button>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
+                <div className="rounded-xl border border-[#1E293B] bg-[#111622] p-3">
+                  <p className="text-[11px] text-[#64748B]">Release Type</p>
+                  <p className="mt-1 text-sm font-bold text-white">
+                    {getReleaseTypeLabel(selectedAlbum.releaseType)}
+                  </p>
+                </div>
+                <div className="rounded-xl border border-[#1E293B] bg-[#111622] p-3">
+                  <p className="text-[11px] text-[#64748B]">Library Section</p>
+                  <p className="mt-1 text-sm font-semibold capitalize text-[#06B6D4]">
+                    {selectedAlbum.releaseBucket === 'other' ? 'Other Releases' : `${selectedAlbum.releaseBucket}s`}
+                  </p>
+                </div>
+                <div className="rounded-xl border border-[#1E293B] bg-[#111622] p-3">
+                  <p className="text-[11px] text-[#64748B]">Detection Source</p>
+                  <p className="mt-1 text-sm font-semibold text-[#F1F5F9]">
+                    {selectedAlbum.isOverridden
+                      ? 'Manual Override'
+                      : selectedAlbum.releaseTypeSource === 'tag'
+                        ? 'Embedded Tag'
+                        : 'Inferred'}
+                  </p>
+                </div>
+                <div className="rounded-xl border border-[#1E293B] bg-[#111622] p-3">
+                  <p className="text-[11px] text-[#64748B]">Track / Disc Count</p>
+                  <p className="font-mono-data mt-1 text-sm font-semibold text-[#F1F5F9]">
+                    {selectedAlbum.tracks.length}
+                    {selectedAlbum.trackTotal ? ` / ${selectedAlbum.trackTotal}` : ''}
+                    {selectedAlbum.discTotal ? ` · ${selectedAlbum.discTotal} discs` : ''}
+                  </p>
+                </div>
+                <div className="rounded-xl border border-[#1E293B] bg-[#111622] p-3">
+                  <p className="text-[11px] text-[#64748B]">Compilation Flag</p>
+                  <p className="mt-1 text-sm font-semibold text-[#F1F5F9]">
+                    {selectedAlbum.isCompilation ? 'Yes (TCMP/cpil)' : 'No'}
+                  </p>
+                </div>
+                <div className="rounded-xl border border-[#1E293B] bg-[#111622] p-3">
+                  <p className="text-[11px] text-[#64748B]">Raw Release Tags</p>
+                  <p className="font-mono-data mt-1 truncate text-xs text-[#CBD5E1]" title={selectedAlbum.releaseTypesRaw.join(', ')}>
+                    {selectedAlbum.releaseTypesRaw.length > 0
+                      ? selectedAlbum.releaseTypesRaw.join(', ')
+                      : selectedAlbum.releaseStatus || 'None embedded'}
+                  </p>
+                </div>
+              </div>
+
+              <p className="text-xs text-[#94A3B8]">
+                <span className="font-semibold text-[#CBD5E1]">Reason:</span> {selectedAlbum.releaseReason}
+              </p>
+
+              <div className="max-h-64 overflow-auto rounded-xl border border-[#1E293B] bg-[#07090F]">
+                <table className="w-full text-left text-xs">
+                  <thead className="sticky top-0 border-b border-[#1E293B] bg-[#111622] text-[#94A3B8]">
+                    <tr>
+                      <th className="px-3 py-2 font-medium">#</th>
+                      <th className="px-3 py-2 font-medium">Track</th>
+                      <th className="px-3 py-2 font-medium">Container / Tags</th>
+                      <th className="px-3 py-2 font-medium">Track / Disc Meta</th>
+                      <th className="px-3 py-2 font-medium">Native Release Frames</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[#1E293B]/60">
+                    {selectedAlbum.tracks.map((tr, i) => {
+                      const live = liveReleaseScanByTrackId[tr.id];
+                      const tt = live?.trackTotal ?? tr.trackTotal;
+                      const dt = live?.discTotal ?? tr.discTotal;
+                      const tn = live?.trackNumber ?? tr.trackNumber;
+                      const dn = live?.discNumber ?? tr.discNumber;
+                      const rawTags = live?.releaseTypesRaw?.length
+                        ? live.releaseTypesRaw
+                        : tr.releaseTypesRaw || [];
+                      return (
+                        <tr key={`relmeta_${tr.id}`}>
+                          <td className="font-mono-data px-3 py-2 text-[#94A3B8]">{tn ?? i + 1}</td>
+                          <td className="px-3 py-2 font-medium text-[#F1F5F9]">{tr.title}</td>
+                          <td className="font-mono-data px-3 py-2 text-[11px] text-[#94A3B8]">
+                            {live?.error ? (
+                              <span className="text-amber-300">{live.error}</span>
+                            ) : live ? (
+                              [live.codec || live.container, live.tagTypes.join(', ')].filter(Boolean).join(' · ') || 'Audio'
+                            ) : (
+                              tr.extension.replace('.', '').toUpperCase()
+                            )}
+                          </td>
+                          <td className="font-mono-data px-3 py-2 text-[11px] text-[#CBD5E1]">
+                            {`Trk ${tn ?? '—'}${tt ? `/${tt}` : ''} · Disc ${dn ?? 1}${dt ? `/${dt}` : ''}`}
+                          </td>
+                          <td className="font-mono-data px-3 py-2 text-[11px] text-[#94A3B8]">
+                            {live?.nativeReleaseTags?.length ? (
+                              live.nativeReleaseTags.map((nt, idx) => (
+                                <span
+                                  key={`${nt.id}_${idx}`}
+                                  className="mr-1.5 inline-block rounded bg-[#111622] px-1.5 py-0.5 text-[10px] text-[#67E8F9]"
+                                >
+                                  {nt.id}={nt.value}
+                                </span>
+                              ))
+                            ) : rawTags.length > 0 ? (
+                              rawTags.join(', ')
+                            ) : (
+                              <span>No releaseType tag</span>
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
 
           <TrackTable
             tracks={selectedAlbum.tracks}

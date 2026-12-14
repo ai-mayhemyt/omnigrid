@@ -1655,7 +1655,14 @@ async function startServer() {
     album?: string;
     albumSort?: string;
     trackNumber?: number;
+    trackTotal?: number;
     discNumber?: number;
+    discTotal?: number;
+    releaseType?: 'album' | 'single' | 'ep' | 'compilation' | 'live' | 'soundtrack' | 'remix' | 'other';
+    releaseTypesRaw?: string[];
+    releaseStatus?: string;
+    isCompilation?: boolean;
+    releaseTypeSource?: 'tag' | 'inferred';
     durationSec?: number;
     year?: string | number;
     overview?: string;
@@ -1981,8 +1988,16 @@ async function startServer() {
     try {
       if (fs.existsSync(SERVER_CATALOG_CACHE_PATH)) {
         const rawCat = fs.readFileSync(SERVER_CATALOG_CACHE_PATH, 'utf8');
-        const parsedCat = JSON.parse(rawCat) as { counts?: Record<string, number> };
-        if (parsedCat && parsedCat.counts && typeof parsedCat.counts === 'object') {
+        const parsedCat = JSON.parse(rawCat) as {
+          counts?: Record<string, number>;
+          releaseTypeSchemaVersion?: number;
+        };
+        if (
+          parsedCat &&
+          parsedCat.counts &&
+          typeof parsedCat.counts === 'object' &&
+          (parsedCat.releaseTypeSchemaVersion === 2 || !(Number(parsedCat.counts.music || 0) > 0))
+        ) {
           cachedServerCatalog = parsedCat;
         }
       }
@@ -2019,14 +2034,200 @@ async function startServer() {
     }, 800);
   }
 
+  type ServerMusicReleaseType =
+    | 'album'
+    | 'single'
+    | 'ep'
+    | 'compilation'
+    | 'live'
+    | 'soundtrack'
+    | 'remix'
+    | 'other';
+
+  const AUDIO_TAG_SCHEMA_VERSION = 2;
+
+  function classifyServerReleaseTokens(
+    rawValues: string[],
+    isCompilation?: boolean
+  ): ServerMusicReleaseType | undefined {
+    const tokens = rawValues
+      .flatMap((v) => String(v || '').split(/[;,/|]+/))
+      .map((s) => s.trim().toLowerCase())
+      .filter(Boolean);
+    if (tokens.some((t) => /\b(soundtrack|ost|score)\b/.test(t))) return 'soundtrack';
+    if (tokens.some((t) => /\blive\b/.test(t))) return 'live';
+    if (tokens.some((t) => /\bremix(es)?\b/.test(t))) return 'remix';
+    if (tokens.some((t) => /\bcompilation\b/.test(t))) return 'compilation';
+    if (tokens.some((t) => /^ep$|\bextended\s*play\b|\bep\b/.test(t))) return 'ep';
+    if (tokens.some((t) => /\bsingle\b/.test(t))) return 'single';
+    if (tokens.some((t) => /\b(mixtape|dj-mix|dj mix|broadcast|demo|spokenword|interview|audiobook|other)\b/.test(t))) {
+      return 'other';
+    }
+    if (tokens.some((t) => /\b(album|lp)\b/.test(t))) return 'album';
+    if (isCompilation) return 'compilation';
+    return undefined;
+  }
+
+  function extractServerReleaseTags(meta: {
+    common?: {
+      releaseType?: string[];
+      releaseStatus?: string;
+      compilation?: boolean;
+      trackTotal?: number;
+      discTotal?: number;
+    };
+    native?: Record<string, Array<{ id?: string; value?: unknown }>>;
+  }): {
+    releaseType?: ServerMusicReleaseType;
+    releaseTypesRaw?: string[];
+    releaseStatus?: string;
+    isCompilation?: boolean;
+    releaseTypeSource?: 'tag';
+    nativeReleaseTags: Array<{ format: string; id: string; value: string }>;
+  } {
+    const rawSet = new Map<string, string>();
+    const nativeReleaseTags: Array<{ format: string; id: string; value: string }> = [];
+    const addRaw = (val: unknown) => {
+      if (Array.isArray(val)) {
+        val.forEach(addRaw);
+        return;
+      }
+      if (val && typeof val === 'object' && 'text' in (val as Record<string, unknown>)) {
+        addRaw((val as { text?: unknown }).text);
+        return;
+      }
+      const str = typeof val === 'string' ? val.trim() : typeof val === 'number' ? String(val) : '';
+      if (!str) return;
+      for (const part of str.split(/[;,/|]+/)) {
+        const clean = part.trim();
+        if (clean && !rawSet.has(clean.toLowerCase())) {
+          rawSet.set(clean.toLowerCase(), clean);
+        }
+      }
+    };
+
+    if (Array.isArray(meta.common?.releaseType)) {
+      addRaw(meta.common.releaseType);
+    }
+
+    let isCompilation = meta.common?.compilation === true ? true : undefined;
+    if (meta.native && typeof meta.native === 'object') {
+      for (const [format, tagList] of Object.entries(meta.native)) {
+        if (!Array.isArray(tagList)) continue;
+        for (const tag of tagList) {
+          const id = String(tag?.id || '').trim();
+          if (!id) continue;
+          const isRelTag =
+            /^(?:TXXX:(?:MusicBrainz Album Type|RELEASETYPE|RELEASE\s*TYPE|ALBUMTYPE|ALBUM\s*TYPE)|RELEASETYPE|RELEASE\s*TYPE|MUSICBRAINZ_ALBUMTYPE|MusicBrainz\/Album Type|----:com\.apple\.iTunes:MusicBrainz Album Type|ALBUMTYPE)$/i.test(
+              id
+            );
+          const isCompTag = /^(?:TCMP|cpil|COMPILATION)$/i.test(id);
+          const isRelStatusOrOther = /release.?status|musicbrainz|tcmp|cpil|compilation|album.?type|release.?type/i.test(id);
+          if (isRelTag) {
+            addRaw(tag.value);
+          }
+          if (isCompTag) {
+            const strVal = String(tag.value ?? '').trim().toLowerCase();
+            if (tag.value === true || tag.value === 1 || strVal === '1' || strVal === 'true') {
+              isCompilation = true;
+            }
+          }
+          if (isRelTag || isCompTag || isRelStatusOrOther) {
+            const displayVal =
+              typeof tag.value === 'string' || typeof tag.value === 'number' || typeof tag.value === 'boolean'
+                ? String(tag.value)
+                : tag.value && typeof tag.value === 'object' && 'text' in (tag.value as Record<string, unknown>)
+                  ? String((tag.value as { text?: unknown }).text ?? '')
+                  : JSON.stringify(tag.value);
+            if (displayVal) {
+              nativeReleaseTags.push({ format, id, value: displayVal.slice(0, 200) });
+            }
+          }
+        }
+      }
+    }
+
+    const releaseTypesRaw = Array.from(rawSet.values());
+    const releaseStatus = meta.common?.releaseStatus?.trim() || undefined;
+    const taggedType = classifyServerReleaseTokens(releaseTypesRaw, isCompilation);
+
+    return {
+      releaseType: taggedType,
+      releaseTypesRaw: releaseTypesRaw.length > 0 ? releaseTypesRaw : undefined,
+      releaseStatus,
+      isCompilation,
+      releaseTypeSource: taggedType ? 'tag' : undefined,
+      nativeReleaseTags,
+    };
+  }
+
+  function inferServerReleaseType(input: {
+    album?: string;
+    albumArtist?: string;
+    relativePath?: string;
+    trackNumber?: number;
+    trackTotal?: number;
+    discTotal?: number;
+    isCompilation?: boolean;
+  }): ServerMusicReleaseType | undefined {
+    const album = (input.album || '').trim();
+    const albumLower = album.toLowerCase();
+    const relLower = (input.relativePath || '').replace(/\\/g, '/').toLowerCase();
+    const artistLower = (input.albumArtist || '').trim().toLowerCase();
+
+    if (
+      input.isCompilation ||
+      artistLower === 'various artists' ||
+      /\b(greatest hits|best of|anthology|compilation|complete collection)\b/i.test(album)
+    ) {
+      return 'compilation';
+    }
+    if (/\b(soundtrack|original score|ost)\b/i.test(album) || /\/(?:soundtracks?|ost)\//.test(relLower)) {
+      return 'soundtrack';
+    }
+    if (/\b(live at|live in|live from|unplugged)\b|[\[(]live[\])]|\s[-–]\s*live\b/i.test(album) || /\/live\//.test(relLower)) {
+      return 'live';
+    }
+    if (/[\[(]remix(?:es)?[\])]|\bremixes\b/i.test(album) || /\/remixes?\//.test(relLower)) {
+      return 'remix';
+    }
+    if (
+      albumLower === 'single' ||
+      albumLower === 'singles' ||
+      /[\[(]single[\])]|\s[-–]\s*single\b/i.test(album) ||
+      /\/singles?\//.test(relLower)
+    ) {
+      return 'single';
+    }
+    if (albumLower === 'ep' || /[\[(]ep[\])]|\s[-–]\s*ep\b|\bep$/i.test(album) || /\/eps?\//.test(relLower)) {
+      return 'ep';
+    }
+    if (typeof input.discTotal === 'number' && input.discTotal >= 2) return 'album';
+    if (typeof input.trackTotal === 'number' && input.trackTotal > 0) {
+      if (input.trackTotal <= 2) return 'single';
+      if (input.trackTotal <= 6) return 'ep';
+      return 'album';
+    }
+    if (typeof input.trackNumber === 'number' && input.trackNumber >= 7) return 'album';
+    return undefined;
+  }
+
   interface CachedAudioTag {
+    tagSchemaVersion?: number;
     title?: string;
     artist?: string;
     albumArtist?: string;
     album?: string;
     albumSort?: string;
     trackNumber?: number;
+    trackTotal?: number;
     discNumber?: number;
+    discTotal?: number;
+    releaseType?: ServerMusicReleaseType;
+    releaseTypesRaw?: string[];
+    releaseStatus?: string;
+    isCompilation?: boolean;
+    releaseTypeSource?: 'tag';
     durationSec?: number;
     year?: string | number;
     genres?: string[];
@@ -4021,7 +4222,14 @@ async function startServer() {
       album?: string;
       albumSort?: string;
       trackNumber?: number;
+      trackTotal?: number;
       discNumber?: number;
+      discTotal?: number;
+      releaseType?: ServerMusicReleaseType;
+      releaseTypesRaw?: string[];
+      releaseStatus?: string;
+      isCompilation?: boolean;
+      releaseTypeSource?: 'tag' | 'inferred';
       durationSec?: number;
       year?: string | number;
       description?: string;
@@ -4175,9 +4383,13 @@ async function startServer() {
         }
 
         const tagCacheKey = `${fullPath}::${fileStat.size}::${Math.trunc(fileStat.mtimeMs)}`;
-        const cachedTag =
+        const rawCachedTag =
           useEmbeddedTags && (itemKind === 'music' || itemKind === 'audiobook')
             ? audioTagCache.get(tagCacheKey)
+            : undefined;
+        const cachedTag =
+          rawCachedTag && rawCachedTag.tagSchemaVersion === AUDIO_TAG_SCHEMA_VERSION
+            ? rawCachedTag
             : undefined;
 
         collected.push({
@@ -4243,7 +4455,9 @@ async function startServer() {
                 const validPics = (meta.common.picture || []).filter(
                   (p) => p && p.data && p.data.length > 0
                 );
+                const relTags = extractServerReleaseTags(meta);
                 const parsed: CachedAudioTag = {
+                  tagSchemaVersion: AUDIO_TAG_SCHEMA_VERSION,
                   title: meta.common.title?.trim() || undefined,
                   artist: resolvedArtist,
                   albumArtist: resolvedAlbumArtist,
@@ -4253,10 +4467,23 @@ async function startServer() {
                     typeof meta.common.trackNumber === 'number' && meta.common.trackNumber > 0
                       ? meta.common.trackNumber
                       : undefined,
+                  trackTotal:
+                    typeof meta.common.trackTotal === 'number' && meta.common.trackTotal > 0
+                      ? meta.common.trackTotal
+                      : undefined,
                   discNumber:
                     typeof meta.common.discNumber === 'number' && meta.common.discNumber > 0
                       ? meta.common.discNumber
                       : undefined,
+                  discTotal:
+                    typeof meta.common.discTotal === 'number' && meta.common.discTotal > 0
+                      ? meta.common.discTotal
+                      : undefined,
+                  releaseType: relTags.releaseType,
+                  releaseTypesRaw: relTags.releaseTypesRaw,
+                  releaseStatus: relTags.releaseStatus,
+                  isCompilation: relTags.isCompilation,
+                  releaseTypeSource: relTags.releaseTypeSource,
                   durationSec:
                     typeof meta.format.duration === 'number' && meta.format.duration > 0
                       ? Math.round(meta.format.duration)
@@ -4269,7 +4496,7 @@ async function startServer() {
                 audioTagCache.set(rec.tagCacheKey, parsed);
                 audioCacheDirty = true;
               } catch {
-                const emptyTag: CachedAudioTag = {};
+                const emptyTag: CachedAudioTag = { tagSchemaVersion: AUDIO_TAG_SCHEMA_VERSION };
                 rec.parsedTag = emptyTag;
                 audioTagCache.set(rec.tagCacheKey, emptyTag);
                 audioCacheDirty = true;
@@ -4349,7 +4576,14 @@ async function startServer() {
       let album: string | undefined;
       let albumSort: string | undefined;
       let trackNumber: number | undefined;
+      let trackTotal: number | undefined;
       let discNumber: number | undefined;
+      let discTotal: number | undefined;
+      let releaseType: ServerMusicReleaseType | undefined;
+      let releaseTypesRaw: string[] | undefined;
+      let releaseStatus: string | undefined;
+      let isCompilation: boolean | undefined;
+      let releaseTypeSource: 'tag' | 'inferred' | undefined;
       let durationSec: number | undefined;
       let year: string | number | undefined;
       let overview: string | undefined;
@@ -4384,9 +4618,20 @@ async function startServer() {
           if (typeof parsedTag.trackNumber === 'number' && parsedTag.trackNumber > 0) {
             trackNumber = parsedTag.trackNumber;
           }
+          if (typeof parsedTag.trackTotal === 'number' && parsedTag.trackTotal > 0) {
+            trackTotal = parsedTag.trackTotal;
+          }
           if (typeof parsedTag.discNumber === 'number' && parsedTag.discNumber > 0) {
             discNumber = parsedTag.discNumber;
           }
+          if (typeof parsedTag.discTotal === 'number' && parsedTag.discTotal > 0) {
+            discTotal = parsedTag.discTotal;
+          }
+          if (parsedTag.releaseType) releaseType = parsedTag.releaseType;
+          if (parsedTag.releaseTypesRaw?.length) releaseTypesRaw = parsedTag.releaseTypesRaw;
+          if (parsedTag.releaseStatus) releaseStatus = parsedTag.releaseStatus;
+          if (parsedTag.isCompilation) isCompilation = parsedTag.isCompilation;
+          if (parsedTag.releaseTypeSource) releaseTypeSource = parsedTag.releaseTypeSource;
           if (parsedTag.year) year = parsedTag.year;
           if (parsedTag.genres?.length) genres = parsedTag.genres;
           if (typeof parsedTag.durationSec === 'number' && parsedTag.durationSec > 0) {
@@ -4406,6 +4651,21 @@ async function startServer() {
           }
         }
         if (!albumArtist && artist) albumArtist = artist;
+        if (!releaseType) {
+          const inferredType = inferServerReleaseType({
+            album,
+            albumArtist,
+            relativePath,
+            trackNumber,
+            trackTotal,
+            discTotal,
+            isCompilation,
+          });
+          if (inferredType) {
+            releaseType = inferredType;
+            releaseTypeSource = 'inferred';
+          }
+        }
       } else if (isYtMode) {
         artist = parentFolder;
         title = baseName.replace(/\s*\[[A-Za-z0-9_-]{11}\]\s*$/g, '').trim() || baseName;
@@ -4552,7 +4812,14 @@ async function startServer() {
         album,
         albumSort,
         trackNumber,
+        trackTotal,
         discNumber,
+        discTotal,
+        releaseType,
+        releaseTypesRaw,
+        releaseStatus,
+        isCompilation,
+        releaseTypeSource,
         durationSec,
         year,
         overview,
@@ -4637,7 +4904,14 @@ async function startServer() {
         album: itemKind === 'music' ? album || 'Single' : undefined,
         albumSort,
         trackNumber,
+        trackTotal,
         discNumber,
+        discTotal,
+        releaseType,
+        releaseTypesRaw,
+        releaseStatus,
+        isCompilation,
+        releaseTypeSource,
         durationSec,
         year,
         description: overview,
@@ -4887,6 +5161,7 @@ async function startServer() {
     });
 
     const catalogResult = {
+      releaseTypeSchemaVersion: AUDIO_TAG_SCHEMA_VERSION,
       generatedAt: new Date().toISOString(),
       movies: stripInternal(moviesRes.items),
       tvShows: stripInternal(tvRes.items),
@@ -7384,6 +7659,106 @@ async function startServer() {
 
     return null;
   }
+
+  app.get('/api/server/music/release-metadata', async (req: Request, res: Response) => {
+    await ensureServerIndexPopulated();
+    const id = String(req.query.id || '').trim();
+    const entry = serverFileIndex.get(id);
+    if (!entry || !fs.existsSync(entry.filePath)) {
+      res.status(404).json({ ok: false, error: 'Track file not found on server.' });
+      return;
+    }
+
+    try {
+      const fileStat = fs.statSync(entry.filePath);
+      const meta = await parseFile(entry.filePath, { skipCovers: true, duration: true });
+      const relTags = extractServerReleaseTags(meta);
+      const trackNumber =
+        typeof meta.common.trackNumber === 'number' && meta.common.trackNumber > 0
+          ? meta.common.trackNumber
+          : entry.trackNumber;
+      const trackTotal =
+        typeof meta.common.trackTotal === 'number' && meta.common.trackTotal > 0
+          ? meta.common.trackTotal
+          : entry.trackTotal;
+      const discNumber =
+        typeof meta.common.discNumber === 'number' && meta.common.discNumber > 0
+          ? meta.common.discNumber
+          : entry.discNumber;
+      const discTotal =
+        typeof meta.common.discTotal === 'number' && meta.common.discTotal > 0
+          ? meta.common.discTotal
+          : entry.discTotal;
+      const inferredType =
+        relTags.releaseType ||
+        inferServerReleaseType({
+          album: meta.common.album?.trim() || entry.album,
+          albumArtist: meta.common.albumArtist?.trim() || entry.albumArtist || entry.artist,
+          relativePath: entry.filePath,
+          trackNumber,
+          trackTotal,
+          discTotal,
+          isCompilation: relTags.isCompilation,
+        });
+      const releaseType = relTags.releaseType || inferredType || 'album';
+      const releaseTypeSource: 'tag' | 'inferred' = relTags.releaseTypeSource || 'inferred';
+
+      entry.trackNumber = trackNumber;
+      entry.trackTotal = trackTotal;
+      entry.discNumber = discNumber;
+      entry.discTotal = discTotal;
+      entry.releaseType = releaseType;
+      entry.releaseTypesRaw = relTags.releaseTypesRaw;
+      entry.releaseStatus = relTags.releaseStatus;
+      entry.isCompilation = relTags.isCompilation;
+      entry.releaseTypeSource = releaseTypeSource;
+
+      const tagCacheKey = `${entry.filePath}::${fileStat.size}::${Math.trunc(fileStat.mtimeMs)}`;
+      const prevCache = audioTagCache.get(tagCacheKey) || {};
+      audioTagCache.set(tagCacheKey, {
+        ...prevCache,
+        tagSchemaVersion: AUDIO_TAG_SCHEMA_VERSION,
+        trackNumber,
+        trackTotal,
+        discNumber,
+        discTotal,
+        releaseType,
+        releaseTypesRaw: relTags.releaseTypesRaw,
+        releaseStatus: relTags.releaseStatus,
+        isCompilation: relTags.isCompilation,
+        releaseTypeSource: relTags.releaseTypeSource,
+      });
+      scheduleSaveAudioTagCache();
+
+      res.json({
+        ok: true,
+        id: entry.id,
+        title: meta.common.title?.trim() || entry.title,
+        artist: meta.common.artist?.trim() || entry.artist,
+        albumArtist: meta.common.albumArtist?.trim() || entry.albumArtist,
+        album: meta.common.album?.trim() || entry.album,
+        year: meta.common.year || entry.year,
+        trackNumber,
+        trackTotal,
+        discNumber,
+        discTotal,
+        releaseType,
+        releaseTypesRaw: relTags.releaseTypesRaw || [],
+        releaseStatus: relTags.releaseStatus,
+        isCompilation: Boolean(relTags.isCompilation),
+        releaseTypeSource,
+        container: meta.format.container,
+        codec: meta.format.codec,
+        tagTypes: meta.format.tagTypes || [],
+        nativeReleaseTags: relTags.nativeReleaseTags,
+      });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Unable to parse audio file tags.',
+      });
+    }
+  });
 
   app.get('/api/server/lyrics', async (req: Request, res: Response) => {
     await ensureServerIndexPopulated();

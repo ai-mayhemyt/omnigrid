@@ -1,4 +1,4 @@
-import { LrcLine, MediaItem, PlaybackProgress } from '../types/omnigrid';
+import { LrcLine, MediaItem, MusicReleaseType, PlaybackProgress } from '../types/omnigrid';
 
 export function isMediaWatched(prog?: PlaybackProgress): boolean {
   if (!prog) return false;
@@ -84,12 +84,248 @@ export function groupCinemaByFolder(items: MediaItem[]): CinemaGroup[] {
     .sort((a, b) => a.folder.localeCompare(b.folder));
 }
 
+export type MusicReleaseBucket = 'album' | 'single' | 'ep' | 'other';
+
+export const MUSIC_RELEASE_TYPE_LABELS: Record<MusicReleaseType, string> = {
+  album: 'Album',
+  single: 'Single',
+  ep: 'EP',
+  compilation: 'Compilation',
+  live: 'Live',
+  soundtrack: 'Soundtrack',
+  remix: 'Remix',
+  other: 'Other Release',
+};
+
+export function getReleaseTypeLabel(type?: MusicReleaseType): string {
+  return type ? MUSIC_RELEASE_TYPE_LABELS[type] || 'Release' : 'Album';
+}
+
+export function getReleaseBucket(type?: MusicReleaseType): MusicReleaseBucket {
+  if (type === 'single') return 'single';
+  if (type === 'ep') return 'ep';
+  if (type === 'compilation' || type === 'live' || type === 'soundtrack' || type === 'remix' || type === 'other') {
+    return 'other';
+  }
+  return 'album';
+}
+
+export function classifyReleaseTokens(
+  rawValues: string[],
+  isCompilation?: boolean
+): MusicReleaseType | undefined {
+  const tokens = rawValues
+    .flatMap((v) => String(v || '').split(/[;,/|]+/))
+    .map((s) => s.trim().toLowerCase())
+    .filter(Boolean);
+
+  if (tokens.some((t) => /\b(soundtrack|ost|score)\b/.test(t))) return 'soundtrack';
+  if (tokens.some((t) => /\blive\b/.test(t))) return 'live';
+  if (tokens.some((t) => /\bremix(es)?\b/.test(t))) return 'remix';
+  if (tokens.some((t) => /\bcompilation\b/.test(t))) return 'compilation';
+  if (tokens.some((t) => /^ep$|\bextended\s*play\b|\bep\b/.test(t))) return 'ep';
+  if (tokens.some((t) => /\bsingle\b/.test(t))) return 'single';
+  if (tokens.some((t) => /\b(mixtape|dj-mix|dj mix|broadcast|demo|spokenword|interview|audiobook|other)\b/.test(t))) {
+    return 'other';
+  }
+  if (tokens.some((t) => /\b(album|lp)\b/.test(t))) return 'album';
+  if (isCompilation) return 'compilation';
+  return undefined;
+}
+
+export function extractReleaseMetadataFromTags(
+  meta: {
+    common?: {
+      releaseType?: string[];
+      releaseStatus?: string;
+      compilation?: boolean;
+      trackTotal?: number;
+      discTotal?: number;
+    };
+    native?: Record<string, Array<{ id?: string; value?: unknown }>>;
+  },
+  fallbackContext?: {
+    album?: string;
+    albumArtist?: string;
+    relativePath?: string;
+    trackNumber?: number;
+    trackTotal?: number;
+  }
+): {
+  releaseType?: MusicReleaseType;
+  releaseTypesRaw?: string[];
+  releaseStatus?: string;
+  isCompilation?: boolean;
+  releaseTypeSource?: 'tag' | 'inferred';
+} {
+  const rawSet = new Map<string, string>();
+  const addRaw = (val: unknown) => {
+    if (Array.isArray(val)) {
+      val.forEach(addRaw);
+      return;
+    }
+    if (val && typeof val === 'object' && 'text' in (val as Record<string, unknown>)) {
+      addRaw((val as { text?: unknown }).text);
+      return;
+    }
+    const str = typeof val === 'string' ? val.trim() : typeof val === 'number' ? String(val) : '';
+    if (!str) return;
+    for (const part of str.split(/[;,/|]+/)) {
+      const clean = part.trim();
+      if (clean && !rawSet.has(clean.toLowerCase())) {
+        rawSet.set(clean.toLowerCase(), clean);
+      }
+    }
+  };
+
+  if (Array.isArray(meta.common?.releaseType)) {
+    addRaw(meta.common.releaseType);
+  }
+
+  let isCompilation = meta.common?.compilation === true ? true : undefined;
+  const nativeMaps = meta.native ? Object.values(meta.native) : [];
+  for (const tagList of nativeMaps) {
+    if (!Array.isArray(tagList)) continue;
+    for (const tag of tagList) {
+      const id = String(tag?.id || '').trim();
+      if (!id) continue;
+      if (
+        /^(?:TXXX:(?:MusicBrainz Album Type|RELEASETYPE|RELEASE\s*TYPE|ALBUMTYPE|ALBUM\s*TYPE)|RELEASETYPE|RELEASE\s*TYPE|MUSICBRAINZ_ALBUMTYPE|MusicBrainz\/Album Type|----:com\.apple\.iTunes:MusicBrainz Album Type|ALBUMTYPE)$/i.test(
+          id
+        )
+      ) {
+        addRaw(tag.value);
+      } else if (/^(?:TCMP|cpil|COMPILATION)$/i.test(id)) {
+        const strVal = String(tag.value ?? '').trim().toLowerCase();
+        if (tag.value === true || tag.value === 1 || strVal === '1' || strVal === 'true') {
+          isCompilation = true;
+        }
+      }
+    }
+  }
+
+  const releaseTypesRaw = Array.from(rawSet.values());
+  const releaseStatus = meta.common?.releaseStatus?.trim() || undefined;
+  const taggedType = classifyReleaseTokens(releaseTypesRaw, isCompilation);
+
+  if (taggedType) {
+    return {
+      releaseType: taggedType,
+      releaseTypesRaw: releaseTypesRaw.length > 0 ? releaseTypesRaw : undefined,
+      releaseStatus,
+      isCompilation,
+      releaseTypeSource: 'tag',
+    };
+  }
+
+  const inferred = inferReleaseTypeFromHints({
+    album: fallbackContext?.album,
+    albumArtist: fallbackContext?.albumArtist,
+    relativePath: fallbackContext?.relativePath,
+    trackNumber: fallbackContext?.trackNumber,
+    trackTotal: fallbackContext?.trackTotal ?? meta.common?.trackTotal,
+    discTotal: meta.common?.discTotal,
+    isCompilation,
+  });
+
+  return {
+    releaseType: inferred?.releaseType,
+    releaseTypesRaw: releaseTypesRaw.length > 0 ? releaseTypesRaw : undefined,
+    releaseStatus,
+    isCompilation,
+    releaseTypeSource: inferred ? 'inferred' : undefined,
+  };
+}
+
+export function inferReleaseTypeFromHints(input: {
+  album?: string;
+  albumArtist?: string;
+  relativePath?: string;
+  trackNumber?: number;
+  trackTotal?: number;
+  discTotal?: number;
+  trackCount?: number;
+  isCompilation?: boolean;
+}): { releaseType: MusicReleaseType; reason: string } | null {
+  const album = (input.album || '').trim();
+  const albumLower = album.toLowerCase();
+  const relLower = (input.relativePath || '').replace(/\\/g, '/').toLowerCase();
+  const artistLower = (input.albumArtist || '').trim().toLowerCase();
+
+  if (input.isCompilation || artistLower === 'various artists' || /\b(greatest hits|best of|anthology|compilation|complete collection)\b/i.test(album)) {
+    return { releaseType: 'compilation', reason: input.isCompilation ? 'Compilation flag' : 'Inferred from compilation title/artist' };
+  }
+  if (/\b(soundtrack|original score|ost)\b/i.test(album) || /\/(?:soundtracks?|ost)\//.test(relLower)) {
+    return { releaseType: 'soundtrack', reason: 'Inferred from soundtrack title/folder' };
+  }
+  if (/\b(live at|live in|live from|unplugged)\b|[\[(]live[\])]|\s[-–]\s*live\b/i.test(album) || /\/live\//.test(relLower)) {
+    return { releaseType: 'live', reason: 'Inferred from live title/folder' };
+  }
+  if (/[\[(]remix(?:es)?[\])]|\bremixes\b/i.test(album) || /\/remixes?\//.test(relLower)) {
+    return { releaseType: 'remix', reason: 'Inferred from remix title/folder' };
+  }
+  if (
+    albumLower === 'single' ||
+    albumLower === 'singles' ||
+    /[\[(]single[\])]|\s[-–]\s*single\b/i.test(album) ||
+    /\/singles?\//.test(relLower)
+  ) {
+    return { releaseType: 'single', reason: 'Inferred from single title/folder' };
+  }
+  if (
+    albumLower === 'ep' ||
+    /[\[(]ep[\])]|\s[-–]\s*ep\b|\bep$/i.test(album) ||
+    /\/eps?\//.test(relLower)
+  ) {
+    return { releaseType: 'ep', reason: 'Inferred from EP title/folder' };
+  }
+
+  const total = input.trackTotal;
+  const discTotal = input.discTotal;
+  const count = input.trackCount;
+  const maxTrack = input.trackNumber;
+
+  if (typeof discTotal === 'number' && discTotal >= 2) {
+    return { releaseType: 'album', reason: `Multi-disc release (${discTotal} discs)` };
+  }
+  if (typeof total === 'number' && total > 0) {
+    if (total <= 2) return { releaseType: 'single', reason: `Track total tag: ${total} ${total === 1 ? 'track' : 'tracks'}` };
+    if (total <= 6) return { releaseType: 'ep', reason: `Track total tag: ${total} tracks (EP range)` };
+    return { releaseType: 'album', reason: `Track total tag: ${total} tracks` };
+  }
+  if (typeof maxTrack === 'number' && maxTrack >= 7) {
+    return { releaseType: 'album', reason: `Track numbering reaches #${maxTrack}` };
+  }
+  if (typeof count === 'number') {
+    if (count >= 7) return { releaseType: 'album', reason: `${count} tracks in release` };
+    if (count === 1 && (!maxTrack || maxTrack <= 1)) {
+      return { releaseType: 'single', reason: 'Standalone 1-track release (no multi-track album tags)' };
+    }
+    if (count === 2 && (!maxTrack || maxTrack <= 2)) {
+      return { releaseType: 'single', reason: '2-track release (A/B single length)' };
+    }
+    if (count >= 3 && count <= 6 && (!maxTrack || maxTrack <= 6)) {
+      return { releaseType: 'ep', reason: `${count}-track release (EP length)` };
+    }
+    return { releaseType: 'album', reason: 'Partial multi-track album' };
+  }
+  return null;
+}
+
 export interface AlbumGroup {
   album: string;
   albumSort?: string;
   artist: string;
   artworkUrl?: string;
   year?: string | number;
+  releaseType: MusicReleaseType;
+  releaseTypesRaw: string[];
+  releaseStatus?: string;
+  isCompilation?: boolean;
+  releaseTypeSource: 'tag' | 'inferred';
+  releaseReason: string;
+  trackTotal?: number;
+  discTotal?: number;
   tracks: MediaItem[];
 }
 
@@ -323,6 +559,10 @@ export function groupMusicByAlbum(items: MediaItem[]): AlbumGroup[] {
           artist: rawArtist,
           artworkUrl: item.artworkUrl,
           year: item.year,
+          releaseType: 'album',
+          releaseTypesRaw: [],
+          releaseTypeSource: 'inferred',
+          releaseReason: 'Album release',
           tracks: [item],
         },
         albumLower,
@@ -338,11 +578,77 @@ export function groupMusicByAlbum(items: MediaItem[]): AlbumGroup[] {
   const groups: AlbumGroup[] = [];
   for (const list of bucketsByAlbum.values()) {
     for (const entry of list) {
-      entry.group.tracks.sort(compareMusicTracksByMetadata);
-      if (!entry.group.artworkUrl) {
-        entry.group.artworkUrl = entry.group.tracks.find((t) => Boolean(t.artworkUrl))?.artworkUrl;
+      const g = entry.group;
+      g.tracks.sort(compareMusicTracksByMetadata);
+      if (!g.artworkUrl) {
+        g.artworkUrl = g.tracks.find((t) => Boolean(t.artworkUrl))?.artworkUrl;
       }
-      groups.push(entry.group);
+
+      const rawTagSet = new Map<string, string>();
+      let taggedTypeVotes = new Map<MusicReleaseType, number>();
+      let releaseStatus: string | undefined;
+      let isCompilation = false;
+      let maxTrackTotal = 0;
+      let maxDiscTotal = 0;
+      let maxTrackNum = 0;
+
+      for (const t of g.tracks) {
+        if (t.releaseTypesRaw) {
+          for (const raw of t.releaseTypesRaw) {
+            if (!rawTagSet.has(raw.toLowerCase())) rawTagSet.set(raw.toLowerCase(), raw);
+          }
+        }
+        if (t.releaseTypeSource === 'tag' && t.releaseType) {
+          taggedTypeVotes.set(t.releaseType, (taggedTypeVotes.get(t.releaseType) || 0) + 1);
+        }
+        if (!releaseStatus && t.releaseStatus) releaseStatus = t.releaseStatus;
+        if (t.isCompilation) isCompilation = true;
+        if (typeof t.trackTotal === 'number' && t.trackTotal > maxTrackTotal) maxTrackTotal = t.trackTotal;
+        if (typeof t.discTotal === 'number' && t.discTotal > maxDiscTotal) maxDiscTotal = t.discTotal;
+        if (typeof t.trackNumber === 'number' && t.trackNumber > maxTrackNum) maxTrackNum = t.trackNumber;
+      }
+
+      g.releaseTypesRaw = Array.from(rawTagSet.values());
+      g.releaseStatus = releaseStatus;
+      g.isCompilation = isCompilation || undefined;
+      g.trackTotal = maxTrackTotal > 0 ? maxTrackTotal : undefined;
+      g.discTotal = maxDiscTotal > 0 ? maxDiscTotal : undefined;
+
+      if (taggedTypeVotes.size > 0) {
+        let bestType: MusicReleaseType = 'album';
+        let bestCount = -1;
+        for (const [rt, cnt] of taggedTypeVotes.entries()) {
+          if (cnt > bestCount) {
+            bestType = rt;
+            bestCount = cnt;
+          }
+        }
+        g.releaseType = bestType;
+        g.releaseTypeSource = 'tag';
+        g.releaseReason =
+          g.releaseTypesRaw.length > 0
+            ? `Embedded file tag: ${g.releaseTypesRaw.join(', ')}`
+            : isCompilation
+              ? 'Embedded compilation tag'
+              : `Embedded release tag: ${getReleaseTypeLabel(bestType)}`;
+      } else {
+        const samplePath = g.tracks.find((t) => Boolean(t.relativePath))?.relativePath;
+        const inferred = inferReleaseTypeFromHints({
+          album: g.album,
+          albumArtist: g.artist,
+          relativePath: samplePath,
+          trackNumber: maxTrackNum > 0 ? maxTrackNum : undefined,
+          trackTotal: g.trackTotal,
+          discTotal: g.discTotal,
+          trackCount: g.tracks.length,
+          isCompilation,
+        });
+        g.releaseType = inferred?.releaseType || 'album';
+        g.releaseTypeSource = 'inferred';
+        g.releaseReason = inferred?.reason || `${g.tracks.length} tracks`;
+      }
+
+      groups.push(g);
     }
   }
 

@@ -48,6 +48,16 @@ export interface BridgeVerifyResponse {
   };
 }
 
+export type MusicReleaseType =
+  | 'album'
+  | 'single'
+  | 'ep'
+  | 'compilation'
+  | 'live'
+  | 'soundtrack'
+  | 'remix'
+  | 'other';
+
 export interface MediaItem {
   id: string;
   kind: MediaKind;
@@ -63,7 +73,14 @@ export interface MediaItem {
   album?: string;
   albumSort?: string;
   trackNumber?: number;
+  trackTotal?: number;
   discNumber?: number;
+  discTotal?: number;
+  releaseType?: MusicReleaseType;
+  releaseTypesRaw?: string[];
+  releaseStatus?: string;
+  isCompilation?: boolean;
+  releaseTypeSource?: 'tag' | 'inferred';
   durationSec?: number;
   year?: string | number;
   description?: string;

@@ -1,5 +1,5 @@
-import React from 'react';
-import { Clock, Sliders, Volume2, X } from 'lucide-react';
+import React, { useState } from 'react';
+import { Clock, RotateCcw, Sliders, Volume2, X } from 'lucide-react';
 import { AudioEqPresetId, AudioEqSettings } from '../types/omnigrid';
 import { EQ_LABELS, EQ_PRESETS } from '../hooks/useAudioEngineEq';
 
@@ -46,6 +46,8 @@ export const AudioControlsModal: React.FC<AudioControlsModalProps> = ({
   onToggleSleepEndOfTrack,
   onCancelSleep,
 }) => {
+  const [customSleepMin, setCustomSleepMin] = useState('20');
+
   if (!isOpen) return null;
 
   return (
@@ -80,17 +82,28 @@ export const AudioControlsModal: React.FC<AudioControlsModalProps> = ({
                   Live Web Audio peaking filters (server & local audio tracks)
                 </p>
               </div>
-              <button
-                type="button"
-                onClick={onToggleEq}
-                className={`rounded-lg border px-3 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
-                  eqSettings.enabled
-                    ? 'border-[#06B6D4] bg-[#06B6D4]/20 text-[#22D3EE]'
-                    : 'border-[#1E293B] bg-[#07090F] text-[#94A3B8]'
-                }`}
-              >
-                {eqSettings.enabled ? 'EQ Active' : 'EQ Bypassed'}
-              </button>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => onApplyPreset('flat')}
+                  title="Reset all 10 bands to 0 dB"
+                  className="inline-flex items-center gap-1 rounded-lg border border-[#1E293B] bg-[#07090F] px-2.5 py-1.5 text-xs font-medium text-[#CBD5E1] hover:border-[#334155] hover:text-white whitespace-nowrap shrink-0"
+                >
+                  <RotateCcw size={12} />
+                  Reset Flat
+                </button>
+                <button
+                  type="button"
+                  onClick={onToggleEq}
+                  className={`rounded-lg border px-3 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
+                    eqSettings.enabled
+                      ? 'border-[#06B6D4] bg-[#06B6D4]/20 text-[#22D3EE]'
+                      : 'border-[#1E293B] bg-[#07090F] text-[#94A3B8]'
+                  }`}
+                >
+                  {eqSettings.enabled ? 'EQ Active' : 'EQ Bypassed'}
+                </button>
+              </div>
             </div>
 
             <div className="flex flex-wrap gap-1.5">
@@ -220,6 +233,22 @@ export const AudioControlsModal: React.FC<AudioControlsModalProps> = ({
               onChange={(e) => onCrossfadeChange(Number(e.target.value))}
               className="mt-3 h-1.5 w-full cursor-pointer accent-[#06B6D4]"
             />
+            <div className="mt-2.5 flex flex-wrap gap-1.5">
+              {[0, 2, 4, 6, 8].map((sec) => (
+                <button
+                  key={sec}
+                  type="button"
+                  onClick={() => onCrossfadeChange(sec)}
+                  className={`rounded-md border px-2 py-0.5 font-mono-data text-[11px] transition-colors ${
+                    eqSettings.crossfadeSec === sec
+                      ? 'border-[#06B6D4] bg-[#06B6D4]/20 text-[#22D3EE]'
+                      : 'border-[#1E293B] bg-[#07090F] text-[#94A3B8] hover:text-white'
+                  }`}
+                >
+                  {sec === 0 ? 'Off' : `${sec}s`}
+                </button>
+              ))}
+            </div>
           </section>
 
           {/* Sleep Timer */}
@@ -247,7 +276,7 @@ export const AudioControlsModal: React.FC<AudioControlsModalProps> = ({
               ) : null}
             </div>
 
-            <div className="flex flex-wrap gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               {[15, 30, 45, 60, 90].map((min) => (
                 <button
                   key={min}
@@ -258,6 +287,30 @@ export const AudioControlsModal: React.FC<AudioControlsModalProps> = ({
                   {min}m
                 </button>
               ))}
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  const mins = Math.max(1, Math.min(360, Math.round(Number(customSleepMin) || 0)));
+                  if (mins > 0) onSetSleepMinutes(mins);
+                }}
+                className="inline-flex items-center gap-1"
+              >
+                <input
+                  type="number"
+                  min={1}
+                  max={360}
+                  value={customSleepMin}
+                  onChange={(e) => setCustomSleepMin(e.target.value)}
+                  aria-label="Custom sleep timer minutes"
+                  className="h-8 w-14 rounded-lg border border-[#1E293B] bg-[#07090F] px-2 font-mono-data text-xs text-[#F1F5F9] focus:border-[#8B5CF6] focus:outline-none"
+                />
+                <button
+                  type="submit"
+                  className="h-8 rounded-lg border border-[#1E293B] bg-[#07090F] px-2.5 text-xs font-medium text-[#C4B5FD] hover:border-[#8B5CF6]"
+                >
+                  Set m
+                </button>
+              </form>
               <button
                 type="button"
                 onClick={onToggleSleepEndOfTrack}

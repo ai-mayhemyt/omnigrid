@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { Disc3, Sparkles, X } from 'lucide-react';
+import { ChevronLeft, ChevronRight, Disc3, Pause, Play, Sparkles, X } from 'lucide-react';
 import { MediaItem } from '../types/omnigrid';
 
 interface AmbientScreensaverModalProps {
@@ -36,23 +36,36 @@ export const AmbientScreensaverModal: React.FC<AmbientScreensaverModalProps> = (
 
   const [idx, setIdx] = useState(0);
   const [clock, setClock] = useState(() => new Date());
+  const [paused, setPaused] = useState(false);
+  const [intervalSec, setIntervalSec] = useState<6 | 9 | 15>(9);
 
   useEffect(() => {
     if (!isOpen) return;
     const tClock = window.setInterval(() => setClock(new Date()), 15000);
-    const tSlide = window.setInterval(() => {
-      setIdx((prev) => (slides.length ? (prev + 1) % slides.length : 0));
-    }, 9000);
+    const tSlide =
+      !paused && slides.length > 1
+        ? window.setInterval(() => {
+            setIdx((prev) => (prev + 1) % slides.length);
+          }, intervalSec * 1000)
+        : null;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' || e.key === ' ') onClose();
+      if (e.key === 'Escape') onClose();
+      else if (e.key === 'ArrowRight' && slides.length > 1) {
+        setIdx((prev) => (prev + 1) % slides.length);
+      } else if (e.key === 'ArrowLeft' && slides.length > 1) {
+        setIdx((prev) => (prev - 1 + slides.length) % slides.length);
+      } else if (e.key === ' ') {
+        e.preventDefault();
+        setPaused((p) => !p);
+      }
     };
     window.addEventListener('keydown', onKey);
     return () => {
       window.clearInterval(tClock);
-      window.clearInterval(tSlide);
+      if (tSlide !== null) window.clearInterval(tSlide);
       window.removeEventListener('keydown', onKey);
     };
-  }, [isOpen, slides.length, onClose]);
+  }, [isOpen, slides.length, paused, intervalSec, onClose]);
 
   if (!isOpen) return null;
 
@@ -72,17 +85,61 @@ export const AmbientScreensaverModal: React.FC<AmbientScreensaverModalProps> = (
       )}
       <div className="absolute inset-0 bg-gradient-to-t from-black/90 via-black/35 to-black/60" />
 
-      <div className="relative flex items-center justify-between">
+      <div className="relative flex flex-wrap items-center justify-between gap-3">
         <span className="inline-flex items-center gap-2 rounded-full border border-white/15 bg-black/50 px-3.5 py-1.5 text-xs text-[#E2E8F0] backdrop-blur-md">
-          <Sparkles size={13} className="text-[#38BDF8]" /> OmniGrid Ambient Frame · Tap anywhere to wake
+          <Sparkles size={13} className="text-[#38BDF8]" /> OmniGrid Ambient Frame · Tap backdrop to wake
         </span>
-        <button
-          type="button"
-          onClick={onClose}
-          className="rounded-full border border-white/15 bg-black/50 p-2 text-white/80 hover:text-white"
+        <div
+          className="flex items-center gap-1.5"
+          onClick={(e) => e.stopPropagation()}
         >
-          <X size={16} />
-        </button>
+          {slides.length > 1 && (
+            <>
+              <button
+                type="button"
+                aria-label="Previous Backdrop"
+                onClick={() => setIdx((prev) => (prev - 1 + slides.length) % slides.length)}
+                className="rounded-full border border-white/15 bg-black/50 p-2 text-white/80 backdrop-blur-md hover:text-white"
+              >
+                <ChevronLeft size={15} />
+              </button>
+              <button
+                type="button"
+                aria-label={paused ? 'Resume Slideshow' : 'Pause Slideshow'}
+                onClick={() => setPaused((p) => !p)}
+                className="rounded-full border border-white/15 bg-black/50 p-2 text-white/80 backdrop-blur-md hover:text-white"
+              >
+                {paused ? <Play size={14} fill="currentColor" /> : <Pause size={14} />}
+              </button>
+              <button
+                type="button"
+                aria-label="Next Backdrop"
+                onClick={() => setIdx((prev) => (prev + 1) % slides.length)}
+                className="rounded-full border border-white/15 bg-black/50 p-2 text-white/80 backdrop-blur-md hover:text-white"
+              >
+                <ChevronRight size={15} />
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  setIntervalSec((s) => (s === 6 ? 9 : s === 9 ? 15 : 6))
+                }
+                title="Change slide cadence"
+                className="rounded-full border border-white/15 bg-black/50 px-2.5 py-1.5 font-mono-data text-[11px] text-white/80 backdrop-blur-md hover:text-white"
+              >
+                {intervalSec}s
+              </button>
+            </>
+          )}
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Exit Ambient Frame"
+            className="rounded-full border border-white/15 bg-black/50 p-2 text-white/80 backdrop-blur-md hover:text-white"
+          >
+            <X size={16} />
+          </button>
+        </div>
       </div>
 
       <div className="relative flex flex-wrap items-end justify-between gap-6">

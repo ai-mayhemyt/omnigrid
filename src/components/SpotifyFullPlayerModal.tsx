@@ -16,6 +16,7 @@ import {
   Repeat,
   RotateCcw,
   RotateCw,
+  Search,
   Shuffle,
   SkipBack,
   SkipForward,
@@ -126,6 +127,7 @@ export const SpotifyFullPlayerModal: React.FC<SpotifyFullPlayerModalProps> = ({
   onOpenAudioControls,
 }) => {
   const [rightPanel, setRightPanel] = useState<'queue' | 'lyrics' | 'chapters'>('queue');
+  const [queueFilter, setQueueFilter] = useState('');
   const [commuteMode, setCommuteMode] = useState(false);
   const [stageMode, setStageMode] = useState(false);
   const [chapters, setChapters] = useState<MediaChapter[]>([]);
@@ -224,6 +226,33 @@ export const SpotifyFullPlayerModal: React.FC<SpotifyFullPlayerModalProps> = ({
   const removeQueueItem = (idx: number) => {
     if (!onReorderQueue || queue.length <= 1) return;
     onReorderQueue(queue.filter((_, i) => i !== idx));
+  };
+
+  const shuffleUpcomingQueue = () => {
+    if (!onReorderQueue || queue.length <= 2) return;
+    const curIdx = queue.findIndex((q) => q.id === track.id);
+    if (curIdx >= 0) {
+      const beforeAndCur = queue.slice(0, curIdx + 1);
+      const upcoming = [...queue.slice(curIdx + 1)];
+      if (upcoming.length <= 1) {
+        const rest = queue.filter((_, i) => i !== curIdx).sort(() => Math.random() - 0.5);
+        onReorderQueue([queue[curIdx], ...rest]);
+        return;
+      }
+      for (let i = upcoming.length - 1; i > 0; i -= 1) {
+        const j = Math.floor(Math.random() * (i + 1));
+        [upcoming[i], upcoming[j]] = [upcoming[j], upcoming[i]];
+      }
+      onReorderQueue([...beforeAndCur, ...upcoming]);
+    } else {
+      onReorderQueue([...queue].sort(() => Math.random() - 0.5));
+    }
+  };
+
+  const clearUpcomingQueue = () => {
+    if (!onReorderQueue || queue.length <= 1) return;
+    setQueueFilter('');
+    onReorderQueue([track]);
   };
 
   return (
@@ -538,6 +567,19 @@ export const SpotifyFullPlayerModal: React.FC<SpotifyFullPlayerModalProps> = ({
                 <SkipBack size={26} fill="currentColor" />
               </button>
 
+              {isAudiobook && (
+                <button
+                  type="button"
+                  onClick={() => onSeek(Math.max(0, currentTime - 15))}
+                  aria-label="Skip back 15 seconds"
+                  title="-15s"
+                  className="inline-flex items-center gap-0.5 rounded-lg p-2 text-xs font-mono-data text-[#CBD5E1] transition-colors hover:bg-white/10 hover:text-white"
+                >
+                  <RotateCcw size={17} />
+                  <span>15</span>
+                </button>
+              )}
+
               <button
                 type="button"
                 onClick={onTogglePlay}
@@ -550,6 +592,19 @@ export const SpotifyFullPlayerModal: React.FC<SpotifyFullPlayerModalProps> = ({
                   <Play size={24} fill="currentColor" className="ml-0.5" />
                 )}
               </button>
+
+              {isAudiobook && (
+                <button
+                  type="button"
+                  onClick={() => onSeek(Math.min(duration || currentTime + 30, currentTime + 30))}
+                  aria-label="Skip forward 30 seconds"
+                  title="+30s"
+                  className="inline-flex items-center gap-0.5 rounded-lg p-2 text-xs font-mono-data text-[#CBD5E1] transition-colors hover:bg-white/10 hover:text-white"
+                >
+                  <RotateCw size={17} />
+                  <span>30</span>
+                </button>
+              )}
 
               <button
                 type="button"
@@ -573,8 +628,8 @@ export const SpotifyFullPlayerModal: React.FC<SpotifyFullPlayerModalProps> = ({
               </button>
             </div>
 
-            {/* Volume */}
-            <div className="flex items-center justify-center gap-3 pt-1">
+            {/* Volume + Audiobook Speed */}
+            <div className="flex flex-wrap items-center justify-center gap-3 pt-1">
               <button
                 type="button"
                 onClick={onToggleMute}
@@ -593,6 +648,20 @@ export const SpotifyFullPlayerModal: React.FC<SpotifyFullPlayerModalProps> = ({
                 onChange={(e) => onVolumeChange(Number(e.target.value))}
                 className="h-1 w-40 cursor-pointer accent-white"
               />
+              {isAudiobook && onChangeAudiobookRate && (
+                <select
+                  aria-label="Audiobook Playback Speed"
+                  value={audiobookRate}
+                  onChange={(e) => onChangeAudiobookRate(Number(e.target.value))}
+                  className="h-7 rounded-lg border border-white/15 bg-black/45 px-2 font-mono-data text-xs text-[#E2E8F0]"
+                >
+                  <option value={1} className="bg-[#0A0D14]">1.0x</option>
+                  <option value={1.25} className="bg-[#0A0D14]">1.25x</option>
+                  <option value={1.5} className="bg-[#0A0D14]">1.5x</option>
+                  <option value={1.75} className="bg-[#0A0D14]">1.75x</option>
+                  <option value={2} className="bg-[#0A0D14]">2.0x</option>
+                </select>
+              )}
             </div>
           </div>
         </div>
@@ -607,7 +676,29 @@ export const SpotifyFullPlayerModal: React.FC<SpotifyFullPlayerModalProps> = ({
                 ? `Chapters & Bookmarks (${chapters.length + bookmarks.length})`
                 : 'Synchronized Lyrics'}
             </h2>
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-1.5">
+              {rightPanel === 'queue' && onReorderQueue && queue.length > 2 && (
+                <button
+                  type="button"
+                  onClick={shuffleUpcomingQueue}
+                  title="Shuffle Upcoming Tracks"
+                  className="inline-flex items-center gap-1 rounded-md border border-white/15 bg-white/5 px-2 py-0.5 text-[11px] font-medium text-[#CBD5E1] hover:bg-white/15 hover:text-white"
+                >
+                  <Shuffle size={11} />
+                  Shuffle
+                </button>
+              )}
+              {rightPanel === 'queue' && onReorderQueue && queue.length > 1 && (
+                <button
+                  type="button"
+                  onClick={clearUpcomingQueue}
+                  title="Clear Up Next Queue"
+                  className="inline-flex items-center gap-1 rounded-md border border-white/15 bg-white/5 px-2 py-0.5 text-[11px] font-medium text-[#CBD5E1] hover:border-rose-400/40 hover:text-rose-300"
+                >
+                  <Trash2 size={11} />
+                  Clear
+                </button>
+              )}
               {rightPanel === 'queue' && onPlaySimilar && !isAudiobook && (
                 <button
                   type="button"
@@ -631,6 +722,35 @@ export const SpotifyFullPlayerModal: React.FC<SpotifyFullPlayerModalProps> = ({
               )}
             </div>
           </div>
+
+          {rightPanel === 'queue' && queue.length > 6 && (
+            <div className="border-b border-white/10 px-3 py-2">
+              <div className="relative">
+                <Search
+                  size={12}
+                  className="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 text-[#94A3B8]"
+                />
+                <input
+                  type="text"
+                  value={queueFilter}
+                  onChange={(e) => setQueueFilter(e.target.value)}
+                  placeholder="Filter queue by title or artist..."
+                  aria-label="Filter playback queue"
+                  className="h-7 w-full rounded-lg border border-white/10 bg-black/40 pl-7 pr-7 text-xs text-white placeholder:text-[#64748B] focus:border-[#06B6D4] focus:outline-none"
+                />
+                {queueFilter && (
+                  <button
+                    type="button"
+                    onClick={() => setQueueFilter('')}
+                    aria-label="Clear queue filter"
+                    className="absolute top-1/2 right-2 -translate-y-1/2 text-[#94A3B8] hover:text-white"
+                  >
+                    <X size={11} />
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
 
           <div className="min-h-0 flex-1 overflow-y-auto p-3">
             {rightPanel === 'chapters' ? (
@@ -687,15 +807,34 @@ export const SpotifyFullPlayerModal: React.FC<SpotifyFullPlayerModalProps> = ({
               </div>
             ) : rightPanel === 'queue' ? (
               <div className="space-y-1">
-                {queue.map((qItem, idx) => {
-                  const isCurrent = qItem.id === track.id;
-                  return (
-                    <div
-                      key={`${qItem.id}_${idx}`}
-                      className={`group flex w-full items-center gap-2 rounded-xl px-2.5 py-2 transition-colors ${
-                        isCurrent ? 'bg-white/12 text-white' : 'hover:bg-white/5 text-[#CBD5E1]'
-                      }`}
-                    >
+                {(() => {
+                  const qLower = queue.length > 6 ? queueFilter.trim().toLowerCase() : '';
+                  const indexed = queue
+                    .map((qItem, idx) => ({ qItem, idx }))
+                    .filter(({ qItem }) => {
+                      if (!qLower) return true;
+                      return (
+                        qItem.title.toLowerCase().includes(qLower) ||
+                        (qItem.artist || '').toLowerCase().includes(qLower) ||
+                        (qItem.album || '').toLowerCase().includes(qLower)
+                      );
+                    });
+                  if (indexed.length === 0) {
+                    return (
+                      <p className="py-10 text-center text-xs text-[#94A3B8]">
+                        No queued tracks match "{queueFilter}".
+                      </p>
+                    );
+                  }
+                  return indexed.map(({ qItem, idx }) => {
+                    const isCurrent = qItem.id === track.id;
+                    return (
+                      <div
+                        key={`${qItem.id}_${idx}`}
+                        className={`group flex w-full items-center gap-2 rounded-xl px-2.5 py-2 transition-colors ${
+                          isCurrent ? 'bg-white/12 text-white' : 'hover:bg-white/5 text-[#CBD5E1]'
+                        }`}
+                      >
                       <button
                         type="button"
                         onClick={() => (isCurrent ? onTogglePlay() : onSelectQueueTrack(qItem, queue))}
@@ -766,7 +905,8 @@ export const SpotifyFullPlayerModal: React.FC<SpotifyFullPlayerModalProps> = ({
                       )}
                     </div>
                   );
-                })}
+                });
+                })()}
               </div>
             ) : parsedLyrics.length > 0 ? (
               <div className="space-y-2 p-2">

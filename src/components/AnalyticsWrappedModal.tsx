@@ -1,5 +1,5 @@
-import React, { useEffect, useState } from 'react';
-import { BarChart3, BookOpen, Clock, Film, Music2, Sparkles, X } from 'lucide-react';
+import React, { useCallback, useEffect, useState } from 'react';
+import { BarChart3, BookOpen, Check, Clock, Copy, Film, Music2, RefreshCw, Sparkles, X } from 'lucide-react';
 import { ProfileAnalyticsSummary } from '../types/omnigrid';
 import { fetchProfileAnalytics } from '../services/bridge-pro';
 
@@ -18,15 +18,20 @@ export const AnalyticsWrappedModal: React.FC<AnalyticsWrappedModalProps> = ({
 }) => {
   const [summary, setSummary] = useState<ProfileAnalyticsSummary | null>(null);
   const [loading, setLoading] = useState(false);
+  const [copied, setCopied] = useState(false);
 
-  useEffect(() => {
-    if (!isOpen) return;
+  const loadSummary = useCallback(() => {
     setLoading(true);
     fetchProfileAnalytics(profileId)
       .then((s) => setSummary(s))
       .catch(() => {})
       .finally(() => setLoading(false));
-  }, [isOpen, profileId]);
+  }, [profileId]);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    loadSummary();
+  }, [isOpen, loadSummary]);
 
   if (!isOpen) return null;
 
@@ -50,13 +55,42 @@ export const AnalyticsWrappedModal: React.FC<AnalyticsWrappedModalProps> = ({
               <p className="text-xs text-[#64748B]">Server-tracked watch, audio, and reading stats</p>
             </div>
           </div>
-          <button
-            type="button"
-            onClick={onClose}
-            className="rounded-lg p-1.5 text-[#94A3B8] hover:bg-[#1E293B] hover:text-[#F1F5F9]"
-          >
-            <X size={16} />
-          </button>
+          <div className="flex items-center gap-1.5">
+            {summary && (
+              <button
+                type="button"
+                onClick={() => {
+                  const topGenre = summary.topGenres[0]?.genre || 'N/A';
+                  const topArtist = summary.topArtists[0]?.artist || 'N/A';
+                  const text = `${profileName} — OmniGrid Wrapped\n• Playback Time: ${watchHours}h\n• Finished Videos: ${summary.completedVideosCount}\n• Tracks & Books: ${summary.tracksPlayedCount}\n• Pages & Chapters: ${summary.totalPagesRead}\n• Top Genre: ${topGenre}\n• Top Artist: ${topArtist}`;
+                  navigator.clipboard?.writeText(text).catch(() => {});
+                  setCopied(true);
+                  window.setTimeout(() => setCopied(false), 2000);
+                }}
+                className="inline-flex items-center gap-1 rounded-lg border border-[#1E293B] bg-[#0A0D14] px-2.5 py-1.5 text-xs font-medium text-[#CBD5E1] hover:border-violet-400/50 hover:text-white"
+              >
+                {copied ? <Check size={13} className="text-emerald-400" /> : <Copy size={13} />}
+                {copied ? 'Copied' : 'Copy Recap'}
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={loadSummary}
+              disabled={loading}
+              aria-label="Refresh Stats"
+              className="rounded-lg p-1.5 text-[#94A3B8] hover:bg-[#1E293B] hover:text-[#F1F5F9] disabled:opacity-50"
+            >
+              <RefreshCw size={15} className={loading ? 'animate-spin' : ''} />
+            </button>
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label="Close Activity Summary"
+              className="rounded-lg p-1.5 text-[#94A3B8] hover:bg-[#1E293B] hover:text-[#F1F5F9]"
+            >
+              <X size={16} />
+            </button>
+          </div>
         </div>
 
         {loading || !summary ? (
@@ -100,13 +134,24 @@ export const AnalyticsWrappedModal: React.FC<AnalyticsWrappedModalProps> = ({
                 {summary.topGenres.length === 0 ? (
                   <p className="text-xs text-[#64748B]">Play tagged media to populate top genres.</p>
                 ) : (
-                  <div className="space-y-1.5">
-                    {summary.topGenres.map((g) => (
-                      <div key={g.genre} className="flex items-center justify-between text-xs">
-                        <span className="text-[#CBD5E1]">{g.genre}</span>
-                        <span className="font-mono-data text-[#64748B]">{g.count}</span>
-                      </div>
-                    ))}
+                  <div className="space-y-2">
+                    {summary.topGenres.map((g) => {
+                      const maxG = Math.max(1, summary.topGenres[0]?.count || 1);
+                      return (
+                        <div key={g.genre} className="space-y-1">
+                          <div className="flex items-center justify-between text-xs">
+                            <span className="text-[#CBD5E1]">{g.genre}</span>
+                            <span className="font-mono-data text-[#64748B]">{g.count}</span>
+                          </div>
+                          <div className="h-1 w-full overflow-hidden rounded-full bg-[#1E293B]">
+                            <div
+                              className="h-full rounded-full bg-violet-400"
+                              style={{ width: `${Math.min(100, Math.round((g.count / maxG) * 100))}%` }}
+                            />
+                          </div>
+                        </div>
+                      );
+                    })}
                   </div>
                 )}
               </div>
@@ -118,13 +163,24 @@ export const AnalyticsWrappedModal: React.FC<AnalyticsWrappedModalProps> = ({
                 {summary.topArtists.length === 0 ? (
                   <p className="text-xs text-[#64748B]">Listen to tracks or audiobooks to track favorites.</p>
                 ) : (
-                  <div className="space-y-1.5">
-                    {summary.topArtists.map((a) => (
-                      <div key={a.artist} className="flex items-center justify-between text-xs">
-                        <span className="truncate text-[#CBD5E1]">{a.artist}</span>
-                        <span className="font-mono-data text-[#64748B]">{a.count}</span>
-                      </div>
-                    ))}
+                  <div className="space-y-2">
+                    {summary.topArtists.map((a) => {
+                      const maxA = Math.max(1, summary.topArtists[0]?.count || 1);
+                      return (
+                        <div key={a.artist} className="space-y-1">
+                          <div className="flex items-center justify-between text-xs">
+                            <span className="truncate text-[#CBD5E1]">{a.artist}</span>
+                            <span className="font-mono-data text-[#64748B]">{a.count}</span>
+                          </div>
+                          <div className="h-1 w-full overflow-hidden rounded-full bg-[#1E293B]">
+                            <div
+                              className="h-full rounded-full bg-cyan-400"
+                              style={{ width: `${Math.min(100, Math.round((a.count / maxA) * 100))}%` }}
+                            />
+                          </div>
+                        </div>
+                      );
+                    })}
                   </div>
                 )}
               </div>

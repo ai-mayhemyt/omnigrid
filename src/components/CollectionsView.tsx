@@ -479,7 +479,10 @@ export const CollectionsView: React.FC<CollectionsViewProps> = ({
                 >
                   <button
                     type="button"
-                    onClick={() => setSelectedId(col.id)}
+                    onClick={() => {
+                      setSelectedId(col.id);
+                      setCollectionFilter('');
+                    }}
                     className="min-w-0 flex-1 text-left"
                   >
                     <div className="flex items-center gap-2">
@@ -550,7 +553,18 @@ export const CollectionsView: React.FC<CollectionsViewProps> = ({
                         </div>
                         <button
                           type="button"
-                          onClick={() => onPlayMediaItem(activeCollection.items[0])}
+                          onClick={() => {
+                            const q = collectionFilter.trim().toLowerCase();
+                            const target = q
+                              ? activeCollection.items.find(
+                                  (it) =>
+                                    it.title.toLowerCase().includes(q) ||
+                                    (it.artist || '').toLowerCase().includes(q) ||
+                                    String(it.year || '').includes(q)
+                                ) || activeCollection.items[0]
+                              : activeCollection.items[0];
+                            if (target) onPlayMediaItem(target);
+                          }}
                           className="inline-flex items-center gap-1.5 rounded-lg bg-[#2563EB] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#1D4ED8]"
                         >
                           <Play size={12} fill="currentColor" />

@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from 'react';
-import { Dices, Play, Sparkles, X } from 'lucide-react';
+import { Dices, Play, Search, Sparkles, X } from 'lucide-react';
 import { MediaItem, PlaybackProgress } from '../types/omnigrid';
 import { MediaArtwork } from './MediaArtwork';
 
@@ -20,6 +20,8 @@ export const WatchRouletteModal: React.FC<WatchRouletteModalProps> = ({
 }) => {
   const [kindFilter, setKindFilter] = useState<'all' | 'movie' | 'tv' | 'anime'>('all');
   const [genreFilter, setGenreFilter] = useState('all');
+  const [decadeFilter, setDecadeFilter] = useState<'all' | '2020s' | '2010s' | '2000s' | 'classic'>('all');
+  const [keyword, setKeyword] = useState('');
   const [unwatchedOnly, setUnwatchedOnly] = useState(true);
   const [maxMinutes, setMaxMinutes] = useState<number>(0);
   const [picked, setPicked] = useState<MediaItem | null>(null);
@@ -44,6 +46,19 @@ export const WatchRouletteModal: React.FC<WatchRouletteModalProps> = ({
       if (kindFilter === 'tv' && !isTv) return false;
       if (kindFilter === 'anime' && !isAnime) return false;
       if (genreFilter !== 'all' && !(i.genres || []).includes(genreFilter)) return false;
+      if (decadeFilter !== 'all') {
+        const y = Number(i.year || 0);
+        if (!y) return false;
+        if (decadeFilter === '2020s' && y < 2020) return false;
+        if (decadeFilter === '2010s' && (y < 2010 || y > 2019)) return false;
+        if (decadeFilter === '2000s' && (y < 2000 || y > 2009)) return false;
+        if (decadeFilter === 'classic' && y >= 2000) return false;
+      }
+      if (keyword.trim()) {
+        const q = keyword.trim().toLowerCase();
+        const hay = `${i.title} ${i.description || ''} ${(i.cast || []).join(' ')}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
       if (unwatchedOnly) {
         const prog = progressMap[i.id];
         if (prog && prog.durationSec > 0 && prog.positionSec / prog.durationSec >= 0.85) {
@@ -53,7 +68,7 @@ export const WatchRouletteModal: React.FC<WatchRouletteModalProps> = ({
       if (maxMinutes > 0 && i.runtimeMin && i.runtimeMin > maxMinutes) return false;
       return true;
     });
-  }, [items, kindFilter, genreFilter, unwatchedOnly, maxMinutes, progressMap]);
+  }, [items, kindFilter, genreFilter, decadeFilter, keyword, unwatchedOnly, maxMinutes, progressMap]);
 
   if (!isOpen) return null;
 
@@ -129,7 +144,29 @@ export const WatchRouletteModal: React.FC<WatchRouletteModalProps> = ({
               <option value={100}>Under 100 min</option>
               <option value={130}>Under 130 min</option>
             </select>
-            <label className="flex items-center gap-2 rounded-lg border border-[#1E293B] bg-[#111622] px-3 text-xs text-[#CBD5E1]">
+            <select
+              value={decadeFilter}
+              onChange={(e) => setDecadeFilter(e.target.value as typeof decadeFilter)}
+              className="h-9 rounded-lg border border-[#1E293B] bg-[#111622] px-2.5 text-white"
+            >
+              <option value="all">Any Release Era</option>
+              <option value="2020s">2020s (New)</option>
+              <option value="2010s">2010s</option>
+              <option value="2000s">2000s</option>
+              <option value="classic">Classic (&lt;2000)</option>
+            </select>
+            <div className="relative">
+              <Search size={12} className="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 text-[#64748B]" />
+              <input
+                type="text"
+                value={keyword}
+                onChange={(e) => setKeyword(e.target.value)}
+                placeholder="Actor or keyword..."
+                aria-label="Filter roulette by keyword"
+                className="h-9 w-full rounded-lg border border-[#1E293B] bg-[#111622] pl-7 pr-2.5 text-xs text-white placeholder:text-[#64748B]"
+              />
+            </div>
+            <label className="col-span-2 flex items-center gap-2 rounded-lg border border-[#1E293B] bg-[#111622] px-3 py-2 text-xs text-[#CBD5E1]">
               <input
                 type="checkbox"
                 checked={unwatchedOnly}

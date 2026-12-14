@@ -6,8 +6,9 @@ import {
   EpubChapter,
   MediaItem,
   MediaKind,
+  MusicReleaseType,
 } from '../types/omnigrid';
-import { stripExtension } from './format';
+import { extractReleaseMetadataFromTags, stripExtension } from './format';
 
 const CINEMA_EXTS = new Set(['mp4', 'mkv', 'webm', 'mov', 'm4v']);
 const MUSIC_EXTS = new Set(['mp3', 'flac', 'm4a', 'opus', 'ogg', 'wav', 'aac']);
@@ -60,7 +61,14 @@ export async function ingestLocalFiles(fileList: FileList | File[]): Promise<Med
     let album = kind === 'music' ? folderTitle || 'Local Files' : undefined;
     let albumSort: string | undefined;
     let trackNumber: number | undefined;
+    let trackTotal: number | undefined;
     let discNumber: number | undefined;
+    let discTotal: number | undefined;
+    let releaseType: MusicReleaseType | undefined;
+    let releaseTypesRaw: string[] | undefined;
+    let releaseStatus: string | undefined;
+    let isCompilation: boolean | undefined;
+    let releaseTypeSource: 'tag' | 'inferred' | undefined;
     let durationSec: number | undefined;
     let runtimeMin: number | undefined;
     let year: string | number | undefined;
@@ -79,8 +87,14 @@ export async function ingestLocalFiles(fileList: FileList | File[]): Promise<Med
         if (typeof meta.common.trackNumber === 'number' && meta.common.trackNumber > 0) {
           trackNumber = meta.common.trackNumber;
         }
+        if (typeof meta.common.trackTotal === 'number' && meta.common.trackTotal > 0) {
+          trackTotal = meta.common.trackTotal;
+        }
         if (typeof meta.common.discNumber === 'number' && meta.common.discNumber > 0) {
           discNumber = meta.common.discNumber;
+        }
+        if (typeof meta.common.discTotal === 'number' && meta.common.discTotal > 0) {
+          discTotal = meta.common.discTotal;
         }
         if (meta.common.year) {
           year = meta.common.year;
@@ -91,6 +105,18 @@ export async function ingestLocalFiles(fileList: FileList | File[]): Promise<Med
           if (yrMatch) year = Number(yrMatch[1]);
         }
         if (meta.common.genres?.length) genres = meta.common.genres;
+        const releaseMeta = extractReleaseMetadataFromTags(meta, {
+          album,
+          albumArtist,
+          relativePath,
+          trackNumber,
+          trackTotal,
+        });
+        releaseType = releaseMeta.releaseType;
+        releaseTypesRaw = releaseMeta.releaseTypesRaw;
+        releaseStatus = releaseMeta.releaseStatus;
+        isCompilation = releaseMeta.isCompilation;
+        releaseTypeSource = releaseMeta.releaseTypeSource;
         if (typeof meta.format.duration === 'number' && meta.format.duration > 0) {
           durationSec = Math.round(meta.format.duration);
           runtimeMin = Math.max(1, Math.round(meta.format.duration / 60));
@@ -133,7 +159,14 @@ export async function ingestLocalFiles(fileList: FileList | File[]): Promise<Med
       album,
       albumSort,
       trackNumber,
+      trackTotal,
       discNumber,
+      discTotal,
+      releaseType,
+      releaseTypesRaw,
+      releaseStatus,
+      isCompilation,
+      releaseTypeSource,
       durationSec,
       runtimeMin,
       year,

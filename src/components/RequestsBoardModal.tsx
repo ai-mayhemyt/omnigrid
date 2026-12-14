@@ -1,5 +1,5 @@
-import React, { useEffect, useState } from 'react';
-import { Check, Download, MessageSquarePlus, Trash2, X } from 'lucide-react';
+import React, { useEffect, useMemo, useState } from 'react';
+import { Check, Download, MessageSquarePlus, Search, Trash2, X } from 'lucide-react';
 import { HouseholdRequestItem } from '../types/omnigrid';
 import {
   createHouseholdRequest,
@@ -25,10 +25,34 @@ export const RequestsBoardModal: React.FC<RequestsBoardModalProps> = ({
   const [title, setTitle] = useState('');
   const [mediaType, setMediaType] = useState<HouseholdRequestItem['mediaType']>('movie');
   const [note, setNote] = useState('');
+  const [statusFilter, setStatusFilter] = useState<'all' | 'pending' | 'grabbed' | 'available'>('all');
+  const [searchQuery, setSearchQuery] = useState('');
 
   useEffect(() => {
     if (isOpen) fetchHouseholdRequests().then(setRequests);
   }, [isOpen]);
+
+  const counts = useMemo(() => {
+    return {
+      all: requests.length,
+      pending: requests.filter((r) => r.status === 'pending').length,
+      grabbed: requests.filter((r) => r.status === 'grabbed').length,
+      available: requests.filter((r) => r.status === 'available').length,
+    };
+  }, [requests]);
+
+  const filteredRequests = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return requests.filter((r) => {
+      if (statusFilter !== 'all' && r.status !== statusFilter) return false;
+      if (!q) return true;
+      return (
+        r.title.toLowerCase().includes(q) ||
+        (r.note || '').toLowerCase().includes(q) ||
+        r.requestedBy.toLowerCase().includes(q)
+      );
+    });
+  }, [requests, statusFilter, searchQuery]);
 
   if (!isOpen) return null;
 
@@ -107,13 +131,70 @@ export const RequestsBoardModal: React.FC<RequestsBoardModalProps> = ({
           </div>
         </form>
 
+        {requests.length > 0 && (
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#1E293B] bg-[#0B0F18] px-5 py-2.5">
+            <div className="flex flex-wrap items-center gap-1.5">
+              {(['all', 'pending', 'grabbed', 'available'] as const).map((st) => (
+                <button
+                  key={st}
+                  type="button"
+                  onClick={() => setStatusFilter(st)}
+                  className={`rounded-lg px-2.5 py-1 text-[11px] font-semibold capitalize transition-colors ${
+                    statusFilter === st
+                      ? 'bg-[#2563EB] text-white'
+                      : 'bg-[#111622] text-[#94A3B8] hover:text-white'
+                  }`}
+                >
+                  {st} ({counts[st]})
+                </button>
+              ))}
+            </div>
+            <div className="flex items-center gap-2">
+              <div className="relative">
+                <Search
+                  size={12}
+                  className="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 text-[#64748B]"
+                />
+                <input
+                  type="text"
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  placeholder="Filter requests..."
+                  aria-label="Filter household requests"
+                  className="h-7 w-40 rounded-lg border border-[#1E293B] bg-[#111622] pl-7 pr-2 text-xs text-white placeholder:text-[#64748B]"
+                />
+              </div>
+              {counts.available > 0 && (
+                <button
+                  type="button"
+                  onClick={async () => {
+                    const done = requests.filter((r) => r.status === 'available');
+                    let latest = requests;
+                    for (const item of done) {
+                      latest = await deleteHouseholdRequest(item.id);
+                    }
+                    setRequests(latest);
+                  }}
+                  className="rounded-lg border border-[#1E293B] bg-[#111622] px-2.5 py-1 text-[11px] font-medium text-[#94A3B8] hover:border-rose-400/40 hover:text-rose-300"
+                >
+                  Clear Available
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+
         <div className="flex-1 overflow-y-auto p-5 space-y-2.5">
           {requests.length === 0 ? (
             <p className="py-10 text-center text-xs text-[#64748B]">
               No household requests yet. Add one above!
             </p>
+          ) : filteredRequests.length === 0 ? (
+            <p className="py-10 text-center text-xs text-[#64748B]">
+              No requests match this filter.
+            </p>
           ) : (
-            requests.map((r) => (
+            filteredRequests.map((r) => (
               <div
                 key={r.id}
                 className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#1E293B] bg-[#111622] px-4 py-3"

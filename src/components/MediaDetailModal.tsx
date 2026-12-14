@@ -109,6 +109,7 @@ export const MediaDetailModal: React.FC<MediaDetailModalProps> = ({
   const [copiedShareToken, setCopiedShareToken] = useState<string | null>(null);
   const [watchlistAdded, setWatchlistAdded] = useState(false);
   const [showTrailer, setShowTrailer] = useState(false);
+  const [copiedStreamUrl, setCopiedStreamUrl] = useState(false);
 
   useEffect(() => {
     setLogoFailed(false);
@@ -501,14 +502,36 @@ export const MediaDetailModal: React.FC<MediaDetailModalProps> = ({
               )}
 
               {(item.downloadUrl || (!item.isLocal && item.streamUrl)) && (
-                <a
-                  href={item.downloadUrl || item.streamUrl}
-                  download={item.filename}
-                  className="inline-flex h-11 items-center gap-1.5 rounded-lg border border-white/15 bg-black/45 px-4 text-xs font-medium text-[#F1F5F9] backdrop-blur-md hover:bg-white/10 whitespace-nowrap shrink-0"
-                >
-                  <Download size={14} />
-                  Download
-                </a>
+                <>
+                  <a
+                    href={item.downloadUrl || item.streamUrl}
+                    download={item.filename}
+                    className="inline-flex h-11 items-center gap-1.5 rounded-lg border border-white/15 bg-black/45 px-4 text-xs font-medium text-[#F1F5F9] backdrop-blur-md hover:bg-white/10 whitespace-nowrap shrink-0"
+                  >
+                    <Download size={14} />
+                    Download
+                  </a>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const targetUrl = item.streamUrl.startsWith('http')
+                        ? item.streamUrl
+                        : `${window.location.origin}${item.streamUrl}`;
+                      navigator.clipboard?.writeText(targetUrl).catch(() => {});
+                      setCopiedStreamUrl(true);
+                      window.setTimeout(() => setCopiedStreamUrl(false), 2000);
+                    }}
+                    title="Copy direct stream URL for VLC / Infuse / MPV"
+                    className={`inline-flex h-11 items-center gap-1.5 rounded-lg border px-4 text-xs font-medium backdrop-blur-md whitespace-nowrap shrink-0 ${
+                      copiedStreamUrl
+                        ? 'border-emerald-400/50 bg-emerald-500/20 text-emerald-200'
+                        : 'border-white/15 bg-black/45 text-[#F1F5F9] hover:bg-white/10'
+                    }`}
+                  >
+                    {copiedStreamUrl ? <Check size={14} /> : <Copy size={14} />}
+                    {copiedStreamUrl ? 'Copied URL' : 'Copy Stream'}
+                  </button>
+                </>
               )}
 
               {onToggleOffline && !item.isLocal && (

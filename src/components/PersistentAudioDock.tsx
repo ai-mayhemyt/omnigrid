@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useState } from 'react';
 import {
   Disc3,
   FileText,
@@ -88,10 +88,14 @@ export const PersistentAudioDock: React.FC<PersistentAudioDockProps> = ({
   onOpenArtist,
   onClose,
 }) => {
+  const [showRemaining, setShowRemaining] = useState(false);
+
   if (!session) return null;
 
   const isRadio = session.mode === 'radio';
   const isAudiobook = session.mode === 'audiobook';
+  const progressPct =
+    !isRadio && duration > 0 ? Math.min(100, Math.max(0, (currentTime / duration) * 100)) : 0;
 
   const title = isRadio
     ? nowPlaying?.trackTitle || nowPlaying?.streamTitle || session.station?.name || 'Live Radio'
@@ -112,6 +116,14 @@ export const PersistentAudioDock: React.FC<PersistentAudioDockProps> = ({
 
   return (
     <div className="fixed right-0 bottom-16 left-0 z-40 border-t border-[#1E293B] bg-[#07090F]/95 px-4 py-2.5 backdrop-blur-md lg:bottom-0 lg:left-64">
+      {!isRadio && duration > 0 && (
+        <div className="pointer-events-none absolute top-0 right-0 left-0 h-0.5 bg-[#1E293B]/70">
+          <div
+            className="h-full transition-[width] duration-300"
+            style={{ width: `${progressPct}%`, backgroundColor: accentColor }}
+          />
+        </div>
+      )}
       <div className="mx-auto flex max-w-7xl items-center justify-between gap-4">
         {/* Left: Artwork + Title (Clicking opens Full Player for music/audiobooks, or Radio stage) */}
         <button
@@ -250,9 +262,16 @@ export const PersistentAudioDock: React.FC<PersistentAudioDockProps> = ({
                 className="h-1 flex-1 accent-[#06B6D4]"
                 style={{ accentColor }}
               />
-              <span className="font-mono-data w-10 text-[11px] text-[#94A3B8]">
-                {formatDuration(duration)}
-              </span>
+              <button
+                type="button"
+                onClick={() => setShowRemaining((v) => !v)}
+                title={showRemaining ? 'Showing time remaining (click for total)' : 'Showing total length (click for remaining)'}
+                className="font-mono-data w-11 text-left text-[11px] text-[#94A3B8] hover:text-white"
+              >
+                {showRemaining && duration > 0
+                  ? `-${formatDuration(Math.max(0, duration - currentTime))}`
+                  : formatDuration(duration)}
+              </button>
             </div>
           )}
         </div>
