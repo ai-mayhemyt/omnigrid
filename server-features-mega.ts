@@ -2494,7 +2494,8 @@ export function registerOmniGridMegaRoutes(ctx: FeatureRoutesContext) {
   const runShellCommand = (
     cmd: string,
     args: string[],
-    timeoutMs = 180_000
+    timeoutMs = 180_000,
+    customEnv?: NodeJS.ProcessEnv
   ): Promise<{ ok: boolean; code: number | null; output: string }> =>
     new Promise((resolve) => {
       let stdout = '';
@@ -2502,7 +2503,7 @@ export function registerOmniGridMegaRoutes(ctx: FeatureRoutesContext) {
       let settled = false;
       const child = spawn(cmd, args, {
         cwd: process.cwd(),
-        env: process.env,
+        env: customEnv || process.env,
         windowsHide: true,
       });
       const timer = setTimeout(() => {
@@ -2635,15 +2636,23 @@ export function registerOmniGridMegaRoutes(ctx: FeatureRoutesContext) {
     }
 
     const npmCmd = process.platform === 'win32' ? 'npm.cmd' : 'npm';
+    // When running under systemd/production (NODE_ENV=production), npm install prunes devDependencies
+    // like vite-plugin-pwa and breaks `vite build` with ERR_MODULE_NOT_FOUND. Strip NODE_ENV for install/build.
+    const buildEnv: NodeJS.ProcessEnv = { ...process.env };
+    delete buildEnv.NODE_ENV;
+    delete buildEnv.npm_config_production;
+    delete buildEnv.NPM_CONFIG_PRODUCTION;
+
     const installRes = await runShellCommand(
       npmCmd,
-      ['install', '--no-audit', '--no-fund'],
-      240_000
+      ['install', '--include=dev', '--no-audit', '--no-fund'],
+      240_000,
+      buildEnv
     );
     steps.push({
       label: 'Install dependencies',
       ok: installRes.ok,
-      detail: installRes.ok ? 'Dependencies synced' : installRes.output.slice(-300),
+      detail: installRes.ok ? 'Dependencies synced' : installRes.output.slice(0, 600),
     });
     if (!installRes.ok) {
       res.json({
@@ -2656,11 +2665,15 @@ export function registerOmniGridMegaRoutes(ctx: FeatureRoutesContext) {
       return;
     }
 
-    const buildRes = await runShellCommand(npmCmd, ['run', 'build'], 240_000);
+    const buildRes = await runShellCommand(npmCmd, ['run', 'build'], 240_000, buildEnv);
     steps.push({
       label: 'Rebuild OmniGrid production bundle',
       ok: buildRes.ok,
-      detail: buildRes.ok ? 'Production build succeeded' : buildRes.output.slice(-300),
+      detail: buildRes.ok
+        ? 'Production build succeeded'
+        : buildRes.output.length > 700
+          ? `${buildRes.output.slice(0, 420)}\n...\n${buildRes.output.slice(-260)}`
+          : buildRes.output,
     });
 
     const revRes = await runShellCommand('git', ['rev-parse', '--short', 'HEAD'], 10_000);
