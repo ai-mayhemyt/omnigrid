@@ -13,7 +13,7 @@ import {
 } from 'lucide-react';
 import { ArtistProfileSummary, MediaItem } from '../types/omnigrid';
 import { fetchArtistProfile } from '../services/bridge-mega';
-import { formatDuration } from '../utils/format';
+import { formatDuration, groupMusicByAlbum } from '../utils/format';
 import { MediaArtwork } from './MediaArtwork';
 
 interface ArtistPageModalProps {
@@ -26,6 +26,16 @@ interface ArtistPageModalProps {
   onOpenArtist: (artistName: string) => void;
 }
 
+function splitArtistCollabTokens(raw?: string): string[] {
+  if (!raw) return [];
+  return raw
+    .toLowerCase()
+    .replace(/\((?:feat|ft|with)\.?\s+[^)]+\)/gi, '')
+    .split(/\s*(?:[,;&/]|\band\b|\bfeat\.?\b|\bft\.?\b|\bx\b)\s*/i)
+    .map((p) => p.trim())
+    .filter(Boolean);
+}
+
 export const ArtistPageModal: React.FC<ArtistPageModalProps> = ({
   artistName,
   allItems,
@@ -35,24 +45,23 @@ export const ArtistPageModal: React.FC<ArtistPageModalProps> = ({
   onOpenAlbum,
   onOpenArtist,
 }) => {
-  const [profile, setProfile] = useState<ArtistProfileSummary | null>(null);
+  const [serverProfile, setServerProfile] = useState<ArtistProfileSummary | null>(null);
   const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     if (!artistName) {
-      setProfile(null);
+      setServerProfile(null);
       return;
     }
     let cancelled = false;
+    setServerProfile(null);
     setLoading(true);
-    setError(null);
     fetchArtistProfile(artistName)
       .then((res) => {
-        if (!cancelled) setProfile(res);
+        if (!cancelled) setServerProfile(res);
       })
-      .catch((err) => {
-        if (!cancelled) setError(err instanceof Error ? err.message : 'Unable to load artist');
+      .catch(() => {
+        // Client-side localProfile remains active even if server lookup fails/is offline
       })
       .finally(() => {
         if (!cancelled) setLoading(false);
@@ -63,6 +72,142 @@ export const ArtistPageModal: React.FC<ArtistPageModalProps> = ({
   }, [artistName]);
 
   const itemMap = useMemo(() => new Map(allItems.map((i) => [i.id, i])), [allItems]);
+
+  const localProfile = useMemo<ArtistProfileSummary | null>(() => {
+    if (!artistName) return null;
+    const lower = artistName.trim().toLowerCase();
+    const mainTracks: MediaItem[] = [];
+    const appearsOn: MediaItem[] = [];
+    const relatedVideos: MediaItem[] = [];
+    const artistGenres = new Set<string>();
+    const otherArtistCounts = new Map<
+      string,
+      { name: string; genres: string[]; artworkUrl?: string; count: number }
+    >();
+    let totalDurationSec = 0;
+
+    for (const item of allItems) {
+      const isMusic = item.kind === 'music' || item.kind === 'audiobook';
+      const isVideo = item.kind === 'cinema';
+      const entryArtist = (item.artist || '').trim();
+      const entryAlbumArtist = (item.albumArtist || '').trim();
+      const entryArtistLower = entryArtist.toLowerCase();
+      const entryAlbumArtistLower = entryAlbumArtist.toLowerCase();
+
+      if (isMusic) {
+        const matchesMain =
+          entryArtistLower === lower ||
+          entryAlbumArtistLower === lower ||
+          splitArtistCollabTokens(entryArtist).some((p) => p === lower) ||
+          splitArtistCollabTokens(entryAlbumArtist).some((p) => p === lower);
+
+        if (matchesMain) {
+          mainTracks.push(item);
+          totalDurationSec += Number(item.durationSec || (item.runtimeMin || 0) * 60);
+          (item.genres || []).forEach((g) => artistGenres.add(g));
+        } else if (
+          item.title.toLowerCase().includes(`feat. ${lower}`) ||
+          item.title.toLowerCase().includes(`ft. ${lower}`) ||
+          entryArtistLower.includes(lower)
+        ) {
+          appearsOn.push(item);
+        } else if (entryArtist && entryArtistLower !== 'unknown artist') {
+          const curOther = otherArtistCounts.get(entryArtistLower) || {
+            name: entryArtist,
+            genres: item.genres || [],
+            artworkUrl: item.artworkUrl,
+            count: 0,
+          };
+          curOther.count += 1;
+          if (!curOther.artworkUrl && item.artworkUrl) curOther.artworkUrl = item.artworkUrl;
+          otherArtistCounts.set(entryArtistLower, curOther);
+        }
+      } else if (isVideo) {
+        if (
+          item.title.toLowerCase().includes(lower) ||
+          entryArtistLower.includes(lower) ||
+          (item.description || '').toLowerCase().includes(lower)
+        ) {
+          relatedVideos.push(item);
+        }
+      }
+    }
+
+    const groupedAlbums = groupMusicByAlbum(mainTracks)
+      .sort((a, b) => {
+        const ya = Number(a.year) || 0;
+        const yb = Number(b.year) || 0;
+        if (ya !== yb) return yb - ya;
+        return a.album.localeCompare(b.album, undefined, { numeric: true, sensitivity: 'base' });
+      })
+      .map((g) => ({
+        album: g.album,
+        year: g.year !== undefined ? String(g.year) : undefined,
+        artworkUrl: g.artworkUrl,
+        trackIds: g.tracks.map((t) => t.id),
+      }));
+
+    const similarArtists = Array.from(otherArtistCounts.values())
+      .map((oa) => {
+        const overlap = oa.genres.filter((g) => artistGenres.has(g)).length;
+        return { ...oa, score: overlap * 10 + oa.count };
+      })
+      .sort((a, b) => b.score - a.score)
+      .slice(0, 6)
+      .map((a) => ({ name: a.name, artworkUrl: a.artworkUrl, trackCount: a.count }));
+
+    const fallbackArt =
+      groupedAlbums.find((a) => Boolean(a.artworkUrl))?.artworkUrl ||
+      mainTracks.find((t) => Boolean(t.artworkUrl))?.artworkUrl;
+
+    return {
+      artistName,
+      bio: `${artistName} · ${mainTracks.length} track(s) across ${groupedAlbums.length} release(s) in your library.`,
+      imageUrl: fallbackArt,
+      genres: Array.from(artistGenres).slice(0, 8),
+      totalTracks: mainTracks.length,
+      totalAlbums: groupedAlbums.length,
+      totalDurationSec,
+      playCount: 0,
+      albums: groupedAlbums,
+      topTrackIds: mainTracks.slice(0, 10).map((t) => t.id),
+      appearsOnIds: appearsOn.slice(0, 12).map((t) => t.id),
+      relatedVideoIds: relatedVideos.slice(0, 12).map((v) => v.id),
+      similarArtists,
+    };
+  }, [artistName, allItems]);
+
+  const profile = useMemo<ArtistProfileSummary | null>(() => {
+    if (!localProfile && !serverProfile) return null;
+    if (!serverProfile) return localProfile;
+    if (!localProfile) return serverProfile;
+    const useServerCatalog =
+      serverProfile.totalTracks > localProfile.totalTracks ||
+      (localProfile.totalTracks === 0 && serverProfile.totalTracks > 0);
+    return {
+      artistName: serverProfile.artistName || localProfile.artistName,
+      bio: serverProfile.bio || localProfile.bio,
+      imageUrl: serverProfile.imageUrl || localProfile.imageUrl,
+      genres: serverProfile.genres?.length ? serverProfile.genres : localProfile.genres,
+      totalTracks: useServerCatalog ? serverProfile.totalTracks : localProfile.totalTracks,
+      totalAlbums: localProfile.albums.length > 0 ? localProfile.albums.length : serverProfile.totalAlbums,
+      totalDurationSec:
+        localProfile.totalDurationSec > 0 ? localProfile.totalDurationSec : serverProfile.totalDurationSec,
+      playCount: serverProfile.playCount || localProfile.playCount,
+      albums: localProfile.albums.length > 0 ? localProfile.albums : serverProfile.albums,
+      topTrackIds: localProfile.topTrackIds.length > 0 ? localProfile.topTrackIds : serverProfile.topTrackIds,
+      appearsOnIds:
+        localProfile.appearsOnIds.length > 0 ? localProfile.appearsOnIds : serverProfile.appearsOnIds,
+      relatedVideoIds:
+        localProfile.relatedVideoIds.length > 0
+          ? localProfile.relatedVideoIds
+          : serverProfile.relatedVideoIds,
+      similarArtists:
+        localProfile.similarArtists.length > 0
+          ? localProfile.similarArtists
+          : serverProfile.similarArtists,
+    };
+  }, [localProfile, serverProfile]);
 
   const topTracks = useMemo(
     () =>
@@ -143,7 +288,7 @@ export const ArtistPageModal: React.FC<ArtistPageModalProps> = ({
                 </h2>
                 {profile && (
                   <p className="mt-1 text-xs text-[#94A3B8]">
-                    {profile.totalTracks} tracks · {profile.totalAlbums} albums ·{' '}
+                    {profile.totalTracks} tracks · {profile.totalAlbums} releases ·{' '}
                     {formatDuration(profile.totalDurationSec)} · {profile.playCount} plays
                   </p>
                 )}
@@ -195,19 +340,18 @@ export const ArtistPageModal: React.FC<ArtistPageModalProps> = ({
 
         {/* Scrollable Content */}
         <div className="flex-1 overflow-y-auto p-6 space-y-6">
-          {loading ? (
-            <div className="flex items-center justify-center py-16 text-sm text-[#94A3B8]">
-              <Loader2 size={18} className="mr-2 animate-spin text-[#06B6D4]" /> Loading artist discography & bio...
-            </div>
-          ) : error ? (
-            <div className="rounded-xl border border-red-500/30 bg-red-500/10 p-4 text-xs text-red-200">
-              {error}
-            </div>
-          ) : profile ? (
+          {profile ? (
             <>
               {/* Bio */}
               <div className="rounded-xl border border-[#1E293B] bg-[#111622] p-4">
-                <p className="text-xs leading-relaxed text-[#CBD5E1]">{profile.bio}</p>
+                <div className="flex items-start justify-between gap-3">
+                  <p className="text-xs leading-relaxed text-[#CBD5E1]">{profile.bio}</p>
+                  {loading && (
+                    <span className="inline-flex shrink-0 items-center gap-1.5 text-[11px] text-[#94A3B8]">
+                      <Loader2 size={12} className="animate-spin text-[#06B6D4]" /> Updating bio
+                    </span>
+                  )}
+                </div>
               </div>
 
               {/* Top Tracks */}

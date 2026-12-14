@@ -32,9 +32,12 @@ import {
   YouTubeChannel,
 } from '../types/omnigrid';
 import {
+  AlbumGroup,
   formatBytes,
   formatDuration,
   getCleanMediaTitle,
+  getReleaseTypeLabel,
+  groupMusicByAlbum,
   groupTvShowsBySeries,
   groupYouTubeFolderByChannel,
   parseTvEpisodeInfo,
@@ -63,6 +66,7 @@ interface HomeHubProps {
   onNavigate: (pillar: PillarId) => void;
   onPlayCinema: (item: MediaItem) => void;
   onPlayMusic: (item: MediaItem) => void;
+  onOpenMusicAlbum?: (album: string, artist: string) => void;
   onPlayAudiobook: (item: MediaItem) => void;
   onPlayRadio: (station: RadioStation) => void;
   onPlayLiveTv: (channel: LiveTvChannel) => void;
@@ -71,7 +75,7 @@ interface HomeHubProps {
   onOpenLocalFiles: () => void;
 }
 
-export const HomeHub: React.FC<HomeHubProps> = ({
+export const HomeHub: React.FC<HomeHubProps> = React.memo(({
   connectedServer,
   hasServerMedia,
   cinemaItems,
@@ -90,6 +94,7 @@ export const HomeHub: React.FC<HomeHubProps> = ({
   onNavigate,
   onPlayCinema,
   onPlayMusic,
+  onOpenMusicAlbum,
   onPlayAudiobook,
   onPlayRadio,
   onPlayLiveTv,
@@ -120,54 +125,83 @@ export const HomeHub: React.FC<HomeHubProps> = ({
     [shortsItems]
   );
 
-  // Recently Added across ALL server/local media libraries EXCEPT Live TV
-  const recentlyAddedEntries = useMemo(() => {
-    const tagged = new Map<
-      string,
-      { item: MediaItem; categoryLabel: string; accent: string }
-    >();
+  const musicAlbums = useMemo(() => groupMusicByAlbum(musicItems), [musicItems]);
+  const recentMusicAlbums = useMemo(
+    () =>
+      musicAlbums
+        .map((albumGroup) => {
+          let latestMs = 0;
+          for (const t of albumGroup.tracks) {
+            const ms = Date.parse(t.modifiedAt) || 0;
+            if (ms > latestMs) latestMs = ms;
+          }
+          return { albumGroup, latestMs };
+        })
+        .sort((a, b) => b.latestMs - a.latestMs),
+    [musicAlbums]
+  );
 
-    movies.forEach((item) =>
-      tagged.set(item.id, { item, categoryLabel: 'Movie', accent: '#2563EB' })
-    );
-    tvShows.forEach((item) =>
-      tagged.set(item.id, { item, categoryLabel: 'TV Show', accent: '#3B82F6' })
-    );
-    youtubeVideos.forEach((item) =>
-      tagged.set(item.id, { item, categoryLabel: 'YouTube', accent: '#EF4444' })
-    );
-    musicItems.forEach((item) =>
-      tagged.set(item.id, { item, categoryLabel: 'Music', accent: '#06B6D4' })
-    );
-    comics.forEach((item) =>
-      tagged.set(item.id, { item, categoryLabel: 'Comic', accent: '#A855F7' })
-    );
-    ebooks.forEach((item) =>
-      tagged.set(item.id, { item, categoryLabel: 'Book', accent: '#8B5CF6' })
-    );
-    audiobookItems.forEach((item) =>
-      tagged.set(item.id, { item, categoryLabel: 'Audiobook', accent: '#F59E0B' })
-    );
+  type RecentHomeEntry =
+    | {
+        kind: 'media';
+        key: string;
+        item: MediaItem;
+        modifiedAtMs: number;
+        categoryLabel: string;
+        accent: string;
+      }
+    | {
+        kind: 'album';
+        key: string;
+        albumGroup: AlbumGroup;
+        modifiedAtMs: number;
+        categoryLabel: string;
+        accent: string;
+      };
+
+  // Recently Added across ALL server/local media libraries EXCEPT Live TV (Music grouped by album/release)
+  const recentlyAddedEntries = useMemo<RecentHomeEntry[]>(() => {
+    const entries = new Map<string, RecentHomeEntry>();
+    const addMedia = (item: MediaItem, categoryLabel: string, accent: string) => {
+      if (entries.has(item.id)) return;
+      entries.set(item.id, {
+        kind: 'media',
+        key: item.id,
+        item,
+        modifiedAtMs: Date.parse(item.modifiedAt) || 0,
+        categoryLabel,
+        accent,
+      });
+    };
+
+    movies.forEach((item) => addMedia(item, 'Movie', '#2563EB'));
+    tvShows.forEach((item) => addMedia(item, 'TV Show', '#3B82F6'));
+    youtubeVideos.forEach((item) => addMedia(item, 'YouTube', '#EF4444'));
+    recentMusicAlbums.forEach(({ albumGroup, latestMs }) => {
+      const albKey = `album::${albumGroup.album.toLowerCase()}::${albumGroup.artist.toLowerCase()}`;
+      entries.set(albKey, {
+        kind: 'album',
+        key: albKey,
+        albumGroup,
+        modifiedAtMs: latestMs,
+        categoryLabel: getReleaseTypeLabel(albumGroup.releaseType),
+        accent: '#06B6D4',
+      });
+    });
+    comics.forEach((item) => addMedia(item, 'Comic', '#A855F7'));
+    ebooks.forEach((item) => addMedia(item, 'Book', '#8B5CF6'));
+    audiobookItems.forEach((item) => addMedia(item, 'Audiobook', '#F59E0B'));
     customLibraries.forEach(({ config, items, visible }) => {
       if (!visible) return;
       items.slice(0, 12).forEach((item) => {
-        if (!tagged.has(item.id)) {
-          tagged.set(item.id, {
-            item,
-            categoryLabel: config.name,
-            accent: config.accentColor || '#10B981',
-          });
-        }
+        addMedia(item, config.name, config.accentColor || '#10B981');
       });
     });
 
-    return Array.from(tagged.values())
-      .sort(
-        (a, b) =>
-          (Date.parse(b.item.modifiedAt) || 0) - (Date.parse(a.item.modifiedAt) || 0)
-      )
+    return Array.from(entries.values())
+      .sort((a, b) => b.modifiedAtMs - a.modifiedAtMs)
       .slice(0, 18);
-  }, [movies, tvShows, youtubeVideos, musicItems, comics, ebooks, audiobookItems, customLibraries]);
+  }, [movies, tvShows, youtubeVideos, recentMusicAlbums, comics, ebooks, audiobookItems, customLibraries]);
 
   const spotlightCandidates = useMemo(() => {
     const list: Array<
@@ -200,29 +234,46 @@ export const HomeHub: React.FC<HomeHubProps> = ({
     setHeroLogoFailed(false);
   }, [currentSpotlight?.item.id]);
 
-  // Suggested For You across Movies, TV Shows, Music & Books (diverse rated / artwork-rich picks)
+  // Suggested For You across Movies, TV Shows, Music Albums & Books (diverse rated / artwork-rich picks)
   const suggestedEntries = useMemo(() => {
-    const pool = [
+    const albumRepresentatives = recentMusicAlbums
+      .slice(0, 10)
+      .map(({ albumGroup }) => ({
+        item: albumGroup.tracks[0],
+        albumGroup,
+        categoryLabel: getReleaseTypeLabel(albumGroup.releaseType),
+        accent: '#06B6D4',
+      }))
+      .filter((x) => Boolean(x.item));
+
+    const pool: Array<{
+      item: MediaItem;
+      albumGroup?: AlbumGroup;
+      categoryLabel: string;
+      accent: string;
+    }> = [
       ...movies.map((item) => ({ item, categoryLabel: 'Movie', accent: '#2563EB' })),
       ...tvShows.map((item) => ({ item, categoryLabel: 'TV Show', accent: '#3B82F6' })),
-      ...musicItems.slice(0, 12).map((item) => ({ item, categoryLabel: 'Music', accent: '#06B6D4' })),
+      ...albumRepresentatives,
       ...comics.slice(0, 8).map((item) => ({ item, categoryLabel: 'Comic', accent: '#A855F7' })),
       ...ebooks.slice(0, 8).map((item) => ({ item, categoryLabel: 'Book', accent: '#8B5CF6' })),
     ];
     return pool
       .sort((a, b) => {
+        const aArt = a.albumGroup?.artworkUrl || a.item.artworkUrl;
+        const bArt = b.albumGroup?.artworkUrl || b.item.artworkUrl;
         const aScore =
           (a.item.logoUrl ? 5 : 0) +
-          (a.item.artworkUrl ? 3 : 0) +
+          (aArt ? 3 : 0) +
           (parseFloat(a.item.rating || '0') || 0);
         const bScore =
           (b.item.logoUrl ? 5 : 0) +
-          (b.item.artworkUrl ? 3 : 0) +
+          (bArt ? 3 : 0) +
           (parseFloat(b.item.rating || '0') || 0);
         return bScore - aScore;
       })
       .slice(0, 14);
-  }, [movies, tvShows, musicItems, comics, ebooks]);
+  }, [movies, tvShows, recentMusicAlbums, comics, ebooks]);
 
   const allPlayableMap = useMemo(() => {
     const map = new Map<string, MediaItem>();
@@ -412,7 +463,7 @@ export const HomeHub: React.FC<HomeHubProps> = ({
     },
     {
       id: 'radio',
-      label: 'Live Radio',
+      label: 'Live Radio (Music)',
       count: radioStations.length,
       unit: radioStations.length === 1 ? 'station' : 'stations',
       accent: '#F59E0B',
@@ -430,7 +481,8 @@ export const HomeHub: React.FC<HomeHubProps> = ({
     },
   ];
 
-  const isLibShown = (id: string) => !visibleLibraryIds || visibleLibraryIds.has(id);
+  const isLibShown = (id: string) =>
+    !visibleLibraryIds || visibleLibraryIds.has(id) || (id === 'radio' && visibleLibraryIds.has('music'));
 
   const visibleMyMediaLibraries = [
     ...myMediaLibraries.filter((lib) => isLibShown(lib.id)),
@@ -721,28 +773,80 @@ export const HomeHub: React.FC<HomeHubProps> = ({
       {/* Recently Added Across All Libraries (Excludes Live TV) */}
       <StreamingRail
         title="Recently Added"
-        subtitle="Newest movies, TV shows, YouTube downloads, music, comics & books (Live TV excluded)"
+        subtitle="Newest movies, TV shows, YouTube downloads, albums, comics & books (Live TV excluded)"
       >
         {recentlyAddedEntries.length > 0
-          ? recentlyAddedEntries.map(({ item, categoryLabel, accent }) => {
+          ? recentlyAddedEntries.map((entry) => {
+              if (entry.kind === 'album') {
+                const { albumGroup, categoryLabel, accent } = entry;
+                const firstTrack = albumGroup.tracks[0];
+                return (
+                  <div key={`recent_${entry.key}`} className="group relative w-44 shrink-0 text-left">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onOpenMusicAlbum
+                          ? onOpenMusicAlbum(albumGroup.album, albumGroup.artist)
+                          : firstTrack && onPlayMusic(firstTrack)
+                      }
+                      className="w-full text-left"
+                    >
+                      <div className="relative overflow-hidden rounded-xl border border-[#1E293B] bg-[#111622]">
+                        <MediaArtwork
+                          src={albumGroup.artworkUrl || firstTrack?.artworkUrl}
+                          alt={albumGroup.album}
+                          kind="music"
+                          aspectClass="aspect-square"
+                          className="transition-transform duration-300 group-hover:scale-105"
+                        />
+                        <span
+                          className="absolute top-2 left-2 rounded px-1.5 py-0.5 text-[10px] font-bold tracking-wide text-white shadow"
+                          style={{ backgroundColor: accent }}
+                        >
+                          {categoryLabel}
+                        </span>
+                      </div>
+                      <p className="mt-2 truncate text-sm font-medium text-[#F1F5F9] group-hover:text-[#06B6D4]">
+                        {albumGroup.album}
+                      </p>
+                      <p className="font-mono-data truncate text-xs text-[#94A3B8]">
+                        {albumGroup.artist} · {albumGroup.tracks.length}{' '}
+                        {albumGroup.tracks.length === 1 ? 'track' : 'tracks'}
+                      </p>
+                    </button>
+                    {firstTrack && (
+                      <button
+                        type="button"
+                        aria-label={`Play ${albumGroup.album}`}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onPlayMusic(firstTrack);
+                        }}
+                        className="absolute right-2.5 bottom-12 flex h-10 w-10 translate-y-2 items-center justify-center rounded-full bg-[#06B6D4] text-[#07090F] opacity-0 shadow-xl transition-all group-hover:translate-y-0 group-hover:opacity-100"
+                      >
+                        <Play size={16} fill="currentColor" />
+                      </button>
+                    )}
+                  </div>
+                );
+              }
+
+              const { item, categoryLabel, accent } = entry;
               const isWide = item.kind === 'cinema';
               const widthClass = isWide ? 'w-60' : 'w-44';
               const aspectClass =
                 item.kind === 'cinema'
                   ? 'aspect-video'
-                  : item.kind === 'music' || item.kind === 'audiobook'
+                  : item.kind === 'audiobook'
                   ? 'aspect-square'
                   : 'aspect-[2/3]';
               const displayTitle = getCleanMediaTitle(item);
               const recentThumb = isWide
                 ? item.thumbUrl || item.backdropUrl || item.artworkUrl
-                : item.artworkUrl ||
-                  (item.kind === 'music'
-                    ? '/src/assets/images/studio_vinyl_deck_1796330623023.jpg'
-                    : undefined);
+                : item.artworkUrl;
               return (
                 <button
-                  key={`recent_${item.id}`}
+                  key={`recent_${entry.key}`}
                   type="button"
                   onClick={() => openMediaItem(item)}
                   className={`group ${widthClass} shrink-0 text-left`}
@@ -848,7 +952,7 @@ export const HomeHub: React.FC<HomeHubProps> = ({
           title="Suggested For You"
           subtitle="Featured picks & wide showcase thumbnails with film logos"
         >
-          {suggestedEntries.map(({ item, categoryLabel, accent }) => {
+          {suggestedEntries.map(({ item, albumGroup, categoryLabel, accent }) => {
             const isCinema = item.kind === 'cinema';
             const widthClass = isCinema ? 'w-72 sm:w-80' : 'w-44';
             const aspectClass = isCinema
@@ -856,18 +960,19 @@ export const HomeHub: React.FC<HomeHubProps> = ({
               : item.kind === 'music' || item.kind === 'audiobook'
               ? 'aspect-square'
               : 'aspect-[2/3]';
-            const displayTitle = getCleanMediaTitle(item);
+            const displayTitle = albumGroup ? albumGroup.album : getCleanMediaTitle(item);
             const displaySrc = isCinema
               ? item.backdropUrl || item.thumbUrl || item.artworkUrl
-              : item.artworkUrl ||
-                (item.kind === 'music'
-                  ? '/src/assets/images/studio_vinyl_deck_1796330623023.jpg'
-                  : undefined);
+              : albumGroup?.artworkUrl || item.artworkUrl;
             return (
               <button
-                key={`sug_${item.id}`}
+                key={`sug_${albumGroup ? `${albumGroup.album}::${albumGroup.artist}` : item.id}`}
                 type="button"
-                onClick={() => openMediaItem(item)}
+                onClick={() =>
+                  albumGroup && onOpenMusicAlbum
+                    ? onOpenMusicAlbum(albumGroup.album, albumGroup.artist)
+                    : openMediaItem(item)
+                }
                 className={`group ${widthClass} shrink-0 text-left`}
               >
                 <div className="relative overflow-hidden rounded-xl border border-[#1E293B] bg-[#111622]">
@@ -901,14 +1006,16 @@ export const HomeHub: React.FC<HomeHubProps> = ({
                   {displayTitle}
                 </p>
                 <p className="font-mono-data truncate text-xs text-[#94A3B8]">
-                  {[
-                    item.sourceLibrary === 'tv' ? parseTvEpisodeInfo(item).seriesName : null,
-                    item.year ? String(item.year) : null,
-                    item.rating ? `★ ${item.rating}` : null,
-                    item.artist || item.extension.replace('.', '').toUpperCase(),
-                  ]
-                    .filter(Boolean)
-                    .join(' · ')}
+                  {albumGroup
+                    ? `${albumGroup.artist} · ${albumGroup.tracks.length} ${albumGroup.tracks.length === 1 ? 'track' : 'tracks'}`
+                    : [
+                        item.sourceLibrary === 'tv' ? parseTvEpisodeInfo(item).seriesName : null,
+                        item.year ? String(item.year) : null,
+                        item.rating ? `★ ${item.rating}` : null,
+                        item.artist || item.extension.replace('.', '').toUpperCase(),
+                      ]
+                        .filter(Boolean)
+                        .join(' · ')}
                 </p>
               </button>
             );
@@ -1263,41 +1370,69 @@ export const HomeHub: React.FC<HomeHubProps> = ({
       </StreamingRail>
       )}
 
-      {/* 5. Music Rail */}
+      {/* 5. Music Rail (Grouped by Album & Release Type) */}
       {isLibShown('music') && (
       <StreamingRail
         title="Music"
+        subtitle={`${musicAlbums.length} releases · ${musicItems.length} tracks`}
         actionLabel="Open Music"
         onAction={() => onNavigate('music')}
       >
-        {musicItems.length > 0
-          ? musicItems.slice(0, 14).map((track) => (
-              <button
-                key={track.id}
-                type="button"
-                onClick={() => onPlayMusic(track)}
-                className="group w-44 shrink-0 text-left"
-              >
-                <div className="relative overflow-hidden rounded-xl border border-[#1E293B] bg-[#111622]">
-                  <MediaArtwork
-                    src={
-                      track.artworkUrl || '/src/assets/images/studio_vinyl_deck_1796330623023.jpg'
+        {recentMusicAlbums.length > 0
+          ? recentMusicAlbums.slice(0, 14).map(({ albumGroup }) => {
+              const firstTrack = albumGroup.tracks[0];
+              return (
+                <div
+                  key={`home_alb_${albumGroup.album}::${albumGroup.artist}`}
+                  className="group relative w-44 shrink-0 text-left"
+                >
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onOpenMusicAlbum
+                        ? onOpenMusicAlbum(albumGroup.album, albumGroup.artist)
+                        : firstTrack && onPlayMusic(firstTrack)
                     }
-                    alt={track.title}
-                    kind="music"
-                    aspectClass="aspect-square"
-                    className="transition-transform duration-300 group-hover:scale-105"
-                  />
-                  <div className="absolute right-2.5 bottom-2.5 flex h-10 w-10 translate-y-2 items-center justify-center rounded-full bg-[#06B6D4] text-[#07090F] opacity-0 shadow-xl transition-all group-hover:translate-y-0 group-hover:opacity-100">
-                    <Play size={16} fill="currentColor" />
-                  </div>
+                    className="w-full text-left"
+                  >
+                    <div className="relative overflow-hidden rounded-xl border border-[#1E293B] bg-[#111622]">
+                      <MediaArtwork
+                        src={albumGroup.artworkUrl || firstTrack?.artworkUrl}
+                        alt={albumGroup.album}
+                        kind="music"
+                        aspectClass="aspect-square"
+                        className="transition-transform duration-300 group-hover:scale-105"
+                      />
+                      {albumGroup.releaseType !== 'album' && (
+                        <span className="absolute bottom-2 left-2 rounded bg-[#07090F]/85 px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wider text-[#67E8F9] backdrop-blur-sm">
+                          {getReleaseTypeLabel(albumGroup.releaseType)}
+                        </span>
+                      )}
+                    </div>
+                    <p className="mt-2 truncate text-sm font-medium text-[#F1F5F9] group-hover:text-[#06B6D4]">
+                      {albumGroup.album}
+                    </p>
+                    <p className="truncate text-xs text-[#94A3B8]">
+                      {albumGroup.artist} · {albumGroup.tracks.length}{' '}
+                      {albumGroup.tracks.length === 1 ? 'track' : 'tracks'}
+                    </p>
+                  </button>
+                  {firstTrack && (
+                    <button
+                      type="button"
+                      aria-label={`Play ${albumGroup.album}`}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onPlayMusic(firstTrack);
+                      }}
+                      className="absolute right-2.5 bottom-12 flex h-10 w-10 translate-y-2 items-center justify-center rounded-full bg-[#06B6D4] text-[#07090F] opacity-0 shadow-xl transition-all group-hover:translate-y-0 group-hover:opacity-100"
+                    >
+                      <Play size={16} fill="currentColor" />
+                    </button>
+                  )}
                 </div>
-                <p className="mt-2 truncate text-sm font-medium text-[#F1F5F9]">{track.title}</p>
-                <p className="truncate text-xs text-[#94A3B8]">
-                  {track.artist || track.album || 'Studio Audio'}
-                </p>
-              </button>
-            ))
+              );
+            })
           : renderEmptyShelf(
               '.flac, .mp3, .m4a, .opus, .ogg, .wav, .lrc',
               'No music tracks indexed yet. Supports lossless FLAC, album art, and synced .lrc lyrics.',
@@ -1488,4 +1623,4 @@ export const HomeHub: React.FC<HomeHubProps> = ({
         })}
     </div>
   );
-};
+});

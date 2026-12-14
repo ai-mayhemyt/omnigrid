@@ -83,6 +83,7 @@ export const MediaArtwork: React.FC<MediaArtworkProps> = ({
           alt={alt}
           referrerPolicy="no-referrer"
           loading="lazy"
+          decoding="async"
           onError={() => {
             if (stage === 'primary' && fallbackSrc && fallbackSrc !== src) {
               setStage('fallback');

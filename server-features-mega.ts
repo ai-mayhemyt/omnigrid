@@ -1861,15 +1861,27 @@ export function registerOmniGridMegaRoutes(ctx: FeatureRoutesContext) {
       const entryAlbumArtistLower = entryAlbumArtist.toLowerCase();
       const isMusic = entry.kind === 'music' || entry.kind === 'audiobook';
       const isVideo = entry.kind === 'cinema';
-      const hasArtwork = Boolean(entry.artworkPath || entry.posterUrl);
+      const hasArtwork = Boolean(
+        entry.artworkPath ||
+          entry.exactArtworkPath ||
+          entry.posterUrl ||
+          ((isMusic || entry.kind === 'audiobook') && entry.hasEmbeddedCover !== false)
+      );
       const artUrl = hasArtwork ? `/api/server/artwork?id=${encodeURIComponent(entry.id)}` : undefined;
 
       if (isMusic) {
+        const splitTokens = (raw: string) =>
+          raw
+            .toLowerCase()
+            .replace(/\((?:feat|ft|with)\.?\s+[^)]+\)/gi, '')
+            .split(/\s*(?:[,;&/]|\band\b|\bfeat\.?\b|\bft\.?\b|\bx\b)\s*/i)
+            .map((p: string) => p.trim())
+            .filter(Boolean);
         const matchesMain =
           entryArtistLower === lower ||
           entryAlbumArtistLower === lower ||
-          entryArtistLower.split(/[,;&]/).some((p: string) => p.trim() === lower) ||
-          entryAlbumArtistLower.split(/[,;&]/).some((p: string) => p.trim() === lower);
+          splitTokens(entryArtist).some((p) => p === lower) ||
+          splitTokens(entryAlbumArtist).some((p) => p === lower);
         if (matchesMain) {
           mainTracks.push(entry);
           totalDurationSec += Number(entry.durationSec || (entry.runtimeMin || 0) * 60);
@@ -1940,6 +1952,7 @@ export function registerOmniGridMegaRoutes(ctx: FeatureRoutesContext) {
         const url = assertSafeHttpUrl(`https://en.wikipedia.org/api/rest_v1/page/summary/${slug}`, true);
         const r = await fetch(url.toString(), {
           headers: { 'User-Agent': 'OmniGrid-MediaServer/2.0' },
+          signal: AbortSignal.timeout(2500),
         });
         if (r.ok) {
           const data = (await r.json()) as {

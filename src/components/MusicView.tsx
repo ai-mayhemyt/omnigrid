@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Check,
   ChevronDown,
@@ -17,6 +17,7 @@ import {
   Pause,
   Play,
   Plus,
+  Radio,
   RefreshCw,
   Search,
   Shuffle,
@@ -46,24 +47,39 @@ import {
   stripExtension,
 } from '../utils/format';
 import { MediaArtwork } from './MediaArtwork';
+import { RadioView } from './RadioView';
+
+export type MusicTabId =
+  | 'albums'
+  | 'artists'
+  | 'tracks'
+  | 'favorites'
+  | 'playlists'
+  | 'suggestions'
+  | 'lyrics'
+  | 'radio';
 
 interface MusicViewProps {
   titleOverride?: string;
   tracks: MediaItem[];
   activeTrack: MediaItem | null;
   isPlaying: boolean;
-  currentTime: number;
+  currentTime?: number;
+  getAudioElement?: () => HTMLAudioElement | null;
   lyricsText: string | null;
   isRefreshingMetadata?: boolean;
   isFetchingLyrics?: boolean;
   requestedAlbumKey?: { album: string; artist: string } | null;
+  requestedTab?: MusicTabId | null;
   favoriteIds?: string[];
   playlists?: MediaCollection[];
+  radioProps?: React.ComponentProps<typeof RadioView>;
   onToggleFavorite?: (track: MediaItem) => void;
   onSavePlaylist?: (payload: Partial<MediaCollection> & { name: string }) => Promise<void>;
   onDeletePlaylist?: (id: string) => Promise<void>;
   onAddToPlaylist?: (playlistId: string, itemId: string) => Promise<void>;
   onClearRequestedAlbum?: () => void;
+  onClearRequestedTab?: () => void;
   onOpenFullPlayer?: () => void;
   onPlayTrack: (track: MediaItem, queue: MediaItem[]) => void;
   onPlayNext?: (track: MediaItem) => void;
@@ -126,23 +142,27 @@ function getReleaseBadgeStyle(type: MusicReleaseType): string {
   }
 }
 
-export const MusicView: React.FC<MusicViewProps> = ({
+export const MusicView: React.FC<MusicViewProps> = React.memo(({
   titleOverride,
   tracks,
   activeTrack,
   isPlaying,
-  currentTime,
+  currentTime = 0,
+  getAudioElement,
   lyricsText,
   isRefreshingMetadata = false,
   isFetchingLyrics = false,
   requestedAlbumKey = null,
+  requestedTab = null,
   favoriteIds = [],
   playlists = [],
+  radioProps,
   onToggleFavorite,
   onSavePlaylist,
   onDeletePlaylist,
   onAddToPlaylist,
   onClearRequestedAlbum,
+  onClearRequestedTab,
   onOpenFullPlayer,
   onPlayTrack,
   onPlayNext,
@@ -156,11 +176,15 @@ export const MusicView: React.FC<MusicViewProps> = ({
   onOpenArtist,
 }) => {
   const [search, setSearch] = useState('');
-  const [tab, setTab] = useState<
-    'albums' | 'artists' | 'tracks' | 'favorites' | 'playlists' | 'suggestions' | 'lyrics'
-  >('albums');
+  const deferredSearch = useDeferredValue(search);
+  const [tab, setTab] = useState<MusicTabId>('albums');
+  const [liveAudioTime, setLiveAudioTime] = useState(currentTime);
   const [albumSort, setAlbumSort] = useState<'title' | 'year-desc' | 'year-asc' | 'artist' | 'recent'>('title');
   const [releaseFilter, setReleaseFilter] = useState<'all' | MusicReleaseBucket>('all');
+  const [albumVisibleLimit, setAlbumVisibleLimit] = useState(60);
+  const [expandedSections, setExpandedSections] = useState<Record<string, boolean>>({});
+  const [artistVisibleLimit, setArtistVisibleLimit] = useState(72);
+  const [inspectorVisibleLimit, setInspectorVisibleLimit] = useState(120);
   const [showReleaseInspectorModal, setShowReleaseInspectorModal] = useState(false);
   const [showAlbumMetaPanel, setShowAlbumMetaPanel] = useState(false);
   const [releaseOverrides, setReleaseOverrides] = useState<Record<string, MusicReleaseType>>(() => {
@@ -183,6 +207,33 @@ export const MusicView: React.FC<MusicViewProps> = ({
   const [albumQueueNotice, setAlbumQueueNotice] = useState<string | null>(null);
   const lrcInputRef = useRef<HTMLInputElement | null>(null);
   const m3uInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    if (!requestedTab) return;
+    setTab(requestedTab);
+    if (requestedTab !== 'albums') setSelectedAlbumKey(null);
+    onClearRequestedTab?.();
+  }, [requestedTab, onClearRequestedTab]);
+
+  useEffect(() => {
+    if (tab !== 'lyrics') return;
+    const el = getAudioElement?.();
+    if (!el) {
+      setLiveAudioTime(currentTime);
+      return;
+    }
+    setLiveAudioTime(el.currentTime || 0);
+    const onTime = () => setLiveAudioTime(el.currentTime || 0);
+    el.addEventListener('timeupdate', onTime);
+    return () => {
+      el.removeEventListener('timeupdate', onTime);
+    };
+  }, [tab, getAudioElement, currentTime, activeTrack?.id]);
+
+  useEffect(() => {
+    setAlbumVisibleLimit(60);
+    setExpandedSections({});
+  }, [releaseFilter, deferredSearch, albumSort]);
 
   const persistReleaseOverride = useCallback((albumKeyLower: string, nextType: MusicReleaseType | 'auto') => {
     setReleaseOverrides((prev) => {
@@ -211,20 +262,20 @@ export const MusicView: React.FC<MusicViewProps> = ({
     onPlayTrack(copy[0], copy);
   };
 
+  const sortedTracks = useMemo(() => [...tracks].sort(compareLibraryTracksByMetadata), [tracks]);
+
   const filteredTracks = useMemo(() => {
-    const q = search.trim().toLowerCase();
-    const matched = !q
-      ? tracks
-      : tracks.filter(
-          (t) =>
-            t.title.toLowerCase().includes(q) ||
-            (t.artist || '').toLowerCase().includes(q) ||
-            (t.albumArtist || '').toLowerCase().includes(q) ||
-            (t.album || '').toLowerCase().includes(q) ||
-            (t.genres || []).some((g) => g.toLowerCase().includes(q))
-        );
-    return [...matched].sort(compareLibraryTracksByMetadata);
-  }, [tracks, search]);
+    const q = deferredSearch.trim().toLowerCase();
+    if (!q) return sortedTracks;
+    return sortedTracks.filter(
+      (t) =>
+        t.title.toLowerCase().includes(q) ||
+        (t.artist || '').toLowerCase().includes(q) ||
+        (t.albumArtist || '').toLowerCase().includes(q) ||
+        (t.album || '').toLowerCase().includes(q) ||
+        (t.genres || []).some((g) => g.toLowerCase().includes(q))
+    );
+  }, [sortedTracks, deferredSearch]);
 
   const applyOverridesAndLiveMeta = useCallback(
     (groups: AlbumGroup[]): (AlbumGroup & { releaseBucket: MusicReleaseBucket; isOverridden: boolean })[] => {
@@ -290,8 +341,16 @@ export const MusicView: React.FC<MusicViewProps> = ({
     [releaseOverrides, liveReleaseScanByTrackId]
   );
 
+  const baseAllAlbums = useMemo(() => groupMusicByAlbum(tracks), [tracks]);
+  const allAlbums = useMemo(
+    () => applyOverridesAndLiveMeta(baseAllAlbums),
+    [baseAllAlbums, applyOverridesAndLiveMeta]
+  );
+
   const sortedFilteredGroups = useMemo(() => {
-    const grouped = applyOverridesAndLiveMeta(groupMusicByAlbum(filteredTracks));
+    const grouped = deferredSearch.trim()
+      ? applyOverridesAndLiveMeta(groupMusicByAlbum(filteredTracks))
+      : allAlbums;
     if (albumSort === 'year-desc') {
       return [...grouped].sort((a, b) => {
         const ya = Number(a.year) || 0;
@@ -326,7 +385,7 @@ export const MusicView: React.FC<MusicViewProps> = ({
       });
     }
     return grouped;
-  }, [filteredTracks, albumSort, applyOverridesAndLiveMeta]);
+  }, [deferredSearch, filteredTracks, allAlbums, albumSort, applyOverridesAndLiveMeta]);
 
   const releaseBucketCounts = useMemo(() => {
     const counts = { all: sortedFilteredGroups.length, album: 0, single: 0, ep: 0, other: 0 };
@@ -356,8 +415,6 @@ export const MusicView: React.FC<MusicViewProps> = ({
       }))
       .filter((sec) => sec.items.length > 0);
   }, [sortedFilteredGroups, releaseFilter]);
-
-  const allAlbums = useMemo(() => applyOverridesAndLiveMeta(groupMusicByAlbum(tracks)), [tracks, applyOverridesAndLiveMeta]);
 
   const allReleaseCounts = useMemo(() => {
     const counts = { all: allAlbums.length, album: 0, single: 0, ep: 0, other: 0 };
@@ -489,11 +546,11 @@ export const MusicView: React.FC<MusicViewProps> = ({
     if (parsedLyrics.length === 0) return -1;
     let idx = -1;
     for (let i = 0; i < parsedLyrics.length; i += 1) {
-      if (currentTime >= parsedLyrics[i].timeSec) idx = i;
+      if (liveAudioTime >= parsedLyrics[i].timeSec) idx = i;
       else break;
     }
     return idx;
-  }, [parsedLyrics, currentTime]);
+  }, [parsedLyrics, liveAudioTime]);
 
   const favoriteSet = useMemo(() => new Set(favoriteIds), [favoriteIds]);
   const favoriteTracks = useMemo(
@@ -879,6 +936,14 @@ export const MusicView: React.FC<MusicViewProps> = ({
               { id: 'playlists', label: `Playlists${musicPlaylists.length ? ` (${musicPlaylists.length})` : ''}` },
               { id: 'suggestions', label: 'Suggestions' },
               { id: 'lyrics', label: 'Lyrics' },
+              ...(radioProps
+                ? [
+                    {
+                      id: 'radio' as const,
+                      label: `Live Radio${radioProps.stations.length ? ` (${radioProps.stations.length})` : ''}`,
+                    },
+                  ]
+                : []),
             ] as const).map((t) => (
               <button
                 key={t.id}
@@ -887,12 +952,15 @@ export const MusicView: React.FC<MusicViewProps> = ({
                   setTab(t.id);
                   if (t.id !== 'albums') setSelectedAlbumKey(null);
                 }}
-                className={`rounded-md px-3 py-1 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
                   tab === t.id
-                    ? 'bg-[#06B6D4] font-semibold text-[#07090F]'
+                    ? t.id === 'radio'
+                      ? 'bg-[#F59E0B] font-semibold text-[#07090F]'
+                      : 'bg-[#06B6D4] font-semibold text-[#07090F]'
                     : 'text-[#94A3B8] hover:text-[#F1F5F9]'
                 }`}
               >
+                {t.id === 'radio' && <Radio size={12} />}
                 {t.label}
               </button>
             ))}
@@ -901,7 +969,7 @@ export const MusicView: React.FC<MusicViewProps> = ({
       </div>
 
       {/* Empty State */}
-      {tracks.length === 0 && tab !== 'lyrics' && tab !== 'playlists' ? (
+      {tracks.length === 0 && tab !== 'lyrics' && tab !== 'playlists' && tab !== 'radio' ? (
         <div className="flex flex-col items-center justify-center rounded-2xl border border-[#1E293B] bg-[#111622] px-6 py-16 text-center">
           <div className="flex h-12 w-12 items-center justify-center rounded-xl bg-[#06B6D4]/15 text-[#06B6D4]">
             <Music2 size={24} />
@@ -996,7 +1064,7 @@ export const MusicView: React.FC<MusicViewProps> = ({
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-[#1E293B]/60">
-                    {albums.map((alb) => {
+                    {albums.slice(0, inspectorVisibleLimit).map((alb) => {
                       const overrideKey = `${alb.album.toLowerCase()}::${alb.artist.toLowerCase()}`;
                       const currentOverride = releaseOverrides[overrideKey] || 'auto';
                       return (
@@ -1076,6 +1144,18 @@ export const MusicView: React.FC<MusicViewProps> = ({
                   </tbody>
                 </table>
               </div>
+              {albums.length > inspectorVisibleLimit && (
+                <div className="flex items-center justify-between text-xs text-[#94A3B8]">
+                  <span>Showing {inspectorVisibleLimit} of {albums.length} releases</span>
+                  <button
+                    type="button"
+                    onClick={() => setInspectorVisibleLimit(albums.length)}
+                    className="rounded-lg border border-[#1E293B] bg-[#111622] px-3 py-1 font-medium text-[#06B6D4] hover:border-[#06B6D4]"
+                  >
+                    Show All {albums.length}
+                  </button>
+                </div>
+              )}
             </div>
           )}
 
@@ -1091,35 +1171,81 @@ export const MusicView: React.FC<MusicViewProps> = ({
             </div>
           ) : releaseFilter === 'all' && separatedReleaseSections.length > 1 ? (
             <div className="space-y-8">
-              {separatedReleaseSections.map((section) => (
-                <section key={section.bucket} className="space-y-4">
-                  <div className="flex flex-wrap items-end justify-between gap-2 border-b border-[#1E293B] pb-2">
-                    <div>
-                      <h2 className="font-display text-lg font-bold text-[#F1F5F9]">
-                        {section.title}{' '}
-                        <span className="font-mono-data text-sm font-medium text-[#06B6D4]">
-                          ({section.items.length})
-                        </span>
-                      </h2>
-                      <p className="text-xs text-[#64748B]">{section.subtitle}</p>
+              {separatedReleaseSections.map((section) => {
+                const isExpanded = Boolean(expandedSections[section.bucket]);
+                const sectionCap = 25;
+                const shownItems =
+                  isExpanded || section.items.length <= sectionCap
+                    ? section.items
+                    : section.items.slice(0, sectionCap);
+                return (
+                  <section key={section.bucket} className="space-y-4">
+                    <div className="flex flex-wrap items-end justify-between gap-2 border-b border-[#1E293B] pb-2">
+                      <div>
+                        <h2 className="font-display text-lg font-bold text-[#F1F5F9]">
+                          {section.title}{' '}
+                          <span className="font-mono-data text-sm font-medium text-[#06B6D4]">
+                            ({section.items.length})
+                          </span>
+                        </h2>
+                        <p className="text-xs text-[#64748B]">{section.subtitle}</p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setReleaseFilter(section.bucket)}
+                        className="text-xs font-medium text-[#06B6D4] hover:underline"
+                      >
+                        Show Only {section.title}
+                      </button>
                     </div>
-                    <button
-                      type="button"
-                      onClick={() => setReleaseFilter(section.bucket)}
-                      className="text-xs font-medium text-[#06B6D4] hover:underline"
-                    >
-                      Show Only {section.title}
-                    </button>
-                  </div>
-                  <div className="grid grid-cols-2 gap-5 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5">
-                    {section.items.map((album) => renderReleaseCard(album))}
-                  </div>
-                </section>
-              ))}
+                    <div className="grid grid-cols-2 gap-5 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5">
+                      {shownItems.map((album) => renderReleaseCard(album))}
+                    </div>
+                    {section.items.length > shownItems.length && (
+                      <div className="flex items-center justify-center pt-1">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setExpandedSections((prev) => ({ ...prev, [section.bucket]: true }))
+                          }
+                          className="rounded-lg border border-[#1E293B] bg-[#111622] px-4 py-2 text-xs font-medium text-[#CBD5E1] hover:border-[#06B6D4] hover:text-white"
+                        >
+                          Show All {section.items.length} {section.title}
+                        </button>
+                      </div>
+                    )}
+                  </section>
+                );
+              })}
             </div>
           ) : (
-            <div className="grid grid-cols-2 gap-5 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5">
-              {albums.map((album) => renderReleaseCard(album))}
+            <div className="space-y-5">
+              <div className="grid grid-cols-2 gap-5 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5">
+                {albums.slice(0, albumVisibleLimit).map((album) => renderReleaseCard(album))}
+              </div>
+              {albums.length > albumVisibleLimit && (
+                <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#1E293B] bg-[#111622] px-4 py-3 text-xs text-[#94A3B8]">
+                  <span>
+                    Showing {Math.min(albumVisibleLimit, albums.length)} of {albums.length} releases
+                  </span>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setAlbumVisibleLimit((n) => n + 60)}
+                      className="rounded-lg border border-[#1E293B] bg-[#0B0F18] px-3 py-1.5 font-medium text-[#F1F5F9] hover:border-[#06B6D4]"
+                    >
+                      Load +60 More
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setAlbumVisibleLimit(albums.length)}
+                      className="rounded-lg bg-[#06B6D4] px-3 py-1.5 font-semibold text-[#07090F] hover:bg-[#22D3EE]"
+                    >
+                      Show All ({albums.length})
+                    </button>
+                  </div>
+                </div>
+              )}
             </div>
           )}
         </div>
@@ -1451,7 +1577,7 @@ export const MusicView: React.FC<MusicViewProps> = ({
               Artists Directory ({artistDirectory.length})
             </h2>
             <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6">
-              {artistDirectory.map((a) => (
+              {artistDirectory.slice(0, artistVisibleLimit).map((a) => (
                 <button
                   key={a.artist}
                   type="button"
@@ -1476,6 +1602,24 @@ export const MusicView: React.FC<MusicViewProps> = ({
                 </button>
               ))}
             </div>
+            {artistDirectory.length > artistVisibleLimit && (
+              <div className="flex items-center justify-center gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setArtistVisibleLimit((n) => n + 72)}
+                  className="rounded-lg border border-[#1E293B] bg-[#111622] px-4 py-2 text-xs font-medium text-[#CBD5E1] hover:border-[#06B6D4]"
+                >
+                  Load +72 Artists ({artistDirectory.length - artistVisibleLimit} more)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setArtistVisibleLimit(artistDirectory.length)}
+                  className="rounded-lg bg-[#06B6D4] px-4 py-2 text-xs font-semibold text-[#07090F] hover:bg-[#22D3EE]"
+                >
+                  Show All ({artistDirectory.length})
+                </button>
+              </div>
+            )}
           </section>
 
           {moodMixes.length > 0 && (
@@ -1886,6 +2030,8 @@ export const MusicView: React.FC<MusicViewProps> = ({
             </section>
           )}
         </div>
+      ) : tab === 'radio' && radioProps ? (
+        <RadioView {...radioProps} />
       ) : (
         /* Synchronized Lyrics Theater */
         <div className="relative overflow-hidden rounded-2xl border border-[#1E293B] bg-[#0B111C] p-6 md:p-8">
@@ -2041,7 +2187,7 @@ export const MusicView: React.FC<MusicViewProps> = ({
       )}
     </div>
   );
-};
+});
 
 interface TrackTableProps {
   tracks: MediaItem[];
@@ -2061,7 +2207,7 @@ interface TrackTableProps {
   onOpenArtist?: (artistName: string) => void;
 }
 
-const TrackTable: React.FC<TrackTableProps> = ({
+const TrackTable: React.FC<TrackTableProps> = React.memo(({
   tracks,
   activeTrack,
   isPlaying,
@@ -2332,4 +2478,4 @@ const TrackTable: React.FC<TrackTableProps> = ({
       )}
     </div>
   );
-};
+});

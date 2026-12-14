@@ -123,8 +123,8 @@ export function classifyReleaseTokens(
   if (tokens.some((t) => /\blive\b/.test(t))) return 'live';
   if (tokens.some((t) => /\bremix(es)?\b/.test(t))) return 'remix';
   if (tokens.some((t) => /\bcompilation\b/.test(t))) return 'compilation';
-  if (tokens.some((t) => /^ep$|\bextended\s*play\b|\bep\b/.test(t))) return 'ep';
-  if (tokens.some((t) => /\bsingle\b/.test(t))) return 'single';
+  if (tokens.some((t) => /^ep$|\bextended\s*play\b|\bep\b/.test(t)) && !tokens.some((t) => /\b(album|lp)\b/.test(t))) return 'ep';
+  if (tokens.some((t) => /\bsingle\b/.test(t)) && !tokens.some((t) => /\b(album|lp)\b/.test(t))) return 'single';
   if (tokens.some((t) => /\b(mixtape|dj-mix|dj mix|broadcast|demo|spokenword|interview|audiobook|other)\b/.test(t))) {
     return 'other';
   }
@@ -251,6 +251,16 @@ export function inferReleaseTypeFromHints(input: {
   const albumLower = album.toLowerCase();
   const relLower = (input.relativePath || '').replace(/\\/g, '/').toLowerCase();
   const artistLower = (input.albumArtist || '').trim().toLowerCase();
+  const total = input.trackTotal;
+  const discTotal = input.discTotal;
+  const count = input.trackCount;
+  const maxTrack = input.trackNumber;
+  const hasRealAlbumTitle = Boolean(albumLower && albumLower !== 'single' && albumLower !== 'singles' && albumLower !== 'ep');
+  const isAlbumLength =
+    (typeof discTotal === 'number' && discTotal >= 2) ||
+    (typeof count === 'number' && count >= 7) ||
+    (typeof total === 'number' && total >= 7) ||
+    (typeof maxTrack === 'number' && maxTrack >= 7);
 
   if (input.isCompilation || artistLower === 'various artists' || /\b(greatest hits|best of|anthology|compilation|complete collection)\b/i.test(album)) {
     return { releaseType: 'compilation', reason: input.isCompilation ? 'Compilation flag' : 'Inferred from compilation title/artist' };
@@ -265,47 +275,53 @@ export function inferReleaseTypeFromHints(input: {
     return { releaseType: 'remix', reason: 'Inferred from remix title/folder' };
   }
   if (
-    albumLower === 'single' ||
-    albumLower === 'singles' ||
-    /[\[(]single[\])]|\s[-–]\s*single\b/i.test(album) ||
-    /\/singles?\//.test(relLower)
-  ) {
-    return { releaseType: 'single', reason: 'Inferred from single title/folder' };
-  }
-  if (
     albumLower === 'ep' ||
     /[\[(]ep[\])]|\s[-–]\s*ep\b|\bep$/i.test(album) ||
-    /\/eps?\//.test(relLower)
+    (!isAlbumLength && /\/eps?\//.test(relLower))
   ) {
     return { releaseType: 'ep', reason: 'Inferred from EP title/folder' };
   }
-
-  const total = input.trackTotal;
-  const discTotal = input.discTotal;
-  const count = input.trackCount;
-  const maxTrack = input.trackNumber;
+  if (
+    albumLower === 'single' ||
+    albumLower === 'singles' ||
+    (!isAlbumLength && /[\[(]single[\])]|\s[-–]\s*single\b/i.test(album)) ||
+    (!isAlbumLength && (!hasRealAlbumTitle || ((count === undefined || count <= 2) && (!maxTrack || maxTrack <= 2) && (!total || total <= 2))) && /\/singles?\//.test(relLower))
+  ) {
+    return { releaseType: 'single', reason: 'Inferred from single title/folder' };
+  }
 
   if (typeof discTotal === 'number' && discTotal >= 2) {
     return { releaseType: 'album', reason: `Multi-disc release (${discTotal} discs)` };
   }
-  if (typeof total === 'number' && total > 0) {
-    if (total <= 2) return { releaseType: 'single', reason: `Track total tag: ${total} ${total === 1 ? 'track' : 'tracks'}` };
-    if (total <= 6) return { releaseType: 'ep', reason: `Track total tag: ${total} tracks (EP range)` };
+  if (typeof count === 'number' && count >= 7) {
+    return { releaseType: 'album', reason: `${count} tracks in release` };
+  }
+  if (typeof total === 'number' && total >= 7) {
     return { releaseType: 'album', reason: `Track total tag: ${total} tracks` };
   }
-  if (typeof maxTrack === 'number' && maxTrack >= 7) {
+  if (typeof maxTrack === 'number' && maxTrack >= 4) {
     return { releaseType: 'album', reason: `Track numbering reaches #${maxTrack}` };
   }
+  if (typeof total === 'number' && total > 0) {
+    if (total <= 2 && (count === undefined || count <= 2)) {
+      return { releaseType: 'single', reason: `Track total tag: ${total} ${total === 1 ? 'track' : 'tracks'}` };
+    }
+    if (total >= 3 && total <= 6) {
+      return { releaseType: 'ep', reason: `Track total tag: ${total} tracks (EP range)` };
+    }
+  }
   if (typeof count === 'number') {
-    if (count >= 7) return { releaseType: 'album', reason: `${count} tracks in release` };
+    if (count >= 7) {
+      return { releaseType: 'album', reason: `${count}-track album release` };
+    }
+    if (count >= 3 && (!maxTrack || maxTrack <= 6)) {
+      return { releaseType: 'ep', reason: `${count}-track release (EP range)` };
+    }
     if (count === 1 && (!maxTrack || maxTrack <= 1)) {
       return { releaseType: 'single', reason: 'Standalone 1-track release (no multi-track album tags)' };
     }
     if (count === 2 && (!maxTrack || maxTrack <= 2)) {
       return { releaseType: 'single', reason: '2-track release (A/B single length)' };
-    }
-    if (count >= 3 && count <= 6 && (!maxTrack || maxTrack <= 6)) {
-      return { releaseType: 'ep', reason: `${count}-track release (EP length)` };
     }
     return { releaseType: 'album', reason: 'Partial multi-track album' };
   }
@@ -423,6 +439,7 @@ export function groupMusicByAlbum(items: MediaItem[]): AlbumGroup[] {
   interface InternalGroup {
     group: AlbumGroup;
     albumLower: string;
+    artistLower: string;
     folderKeys: Set<string>;
     artistTokens: Set<string>;
     years: Set<string>;
@@ -443,12 +460,14 @@ export function groupMusicByAlbum(items: MediaItem[]): AlbumGroup[] {
     }
     if (target.group.artist === 'Unknown Artist' && source.group.artist !== 'Unknown Artist') {
       target.group.artist = source.group.artist;
+      target.artistLower = source.group.artist.toLowerCase();
     } else if (
       source.group.artist !== 'Unknown Artist' &&
       source.group.artist.length < target.group.artist.length &&
-      target.group.artist.toLowerCase().includes(source.group.artist.toLowerCase())
+      target.artistLower.includes(source.artistLower)
     ) {
       target.group.artist = source.group.artist;
+      target.artistLower = source.artistLower;
     }
     if (!target.group.artworkUrl && source.group.artworkUrl) {
       target.group.artworkUrl = source.group.artworkUrl;
@@ -462,13 +481,43 @@ export function groupMusicByAlbum(items: MediaItem[]): AlbumGroup[] {
   };
 
   for (const item of items) {
-    const rawAlbumName =
-      item.album?.trim() || getParentFolder(item.relativePath || item.filename) || 'Singles';
+    const rawAlbumTag = (item.album || '').trim();
+    const rawAlbumLower = rawAlbumTag.toLowerCase();
+    const isGenericLooseSingleTag =
+      !rawAlbumTag ||
+      rawAlbumLower === 'single' ||
+      rawAlbumLower === 'singles' ||
+      rawAlbumLower === 'unknown album' ||
+      rawAlbumLower === 'downloads' ||
+      rawAlbumLower === 'music';
+
+    const parentFolder = getParentFolder(item.relativePath || item.filename);
+    const parentLower = parentFolder.toLowerCase();
+    const usableParentFolder =
+      parentFolder &&
+      parentLower !== 'library root' &&
+      parentLower !== 'music' &&
+      parentLower !== 'singles' &&
+      parentLower !== 'single' &&
+      parentLower !== 'downloads' &&
+      parentLower !== 'unknown album'
+        ? parentFolder
+        : '';
+
+    // Prevent unrelated loose tracks (e.g. multiple singles tagged Album="Single" or in root Music folder)
+    // from collapsing into one giant "Single" album by splitting each standalone single by track title.
+    const looseTrackTitle = (item.title || stripExtension(item.filename) || 'Single').trim();
+    const rawAlbumName = isGenericLooseSingleTag
+      ? usableParentFolder && !rawAlbumTag
+        ? usableParentFolder
+        : looseTrackTitle
+      : rawAlbumTag;
+
     const cleanAlbumName = normalizeAlbumTitleForMatch(rawAlbumName) || rawAlbumName;
     const albumLower = cleanAlbumName.toLowerCase();
-    const isGenericSingle = albumLower === 'single' || albumLower === 'singles';
     const isGenericTitle = GENERIC_ALBUM_TITLES.has(albumLower);
     const rawArtist = (item.albumArtist || item.artist)?.trim() || 'Unknown Artist';
+    const rawArtistLower = rawArtist.toLowerCase();
     const folderKey = getAlbumFolderKey(item);
     const tokens = getArtistTokens(
       [item.albumArtist, item.artist].filter(Boolean).join(', ') || rawArtist
@@ -479,15 +528,15 @@ export function groupMusicByAlbum(items: MediaItem[]): AlbumGroup[] {
     const matchedList: InternalGroup[] = [];
 
     for (const cand of candidates) {
-      if (isGenericSingle) {
-        if (cand.group.artist.toLowerCase() === rawArtist.toLowerCase()) {
+      if (isGenericLooseSingleTag) {
+        if (cand.artistLower === rawArtistLower) {
           matchedList.push(cand);
         }
         continue;
       }
 
       // 1. Exact artist/albumArtist match
-      if (cand.group.artist.toLowerCase() === rawArtist.toLowerCase()) {
+      if (cand.artistLower === rawArtistLower) {
         matchedList.push(cand);
         continue;
       }
@@ -505,7 +554,7 @@ export function groupMusicByAlbum(items: MediaItem[]): AlbumGroup[] {
         matchedList.push(cand);
         continue;
       }
-      // 4. Distinctive non-generic album title released in the exact same year (catches collab albums where artist tags vary per track, e.g. "Bruno Mars" vs "Silk Sonic")
+      // 4. Distinctive non-generic album title released in the exact same year
       if (!isGenericTitle && albumLower.length >= 8 && yearStr && cand.years.has(yearStr)) {
         matchedList.push(cand);
         continue;
@@ -523,12 +572,14 @@ export function groupMusicByAlbum(items: MediaItem[]): AlbumGroup[] {
       }
       if (primary.group.artist === 'Unknown Artist' && rawArtist !== 'Unknown Artist') {
         primary.group.artist = rawArtist;
+        primary.artistLower = rawArtistLower;
       } else if (
         item.albumArtist?.trim() &&
         item.albumArtist.trim().length < primary.group.artist.length &&
-        primary.group.artist.toLowerCase().includes(item.albumArtist.trim().toLowerCase())
+        primary.artistLower.includes(item.albumArtist.trim().toLowerCase())
       ) {
         primary.group.artist = item.albumArtist.trim();
+        primary.artistLower = primary.group.artist.toLowerCase();
       }
       if (!primary.group.artworkUrl && item.artworkUrl) {
         primary.group.artworkUrl = item.artworkUrl;
@@ -540,7 +591,6 @@ export function groupMusicByAlbum(items: MediaItem[]): AlbumGroup[] {
         primary.group.albumSort = item.albumSort;
       }
 
-      // Transitively merge any secondary buckets bridged by this track
       if (matchedList.length > 1) {
         const extras = new Set(matchedList.slice(1));
         for (const extra of extras) {
@@ -566,6 +616,7 @@ export function groupMusicByAlbum(items: MediaItem[]): AlbumGroup[] {
           tracks: [item],
         },
         albumLower,
+        artistLower: rawArtistLower,
         folderKeys: new Set(folderKey ? [folderKey] : []),
         artistTokens: new Set(tokens),
         years: new Set(yearStr ? [yearStr] : []),
@@ -585,7 +636,7 @@ export function groupMusicByAlbum(items: MediaItem[]): AlbumGroup[] {
       }
 
       const rawTagSet = new Map<string, string>();
-      let taggedTypeVotes = new Map<MusicReleaseType, number>();
+      const taggedTypeVotes = new Map<MusicReleaseType, number>();
       let releaseStatus: string | undefined;
       let isCompilation = false;
       let maxTrackTotal = 0;
@@ -614,6 +665,18 @@ export function groupMusicByAlbum(items: MediaItem[]): AlbumGroup[] {
       g.trackTotal = maxTrackTotal > 0 ? maxTrackTotal : undefined;
       g.discTotal = maxDiscTotal > 0 ? maxDiscTotal : undefined;
 
+      const samplePath = g.tracks.find((t) => Boolean(t.relativePath))?.relativePath;
+      const hinted = inferReleaseTypeFromHints({
+        album: g.album,
+        albumArtist: g.artist,
+        relativePath: samplePath,
+        trackNumber: maxTrackNum > 0 ? maxTrackNum : undefined,
+        trackTotal: g.trackTotal,
+        discTotal: g.discTotal,
+        trackCount: g.tracks.length,
+        isCompilation,
+      });
+
       if (taggedTypeVotes.size > 0) {
         let bestType: MusicReleaseType = 'album';
         let bestCount = -1;
@@ -623,29 +686,73 @@ export function groupMusicByAlbum(items: MediaItem[]): AlbumGroup[] {
             bestCount = cnt;
           }
         }
-        g.releaseType = bestType;
-        g.releaseTypeSource = 'tag';
-        g.releaseReason =
-          g.releaseTypesRaw.length > 0
-            ? `Embedded file tag: ${g.releaseTypesRaw.join(', ')}`
-            : isCompilation
-              ? 'Embedded compilation tag'
-              : `Embedded release tag: ${getReleaseTypeLabel(bestType)}`;
+        const isGenericAlbumTag = bestType === 'album' && !isCompilation;
+        const isExplicitTitleOrFolderSingle =
+          /[\[(]single[\])]|\s[-–]\s*single\b/i.test(g.album) ||
+          /\/singles?\//i.test((samplePath || '').replace(/\\/g, '/')) ||
+          g.tracks.some((t) => {
+            const alb = (t.album || '').trim().toLowerCase();
+            return alb === 'single' || alb === 'singles';
+          });
+        const isStandaloneOneTrackSingle =
+          g.tracks.length === 1 &&
+          maxDiscTotal <= 1 &&
+          maxTrackNum <= 1 &&
+          (!maxTrackTotal || maxTrackTotal <= 2);
+        const isTwoTrackSingle =
+          g.tracks.length <= 2 &&
+          maxDiscTotal <= 1 &&
+          maxTrackNum <= 2 &&
+          (!maxTrackTotal || maxTrackTotal <= 2) &&
+          isExplicitTitleOrFolderSingle;
+        const isExplicitEpOverride =
+          isGenericAlbumTag &&
+          hinted?.releaseType === 'ep' &&
+          g.tracks.length >= 3 &&
+          g.tracks.length <= 6 &&
+          (!maxTrackTotal || maxTrackTotal <= 6) &&
+          (/[\[(]ep[\])]|\s[-–]\s*ep\b|\bep$/i.test(g.album) || /\/eps?\//i.test((samplePath || '').replace(/\\/g, '/')));
+
+        if (
+          bestType === 'single' &&
+          (g.tracks.length >= 5 || maxDiscTotal >= 2 || maxTrackTotal >= 7) &&
+          (taggedTypeVotes.has('album') || bestCount / Math.max(1, g.tracks.length) <= 0.6)
+        ) {
+          g.releaseType = 'album';
+          g.releaseTypeSource = 'inferred';
+          g.releaseReason = `${g.tracks.length}-track album (${bestCount} track(s) had single tag)`;
+        } else if (
+          isGenericAlbumTag &&
+          (isStandaloneOneTrackSingle || isTwoTrackSingle) &&
+          hinted?.releaseType !== 'soundtrack' &&
+          hinted?.releaseType !== 'live' &&
+          hinted?.releaseType !== 'remix' &&
+          hinted?.releaseType !== 'ep'
+        ) {
+          // Downloaders/taggers commonly write generic RELEASETYPE=album on 1-track singles
+          g.releaseType = 'single';
+          g.releaseTypeSource = 'inferred';
+          g.releaseReason = isExplicitTitleOrFolderSingle
+            ? `Single title/folder marker (raw tag was '${g.releaseTypesRaw.join(', ') || 'album'}')`
+            : `1-track single (track ${maxTrackNum || 1}${maxTrackTotal ? `/${maxTrackTotal}` : ''}; raw tag was '${g.releaseTypesRaw.join(', ') || 'album'}')`;
+        } else if (isExplicitEpOverride) {
+          g.releaseType = 'ep';
+          g.releaseTypeSource = 'inferred';
+          g.releaseReason = `${hinted.reason} (raw tag was '${g.releaseTypesRaw.join(', ') || 'album'}')`;
+        } else {
+          g.releaseType = bestType;
+          g.releaseTypeSource = 'tag';
+          g.releaseReason =
+            g.releaseTypesRaw.length > 0
+              ? `Embedded file tag: ${g.releaseTypesRaw.join(', ')}`
+              : isCompilation
+                ? 'Embedded compilation tag'
+                : `Embedded release tag: ${getReleaseTypeLabel(bestType)}`;
+        }
       } else {
-        const samplePath = g.tracks.find((t) => Boolean(t.relativePath))?.relativePath;
-        const inferred = inferReleaseTypeFromHints({
-          album: g.album,
-          albumArtist: g.artist,
-          relativePath: samplePath,
-          trackNumber: maxTrackNum > 0 ? maxTrackNum : undefined,
-          trackTotal: g.trackTotal,
-          discTotal: g.discTotal,
-          trackCount: g.tracks.length,
-          isCompilation,
-        });
-        g.releaseType = inferred?.releaseType || 'album';
+        g.releaseType = hinted?.releaseType || 'album';
         g.releaseTypeSource = 'inferred';
-        g.releaseReason = inferred?.reason || `${g.tracks.length} tracks`;
+        g.releaseReason = hinted?.reason || `${g.tracks.length} tracks`;
       }
 
       groups.push(g);

@@ -37,6 +37,8 @@ export interface ServerIndexedEntry {
   genres?: string[];
   rating?: string;
   artworkPath?: string;
+  exactArtworkPath?: string;
+  hasEmbeddedCover?: boolean;
   backdropPath?: string;
   logoPath?: string;
   posterUrl?: string;

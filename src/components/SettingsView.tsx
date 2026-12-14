@@ -258,7 +258,6 @@ const NON_FOLDER_LIBRARIES: Array<{ id: string; label: string; hint: string }> =
   { id: 'livetv', label: 'Live TV', hint: 'Shown when M3U channels exist' },
   { id: 'podcasts', label: 'Podcasts', hint: 'Shown when RSS feeds are added' },
   { id: 'collections', label: 'Collections & Offline', hint: 'Shown when collections or pins exist' },
-  { id: 'radio', label: 'Live Radio', hint: 'Preset & custom ICY radio stations' },
   { id: 'grab', label: 'Remote Grab', hint: 'Shown when MediaGrabber bridge is active' },
 ];
 

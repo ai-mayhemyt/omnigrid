@@ -21,7 +21,6 @@ import {
   Music2,
   Podcast,
   QrCode,
-  Radio,
   RefreshCw,
   Search,
   Settings,
@@ -136,8 +135,7 @@ import originalOmniGridLogo from './assets/images/omnigrid_isometric_stack_17963
 import { HomeHub } from './components/HomeHub';
 import { CinemaView } from './components/CinemaView';
 import { LiveTvView } from './components/LiveTvView';
-import { MusicView } from './components/MusicView';
-import { RadioView } from './components/RadioView';
+import { MusicTabId, MusicView } from './components/MusicView';
 import { LibraryView } from './components/LibraryView';
 import { YouTubeView } from './components/YouTubeView';
 import { ShortsView } from './components/ShortsView';
@@ -348,6 +346,14 @@ export default function App() {
     album: string;
     artist: string;
   } | null>(null);
+  const [requestedMusicTab, setRequestedMusicTab] = useState<MusicTabId | null>(null);
+
+  useEffect(() => {
+    if (activePillar === 'radio') {
+      setActivePillar('music');
+      setRequestedMusicTab('radio');
+    }
+  }, [activePillar]);
 
   // Unified Audio Engine State (Music, Live Radio, Audiobooks)
   const audioRef = useRef<HTMLAudioElement | null>(null);
@@ -2297,7 +2303,6 @@ export default function App() {
     { id: 'comics', label: 'Comics', icon: <Layers size={18} />, accent: '#A855F7' },
     { id: 'books', label: 'Books & Audio', icon: <BookOpen size={18} />, accent: '#8B5CF6' },
     { id: 'collections', label: 'Collections & Offline', icon: <FolderHeart size={18} />, accent: '#EC4899' },
-    { id: 'radio', label: 'Live Radio', icon: <Radio size={18} />, accent: '#F59E0B' },
     { id: 'grab', label: 'Remote Grab', icon: <DownloadCloud size={18} />, accent: '#2563EB' },
   ];
 
@@ -2357,6 +2362,171 @@ export default function App() {
     audioSession?.item?.id
       ? lyricsCache[audioSession.item.id] || audioSession.item.localLyricsText || null
       : null;
+
+  const getAudioElement = useCallback(() => audioRef.current, []);
+
+  const navigateToPillar = useCallback((pillar: PillarId) => {
+    if (pillar === 'radio') {
+      setActivePillar('music');
+      setRequestedMusicTab('radio');
+    } else {
+      setActivePillar(pillar);
+    }
+  }, []);
+
+  const progressList = useMemo(() => Object.values(progressMap), [progressMap]);
+
+  const handleHomePlayCinema = useCallback((item: MediaItem) => {
+    setPendingVideoQuality(undefined);
+    setActiveVideo(item);
+  }, []);
+
+  const handleHomeOpenDetail = useCallback((item: MediaItem) => {
+    setDetailMediaItem(item);
+  }, []);
+
+  const handleHomePlayMusic = useCallback(
+    (item: MediaItem) => {
+      setActivePillar('music');
+      startTrack(item, musicItems);
+    },
+    [musicItems, startTrack]
+  );
+
+  const handleHomeOpenMusicAlbum = useCallback((album: string, artist: string) => {
+    setRequestedMusicAlbum({ album, artist });
+    setActivePillar('music');
+  }, []);
+
+  const handleHomePlayAudiobook = useCallback(
+    (item: MediaItem) => {
+      setActivePillar('books');
+      startTrack(item, audiobookItems);
+    },
+    [audiobookItems, startTrack]
+  );
+
+  const handleHomePlayRadio = useCallback(
+    (station: RadioStation) => {
+      setActivePillar('music');
+      setRequestedMusicTab('radio');
+      startRadioStation(station);
+    },
+    [startRadioStation]
+  );
+
+  const handleHomePlayLiveTv = useCallback((ch: LiveTvChannel) => {
+    setPendingLiveTvChannelId(ch.id);
+    setActivePillar('livetv');
+  }, []);
+
+  const handleHomeOpenBook = useCallback((item: MediaItem) => {
+    const isComic =
+      item.sourceLibrary === 'comics' ||
+      item.extension.toLowerCase() === '.cbz' ||
+      item.extension.toLowerCase() === '.cbr';
+    setActivePillar(isComic ? 'comics' : 'books');
+    setExternalOpenBook(item);
+  }, []);
+
+  const handleOpenLocalMediaDialog = useCallback(() => {
+    fileInputRef.current?.click();
+  }, []);
+
+  const handleSaveMusicPlaylist = useCallback(
+    async (payload: Partial<MediaCollection> & { name: string }) => {
+      const next = await saveCollection(payload);
+      setCollections(next);
+    },
+    []
+  );
+
+  const handleDeleteMusicPlaylist = useCallback(async (id: string) => {
+    const next = await deleteCollection(id);
+    setCollections(next);
+  }, []);
+
+  const handleClearRequestedMusicAlbum = useCallback(() => setRequestedMusicAlbum(null), []);
+  const handleClearRequestedMusicTab = useCallback(() => setRequestedMusicTab(null), []);
+  const handleOpenSpotifyPlayer = useCallback(() => setShowSpotifyPlayer(true), []);
+
+  const handlePlayMusicTrack = useCallback(
+    (track: MediaItem, queue: MediaItem[]) => {
+      startTrack(track, queue);
+    },
+    [startTrack]
+  );
+
+  const handleAttachLocalLyrics = useCallback((trackId: string, text: string) => {
+    setLyricsCache((prev) => ({ ...prev, [trackId]: text }));
+  }, []);
+
+  const handleOpenArtistModal = useCallback((name: string) => {
+    setArtistModalName(name);
+  }, []);
+
+  const handleSendToGrabber = useCallback((q: string) => {
+    setPendingGrabUrl(q);
+    setActivePillar('grab');
+  }, []);
+
+  const handleRefreshRadioNowPlaying = useCallback(() => {
+    if (audioSession?.station) pollRadioMetadata(audioSession.station, true);
+  }, [audioSession?.station, pollRadioMetadata]);
+
+  const handleSyncRadioBridge = useCallback(() => {
+    syncRadioState(bridgeSettings);
+  }, [bridgeSettings, syncRadioState]);
+
+  const musicRadioProps = useMemo<NonNullable<React.ComponentProps<typeof MusicView>['radioProps']>>(
+    () => ({
+      stations: radioStations,
+      activeStation: audioSession?.mode === 'radio' ? audioSession.station || null : null,
+      nowPlaying: radioNowPlaying,
+      isPlaying: audioSession?.mode === 'radio' && isAudioPlaying,
+      isRefreshingMeta: isRefreshingRadio,
+      isSyncingBridge: isSyncingRadio,
+      pollIntervalSec: bridgeSettings.radioPollIntervalSec,
+      hiddenCount: effectiveHiddenIds.length,
+      sleepRemainingSec: audioDsp.sleepRemainingSec,
+      onSetSleepMinutes: audioDsp.setSleepTimerMinutes,
+      onCancelSleep: audioDsp.cancelSleepTimer,
+      onOpenArtist: handleOpenArtistModal,
+      onSendToGrabber: handleSendToGrabber,
+      onPlayStation: startRadioStation,
+      onTogglePlay: toggleAudioPlay,
+      onRefreshNowPlaying: handleRefreshRadioNowPlaying,
+      onSyncBridge: handleSyncRadioBridge,
+      onAddCustomStation: handleAddCustomRadioStation,
+      onDeleteStation: handleDeleteRadioStation,
+      onUpdateStation: handleUpdateRadioStation,
+      onRestoreHiddenPresets: handleRestoreRadioPresets,
+    }),
+    [
+      radioStations,
+      audioSession?.mode,
+      audioSession?.station,
+      radioNowPlaying,
+      isAudioPlaying,
+      isRefreshingRadio,
+      isSyncingRadio,
+      bridgeSettings.radioPollIntervalSec,
+      effectiveHiddenIds.length,
+      audioDsp.sleepRemainingSec,
+      audioDsp.setSleepTimerMinutes,
+      audioDsp.cancelSleepTimer,
+      handleOpenArtistModal,
+      handleSendToGrabber,
+      startRadioStation,
+      toggleAudioPlay,
+      handleRefreshRadioNowPlaying,
+      handleSyncRadioBridge,
+      handleAddCustomRadioStation,
+      handleDeleteRadioStation,
+      handleUpdateRadioStation,
+      handleRestoreRadioPresets,
+    ]
+  );
 
   const activeAudioFallbackArtwork = useMemo(() => {
     const active = audioSession?.item;
@@ -2855,7 +3025,8 @@ export default function App() {
                           type="button"
                           onClick={() => {
                             setGlobalQuery('');
-                            setActivePillar('radio');
+                            setActivePillar('music');
+                            setRequestedMusicTab('radio');
                             startRadioStation(station);
                           }}
                           className="flex w-full items-center justify-between gap-3 rounded-lg px-3 py-2 text-left text-xs hover:bg-[#161D2D]"
@@ -3055,40 +3226,19 @@ export default function App() {
               youtubeFolderHint={effectiveYoutubeFolderHint}
               liveTvChannels={liveTvChannels}
               liveTvPrograms={liveTvPrograms}
-              progressList={Object.values(progressMap)}
+              progressList={progressList}
               visibleLibraryIds={visibleLibraryIds}
               customLibraries={customLibraryEntries}
-              onNavigate={setActivePillar}
-              onPlayCinema={(item) => {
-                setPendingVideoQuality(undefined);
-                setActiveVideo(item);
-              }}
-              onOpenDetail={(item) => setDetailMediaItem(item)}
-              onPlayMusic={(item) => {
-                setActivePillar('music');
-                startTrack(item, musicItems);
-              }}
-              onPlayAudiobook={(item) => {
-                setActivePillar('books');
-                startTrack(item, audiobookItems);
-              }}
-              onPlayRadio={(station) => {
-                setActivePillar('radio');
-                startRadioStation(station);
-              }}
-              onPlayLiveTv={(ch) => {
-                setPendingLiveTvChannelId(ch.id);
-                setActivePillar('livetv');
-              }}
-              onOpenBook={(item) => {
-                const isComic =
-                  item.sourceLibrary === 'comics' ||
-                  item.extension.toLowerCase() === '.cbz' ||
-                  item.extension.toLowerCase() === '.cbr';
-                setActivePillar(isComic ? 'comics' : 'books');
-                setExternalOpenBook(item);
-              }}
-              onOpenLocalFiles={() => fileInputRef.current?.click()}
+              onNavigate={navigateToPillar}
+              onPlayCinema={handleHomePlayCinema}
+              onOpenDetail={handleHomeOpenDetail}
+              onPlayMusic={handleHomePlayMusic}
+              onOpenMusicAlbum={handleHomeOpenMusicAlbum}
+              onPlayAudiobook={handleHomePlayAudiobook}
+              onPlayRadio={handleHomePlayRadio}
+              onPlayLiveTv={handleHomePlayLiveTv}
+              onOpenBook={handleHomeOpenBook}
+              onOpenLocalFiles={handleOpenLocalMediaDialog}
             />
           )}
 
@@ -3230,37 +3380,32 @@ export default function App() {
               tracks={musicItems}
               activeTrack={audioSession?.mode === 'music' ? audioSession.item || null : null}
               isPlaying={audioSession?.mode === 'music' && isAudioPlaying}
-              currentTime={audioSession?.mode === 'music' ? audioCurrentTime : 0}
+              getAudioElement={getAudioElement}
               lyricsText={activeLyricsText}
               isRefreshingMetadata={isRefreshingMetadata}
               isFetchingLyrics={isFetchingLyrics}
               requestedAlbumKey={requestedMusicAlbum}
+              requestedTab={requestedMusicTab}
               favoriteIds={profileFavorites}
               playlists={collections}
+              radioProps={musicRadioProps}
               onToggleFavorite={handleToggleFavoriteMedia}
-              onSavePlaylist={async (payload) => {
-                const next = await saveCollection(payload);
-                setCollections(next);
-              }}
-              onDeletePlaylist={async (id) => {
-                const next = await deleteCollection(id);
-                setCollections(next);
-              }}
+              onSavePlaylist={handleSaveMusicPlaylist}
+              onDeletePlaylist={handleDeleteMusicPlaylist}
               onAddToPlaylist={handleAddToCollection}
-              onClearRequestedAlbum={() => setRequestedMusicAlbum(null)}
-              onOpenFullPlayer={() => setShowSpotifyPlayer(true)}
-              onPlayTrack={(track, queue) => startTrack(track, queue)}
+              onClearRequestedAlbum={handleClearRequestedMusicAlbum}
+              onClearRequestedTab={handleClearRequestedMusicTab}
+              onOpenFullPlayer={handleOpenSpotifyPlayer}
+              onPlayTrack={handlePlayMusicTrack}
               onPlayNext={handlePlayNextAudio}
               onAddToQueue={handleAddAudioToQueue}
               onTogglePlay={toggleAudioPlay}
               onSeekTo={handleSeekAudio}
-              onAttachLocalLyrics={(trackId, text) =>
-                setLyricsCache((prev) => ({ ...prev, [trackId]: text }))
-              }
+              onAttachLocalLyrics={handleAttachLocalLyrics}
               onFetchLyrics={handleFetchLyricsForTrack}
-              onOpenLocalFiles={() => fileInputRef.current?.click()}
+              onOpenLocalFiles={handleOpenLocalMediaDialog}
               onRefreshMetadata={handleRefreshAllMetadata}
-              onOpenArtist={(name) => setArtistModalName(name)}
+              onOpenArtist={handleOpenArtistModal}
             />
           )}
 
@@ -3325,37 +3470,6 @@ export default function App() {
               }}
               onOpenRoulette={() => setShowRouletteModal(true)}
               onOpenRequests={() => setShowRequestsModal(true)}
-            />
-          )}
-
-          {activePillar === 'radio' && (
-            <RadioView
-              stations={radioStations}
-              activeStation={audioSession?.mode === 'radio' ? audioSession.station || null : null}
-              nowPlaying={radioNowPlaying}
-              isPlaying={audioSession?.mode === 'radio' && isAudioPlaying}
-              isRefreshingMeta={isRefreshingRadio}
-              isSyncingBridge={isSyncingRadio}
-              pollIntervalSec={bridgeSettings.radioPollIntervalSec}
-              hiddenCount={effectiveHiddenIds.length}
-              sleepRemainingSec={audioDsp.sleepRemainingSec}
-              onSetSleepMinutes={audioDsp.setSleepTimerMinutes}
-              onCancelSleep={audioDsp.cancelSleepTimer}
-              onOpenArtist={(name) => setArtistModalName(name)}
-              onSendToGrabber={(q) => {
-                setPendingGrabUrl(q);
-                setActivePillar('grab');
-              }}
-              onPlayStation={startRadioStation}
-              onTogglePlay={toggleAudioPlay}
-              onRefreshNowPlaying={() => {
-                if (audioSession?.station) pollRadioMetadata(audioSession.station, true);
-              }}
-              onSyncBridge={() => syncRadioState(bridgeSettings)}
-              onAddCustomStation={handleAddCustomRadioStation}
-              onDeleteStation={handleDeleteRadioStation}
-              onUpdateStation={handleUpdateRadioStation}
-              onRestoreHiddenPresets={handleRestoreRadioPresets}
             />
           )}
 
@@ -3440,7 +3554,7 @@ export default function App() {
                   tracks={activeCustomLibrary.items}
                   activeTrack={audioSession?.mode === 'music' ? audioSession.item || null : null}
                   isPlaying={audioSession?.mode === 'music' && isAudioPlaying}
-                  currentTime={audioSession?.mode === 'music' ? audioCurrentTime : 0}
+                  getAudioElement={getAudioElement}
                   lyricsText={activeLyricsText}
                   isRefreshingMetadata={isRefreshingMetadata}
                   isFetchingLyrics={isFetchingLyrics}
@@ -3448,29 +3562,21 @@ export default function App() {
                   favoriteIds={profileFavorites}
                   playlists={collections}
                   onToggleFavorite={handleToggleFavoriteMedia}
-                  onSavePlaylist={async (payload) => {
-                    const next = await saveCollection(payload);
-                    setCollections(next);
-                  }}
-                  onDeletePlaylist={async (id) => {
-                    const next = await deleteCollection(id);
-                    setCollections(next);
-                  }}
+                  onSavePlaylist={handleSaveMusicPlaylist}
+                  onDeletePlaylist={handleDeleteMusicPlaylist}
                   onAddToPlaylist={handleAddToCollection}
-                  onClearRequestedAlbum={() => setRequestedMusicAlbum(null)}
-                  onOpenFullPlayer={() => setShowSpotifyPlayer(true)}
-                  onPlayTrack={(track, queue) => startTrack(track, queue)}
+                  onClearRequestedAlbum={handleClearRequestedMusicAlbum}
+                  onOpenFullPlayer={handleOpenSpotifyPlayer}
+                  onPlayTrack={handlePlayMusicTrack}
                   onPlayNext={handlePlayNextAudio}
                   onAddToQueue={handleAddAudioToQueue}
                   onTogglePlay={toggleAudioPlay}
                   onSeekTo={handleSeekAudio}
-                  onAttachLocalLyrics={(trackId, text) =>
-                    setLyricsCache((prev) => ({ ...prev, [trackId]: text }))
-                  }
+                  onAttachLocalLyrics={handleAttachLocalLyrics}
                   onFetchLyrics={handleFetchLyricsForTrack}
-                  onOpenLocalFiles={() => fileInputRef.current?.click()}
+                  onOpenLocalFiles={handleOpenLocalMediaDialog}
                   onRefreshMetadata={handleRefreshAllMetadata}
-                  onOpenArtist={(name) => setArtistModalName(name)}
+                  onOpenArtist={handleOpenArtistModal}
                 />
               )}
 
@@ -3959,9 +4065,14 @@ export default function App() {
         }
         onPlaybackRateChange={setAudiobookRate}
         onOpenLyricsOrDeck={() => {
-          if (audioSession?.mode === 'radio') setActivePillar('radio');
-          else if (audioSession?.mode === 'audiobook') setActivePillar('books');
-          else setActivePillar('music');
+          if (audioSession?.mode === 'radio') {
+            setActivePillar('music');
+            setRequestedMusicTab('radio');
+          } else if (audioSession?.mode === 'audiobook') {
+            setActivePillar('books');
+          } else {
+            setActivePillar('music');
+          }
         }}
         onOpenFullPlayer={() => setShowSpotifyPlayer(true)}
         onGoToAlbum={handleOpenAlbumFromTrack}
@@ -4068,7 +4179,8 @@ export default function App() {
           setActivePillar('livetv');
         }}
         onPlayRadio={(st) => {
-          setActivePillar('radio');
+          setActivePillar('music');
+          setRequestedMusicTab('radio');
           startRadioStation(st);
         }}
         onPlayPodcast={(ep, feed) => {
