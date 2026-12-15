@@ -120,6 +120,8 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
   const [epubWidth, setEpubWidth] = useState<'narrow' | 'normal' | 'wide'>('normal');
   const [epubSerif, setEpubSerif] = useState(true);
   const [showToc, setShowToc] = useState(true);
+  const [showEpubSearch, setShowEpubSearch] = useState(false);
+  const [epubSearchQuery, setEpubSearchQuery] = useState('');
   const [showNotesPanel, setShowNotesPanel] = useState(false);
   const [noteInput, setNoteInput] = useState('');
   const [selectedHighlightExcerpt, setSelectedHighlightExcerpt] = useState('');
@@ -174,6 +176,8 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
       setEpubLoading(true);
       setEpubError(null);
       setEpubChapters([]);
+      setShowEpubSearch(false);
+      setEpubSearchQuery('');
       const saved = readingProgressMap[item.id];
       setEpubChapterIdx(saved?.chapterIndex || 0);
       try {
@@ -434,6 +438,89 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
   };
 
   const activeBookNotes = activeEpub ? epubNotesMap[activeEpub.id] || [] : [];
+
+  const epubReadingStats = React.useMemo(() => {
+    if (epubChapters.length === 0) {
+      return { totalWords: 0, remainingWords: 0, progressPct: 0, remainingMin: 0 };
+    }
+    const chapterWords = epubChapters.map((ch) =>
+      ch.blocks.reduce(
+        (sum, b) => sum + (b.text ? b.text.trim().split(/\s+/).filter(Boolean).length : 0),
+        0
+      )
+    );
+    const totalWords = chapterWords.reduce((a, b) => a + b, 0);
+    const completedWords = chapterWords
+      .slice(0, epubChapterIdx)
+      .reduce((a, b) => a + b, 0);
+    const currentWords = chapterWords[epubChapterIdx] || 0;
+    const remainingWords = Math.max(0, totalWords - completedWords);
+    const progressPct =
+      totalWords > 0
+        ? Math.min(100, Math.round(((completedWords + currentWords * 0.5) / totalWords) * 100))
+        : Math.round(((epubChapterIdx + 1) / epubChapters.length) * 100);
+    const remainingMin = Math.max(1, Math.round(remainingWords / 220));
+    return { totalWords, remainingWords, progressPct, remainingMin };
+  }, [epubChapters, epubChapterIdx]);
+
+  const epubSearchMatches = React.useMemo(() => {
+    const q = epubSearchQuery.trim().toLowerCase();
+    if (q.length < 2 || epubChapters.length === 0) return [];
+    const matches: Array<{
+      chapterIndex: number;
+      chapterTitle: string;
+      blockIndex: number;
+      snippet: string;
+    }> = [];
+    for (let cIdx = 0; cIdx < epubChapters.length; cIdx += 1) {
+      const ch = epubChapters[cIdx];
+      for (let bIdx = 0; bIdx < ch.blocks.length; bIdx += 1) {
+        const txt = ch.blocks[bIdx].text || '';
+        const hitPos = txt.toLowerCase().indexOf(q);
+        if (hitPos >= 0) {
+          const start = Math.max(0, hitPos - 36);
+          const end = Math.min(txt.length, hitPos + q.length + 64);
+          const snippet = `${start > 0 ? '...' : ''}${txt.slice(start, end)}${end < txt.length ? '...' : ''}`;
+          matches.push({
+            chapterIndex: cIdx,
+            chapterTitle: ch.title || `Chapter ${cIdx + 1}`,
+            blockIndex: bIdx,
+            snippet,
+          });
+          if (matches.length >= 60) return matches;
+        }
+      }
+    }
+    return matches;
+  }, [epubChapters, epubSearchQuery]);
+
+  const renderHighlightedText = (text: string, query: string): React.ReactNode => {
+    const clean = query.trim();
+    if (clean.length < 2) return text;
+    const lower = text.toLowerCase();
+    const target = clean.toLowerCase();
+    const parts: React.ReactNode[] = [];
+    let cursor = 0;
+    let matchIdx = lower.indexOf(target, cursor);
+    let keyCounter = 0;
+    while (matchIdx >= 0) {
+      if (matchIdx > cursor) {
+        parts.push(text.slice(cursor, matchIdx));
+      }
+      parts.push(
+        <mark
+          key={`hl_${keyCounter++}`}
+          className="rounded bg-[#F59E0B]/35 px-0.5 text-inherit ring-1 ring-[#F59E0B]/50"
+        >
+          {text.slice(matchIdx, matchIdx + clean.length)}
+        </mark>
+      );
+      cursor = matchIdx + clean.length;
+      matchIdx = lower.indexOf(target, cursor);
+    }
+    if (cursor < text.length) parts.push(text.slice(cursor));
+    return parts.length > 0 ? parts : text;
+  };
 
   const saveEpubNote = (excerpt: string, note: string) => {
     if (!activeEpub || (!excerpt.trim() && !note.trim())) return;
@@ -716,9 +803,13 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                 <p className="truncate font-display text-sm font-semibold text-[#F1F5F9]">
                   {activeEpub.title}
                 </p>
-                <p className="font-mono-data truncate text-xs text-[#94A3B8]">
+                <p className="font-mono-data tabular-nums truncate text-xs text-[#94A3B8]">
                   {epubChapters.length > 0
-                    ? `Chapter ${epubChapterIdx + 1} of ${epubChapters.length}`
+                    ? `Chapter ${epubChapterIdx + 1} of ${epubChapters.length} · ${epubReadingStats.progressPct}% · ~${
+                        epubReadingStats.remainingMin >= 60
+                          ? `${Math.floor(epubReadingStats.remainingMin / 60)}h ${epubReadingStats.remainingMin % 60}m`
+                          : `${epubReadingStats.remainingMin}m`
+                      } left`
                     : 'EPUB Reader'}
                 </p>
               </div>
@@ -850,6 +941,20 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
 
               <button
                 type="button"
+                onClick={() => setShowEpubSearch((v) => !v)}
+                className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-xs font-medium ${
+                  showEpubSearch
+                    ? 'border-[#F59E0B] bg-[#F59E0B]/20 text-[#FCD34D]'
+                    : 'border-[#1E293B] bg-[#111622] text-[#CBD5E1] hover:text-white'
+                }`}
+                title="Search inside this book"
+              >
+                <Search size={13} />
+                Search
+              </button>
+
+              <button
+                type="button"
                 onClick={() => setShowNotesPanel((v) => !v)}
                 className={`rounded-lg border px-2.5 py-1 text-xs font-medium ${
                   showNotesPanel
@@ -873,6 +978,74 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
               </button>
             </div>
           </div>
+
+          {epubChapters.length > 0 && (
+            <div className="h-0.5 w-full bg-[#111622]">
+              <div
+                className="h-full bg-[#8B5CF6] transition-[width] duration-200"
+                style={{ width: `${epubReadingStats.progressPct}%` }}
+              />
+            </div>
+          )}
+
+          {showEpubSearch && (
+            <div className="border-b border-[#1E293B] bg-[#090D15] px-4 py-2.5 space-y-2">
+              <div className="flex items-center gap-2">
+                <Search size={14} className="text-[#94A3B8]" />
+                <input
+                  type="text"
+                  autoFocus
+                  value={epubSearchQuery}
+                  onChange={(e) => setEpubSearchQuery(e.target.value)}
+                  placeholder="Search words or phrases inside this book..."
+                  className="h-8 flex-1 rounded-lg border border-[#1E293B] bg-[#07090F] px-3 text-xs text-white placeholder:text-[#64748B] focus:border-[#F59E0B] focus:outline-none"
+                />
+                {epubSearchQuery.trim().length >= 2 && (
+                  <span className="font-mono-data tabular-nums text-xs text-[#94A3B8]">
+                    {epubSearchMatches.length}
+                    {epubSearchMatches.length >= 60 ? '+' : ''} match
+                    {epubSearchMatches.length === 1 ? '' : 'es'}
+                  </span>
+                )}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setEpubSearchQuery('');
+                    setShowEpubSearch(false);
+                  }}
+                  aria-label="Close in-book search"
+                  className="rounded-md p-1 text-[#94A3B8] hover:text-white"
+                >
+                  <X size={14} />
+                </button>
+              </div>
+              {epubSearchQuery.trim().length >= 2 && (
+                <div className="max-h-44 overflow-y-auto divide-y divide-[#1E293B] rounded-lg border border-[#1E293B] bg-[#07090F]">
+                  {epubSearchMatches.length === 0 ? (
+                    <p className="px-3 py-3 text-xs text-[#64748B]">
+                      No matches found for "{epubSearchQuery.trim()}".
+                    </p>
+                  ) : (
+                    epubSearchMatches.map((m, i) => (
+                      <button
+                        key={`${m.chapterIndex}_${m.blockIndex}_${i}`}
+                        type="button"
+                        onClick={() => setEpubChapterIdx(m.chapterIndex)}
+                        className="flex w-full items-start justify-between gap-3 px-3 py-2 text-left text-xs hover:bg-[#111622]"
+                      >
+                        <span className="line-clamp-1 text-[#E2E8F0]">
+                          {renderHighlightedText(m.snippet, epubSearchQuery)}
+                        </span>
+                        <span className="font-mono-data shrink-0 text-[11px] text-[#F59E0B]">
+                          {m.chapterTitle}
+                        </span>
+                      </button>
+                    ))
+                  )}
+                </div>
+              )}
+            </div>
+          )}
 
           {/* Reader Body */}
           <div className="flex min-h-0 flex-1">
@@ -927,24 +1100,28 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                       (n) => n.chapterIndex === epubChapterIdx && n.excerpt && block.text.includes(n.excerpt)
                     );
                     const isSpoken = ttsBlockIdx === idx && ttsPlaying;
+                    const blockContent =
+                      showEpubSearch && epubSearchQuery.trim().length >= 2
+                        ? renderHighlightedText(block.text, epubSearchQuery)
+                        : block.text;
                     if (block.tag === 'h1') {
                       return (
                         <h1 key={idx} className={`font-display text-2xl font-bold pt-2 ${isSpoken ? 'rounded bg-emerald-500/15 px-2' : ''}`}>
-                          {block.text}
+                          {blockContent}
                         </h1>
                       );
                     }
                     if (block.tag === 'h2') {
                       return (
                         <h2 key={idx} className={`font-display text-xl font-semibold pt-2 ${isSpoken ? 'rounded bg-emerald-500/15 px-2' : ''}`}>
-                          {block.text}
+                          {blockContent}
                         </h2>
                       );
                     }
                     if (block.tag === 'h3') {
                       return (
                         <h3 key={idx} className={`font-display text-lg font-semibold pt-1 ${isSpoken ? 'rounded bg-emerald-500/15 px-2' : ''}`}>
-                          {block.text}
+                          {blockContent}
                         </h3>
                       );
                     }
@@ -954,14 +1131,14 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                           key={idx}
                           className={`rounded-lg border border-current/15 bg-current/5 p-4 italic opacity-90 ${isSpoken ? 'ring-1 ring-emerald-400' : ''}`}
                         >
-                          {block.text}
+                          {blockContent}
                         </blockquote>
                       );
                     }
                     if (block.tag === 'li') {
                       return (
                         <p key={idx} className={`pl-5 ${isSpoken ? 'rounded bg-emerald-500/15' : ''}`}>
-                          • {block.text}
+                          • {blockContent}
                         </p>
                       );
                     }
@@ -979,7 +1156,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                           isHighlighted ? 'border-l-2 border-[#8B5CF6] bg-[#8B5CF6]/15 pl-3' : ''
                         } ${isSpoken ? 'ring-1 ring-emerald-400/70 bg-emerald-500/15' : ''}`}
                       >
-                        {block.text}
+                        {blockContent}
                       </p>
                     );
                   })}

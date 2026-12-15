@@ -1,8 +1,9 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Disc3,
   FileText,
   Heart,
+  ListMusic,
   Maximize2,
   Pause,
   Play,
@@ -50,6 +51,7 @@ interface PersistentAudioDockProps {
   onOpenLyricsOrDeck: () => void;
   onOpenFullPlayer?: () => void;
   onOpenAudioControls?: () => void;
+  onSelectQueueTrack?: (track: MediaItem, queue: MediaItem[]) => void;
   onGoToAlbum?: (item: MediaItem) => void;
   onOpenArtist?: (artistName: string) => void;
   onClose: () => void;
@@ -84,11 +86,38 @@ export const PersistentAudioDock: React.FC<PersistentAudioDockProps> = ({
   onOpenLyricsOrDeck,
   onOpenFullPlayer,
   onOpenAudioControls,
+  onSelectQueueTrack,
   onGoToAlbum,
   onOpenArtist,
   onClose,
 }) => {
   const [showRemaining, setShowRemaining] = useState(false);
+  const [showQueuePopover, setShowQueuePopover] = useState(false);
+  const queueContainerRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!session || session.mode === 'radio' || !session.queue?.length) {
+      setShowQueuePopover(false);
+    }
+  }, [session]);
+
+  useEffect(() => {
+    if (!showQueuePopover) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setShowQueuePopover(false);
+    };
+    const onPointerDown = (e: MouseEvent) => {
+      if (queueContainerRef.current && !queueContainerRef.current.contains(e.target as Node)) {
+        setShowQueuePopover(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('mousedown', onPointerDown);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('mousedown', onPointerDown);
+    };
+  }, [showQueuePopover]);
 
   if (!session) return null;
 
@@ -350,6 +379,90 @@ export const PersistentAudioDock: React.FC<PersistentAudioDockProps> = ({
                   : 'EQ'}
               </span>
             </button>
+          )}
+
+          {!isRadio && session.queue && session.queue.length > 1 && onSelectQueueTrack && (
+            <div ref={queueContainerRef} className="relative">
+              <button
+                type="button"
+                onClick={() => setShowQueuePopover((v) => !v)}
+                aria-label="Toggle Up Next Queue"
+                aria-expanded={showQueuePopover}
+                className={`inline-flex h-8 items-center gap-1 rounded-lg border px-2.5 text-xs whitespace-nowrap shrink-0 ${
+                  showQueuePopover
+                    ? 'border-[#06B6D4] bg-[#06B6D4]/15 text-[#22D3EE]'
+                    : 'border-[#1E293B] bg-[#111622] text-[#94A3B8] hover:text-white'
+                }`}
+              >
+                <ListMusic size={13} />
+                <span className="font-mono-data">{session.queue.length}</span>
+              </button>
+
+              {showQueuePopover && (
+                <div
+                  role="dialog"
+                  aria-label="Up Next Queue"
+                  className="absolute right-0 bottom-full z-50 mb-2 w-80 max-w-[calc(100vw-2rem)] overflow-hidden rounded-xl border border-[#1E293B] bg-[#0B0F18]/98 shadow-2xl backdrop-blur-md"
+                >
+                  <div className="flex items-center justify-between border-b border-[#1E293B] px-3.5 py-2.5">
+                    <span className="font-display text-xs font-semibold tracking-wide text-[#F1F5F9] uppercase">
+                      Play Queue ({session.queue.length})
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setShowQueuePopover(false)}
+                      aria-label="Close Queue"
+                      className="text-[#94A3B8] hover:text-white"
+                    >
+                      <X size={13} />
+                    </button>
+                  </div>
+                  <div className="max-h-72 divide-y divide-[#1E293B]/60 overflow-y-auto p-1.5">
+                    {session.queue.map((qTrack, qIdx) => {
+                      const isCurrent = session.item?.id === qTrack.id;
+                      return (
+                        <button
+                          key={`${qTrack.id}_${qIdx}`}
+                          type="button"
+                          onClick={() => {
+                            onSelectQueueTrack(qTrack, session.queue!);
+                            setShowQueuePopover(false);
+                          }}
+                          className={`flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left transition-colors ${
+                            isCurrent
+                              ? 'bg-[#06B6D4]/15 text-[#22D3EE]'
+                              : 'text-[#CBD5E1] hover:bg-[#111622]'
+                          }`}
+                        >
+                          <span className="font-mono-data w-5 shrink-0 text-[11px] text-[#94A3B8]">
+                            {qIdx + 1}
+                          </span>
+                          <MediaArtwork
+                            src={qTrack.artworkUrl}
+                            fallbackSrc={fallbackArtworkUrl}
+                            alt={qTrack.title}
+                            kind={kind}
+                            className="h-8 w-8 shrink-0 rounded border border-[#1E293B]"
+                            iconSize={12}
+                          />
+                          <div className="min-w-0 flex-1">
+                            <p className="truncate text-xs font-medium">{qTrack.title}</p>
+                            <p className="truncate text-[11px] text-[#94A3B8]">
+                              {qTrack.artist || qTrack.album || 'Track'}
+                            </p>
+                          </div>
+                          {qTrack.durationSec ? (
+                            <span className="font-mono-data shrink-0 text-[10px] text-[#94A3B8]">
+                              {formatDuration(qTrack.durationSec)}
+                            </span>
+                          ) : null}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+            </div>
           )}
 
           {!isRadio && onOpenFullPlayer && (

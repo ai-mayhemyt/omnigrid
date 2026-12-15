@@ -2567,6 +2567,43 @@ export default function App() {
     setActivePillar('grab');
   }, []);
 
+  const handlePlayCollectionQueue = useCallback(
+    (items: MediaItem[], shuffleQueue = false) => {
+      if (items.length === 0) return;
+      const ordered = [...items];
+      if (shuffleQueue && ordered.length > 1) {
+        for (let i = ordered.length - 1; i > 0; i -= 1) {
+          const j = Math.floor(Math.random() * (i + 1));
+          const tmp = ordered[i];
+          ordered[i] = ordered[j];
+          ordered[j] = tmp;
+        }
+      }
+      const audioOnly = ordered.filter((it) => it.kind === 'music' || it.kind === 'audiobook');
+      if (audioOnly.length > 0 && audioOnly.length >= ordered.length / 2) {
+        const first = audioOnly[0];
+        setActivePillar(first.kind === 'audiobook' ? 'books' : 'music');
+        startTrack(first, audioOnly);
+        return;
+      }
+      const first = ordered[0];
+      if (first.kind === 'cinema') {
+        setPendingVideoQuality(undefined);
+        setActiveVideo(first);
+      } else if (first.kind === 'music') {
+        setActivePillar('music');
+        startTrack(first, musicItems);
+      } else if (first.kind === 'audiobook') {
+        setActivePillar('books');
+        startTrack(first, audiobookItems);
+      } else {
+        setActivePillar('books');
+        setExternalOpenBook(first);
+      }
+    },
+    [audiobookItems, musicItems, startTrack]
+  );
+
   const handleRefreshRadioNowPlaying = useCallback(() => {
     if (audioSession?.station) pollRadioMetadata(audioSession.station, true);
   }, [audioSession?.station, pollRadioMetadata]);
@@ -3562,6 +3599,11 @@ export default function App() {
                   }, 350);
                 }
               }}
+              onPlayQueue={(feed: PodcastFeed, episodes: PodcastEpisode[]) => {
+                if (episodes.length === 0) return;
+                const queue = episodes.map((e) => podcastEpisodeToMediaItem(feed, e));
+                startTrack(queue[0], queue);
+              }}
               onTogglePlay={toggleAudioPlay}
             />
           )}
@@ -3596,6 +3638,7 @@ export default function App() {
                   setExternalOpenBook(item);
                 }
               }}
+              onPlayCollectionQueue={handlePlayCollectionQueue}
               onUnpinOffline={offlineMedia.unpinMediaOffline}
               onClearOffline={offlineMedia.clearAllOfflineMedia}
               onSendToGrabber={(queryOrTitle) => {
@@ -4232,6 +4275,7 @@ export default function App() {
           }
         }}
         onOpenFullPlayer={() => setShowSpotifyPlayer(true)}
+        onSelectQueueTrack={(track, queue) => startTrack(track, queue)}
         onGoToAlbum={handleOpenAlbumFromTrack}
         onOpenArtist={(name) => setArtistModalName(name)}
         onClose={() => {
@@ -4349,6 +4393,7 @@ export default function App() {
           startTrack(podcastEpisodeToMediaItem(feed, ep), q);
         }}
         onOpenCollections={() => setActivePillar('collections')}
+        onSendToGrabber={handleSendToGrabber}
       />
 
       <UploadModal

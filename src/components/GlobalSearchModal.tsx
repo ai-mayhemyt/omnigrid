@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   BookOpen,
   Clock,
+  DownloadCloud,
   Film,
   Headphones,
   Layers,
@@ -66,6 +67,7 @@ interface GlobalSearchModalProps {
   onPlayRadio: (st: RadioStation) => void;
   onPlayPodcast: (ep: PodcastEpisode, feed: PodcastFeed) => void;
   onOpenCollections: () => void;
+  onSendToGrabber?: (queryOrUrl: string) => void;
 }
 
 export const GlobalSearchModal: React.FC<GlobalSearchModalProps> = ({
@@ -87,6 +89,7 @@ export const GlobalSearchModal: React.FC<GlobalSearchModalProps> = ({
   onPlayRadio,
   onPlayPodcast,
   onOpenCollections,
+  onSendToGrabber,
 }) => {
   const [query, setQuery] = useState('');
   const [scope, setScope] = useState<SearchScope>('all');
@@ -467,9 +470,26 @@ export const GlobalSearchModal: React.FC<GlobalSearchModalProps> = ({
 
         <div className="max-h-[58vh] overflow-y-auto p-2">
           {results.length === 0 ? (
-            <p className="py-10 text-center text-sm text-[#64748B]">
-              No matching media, channels, or collections found.
-            </p>
+            <div className="flex flex-col items-center gap-3 py-10 text-center">
+              <p className="text-sm text-[#64748B]">
+                No matching media, channels, or collections found.
+              </p>
+              {onSendToGrabber && query.trim().length >= 2 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const clean = query.trim();
+                    recordSearchTerm(clean);
+                    onClose();
+                    onSendToGrabber(clean);
+                  }}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-[#06B6D4]/50 bg-[#06B6D4]/15 px-3.5 py-2 text-xs font-semibold text-[#67E8F9] hover:bg-[#06B6D4]/25 whitespace-nowrap"
+                >
+                  <DownloadCloud size={14} />
+                  Grab "{query.trim()}" in Remote Grab
+                </button>
+              )}
+            </div>
           ) : (
             results.map((r, idx) => (
               <button

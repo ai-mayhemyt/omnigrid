@@ -9,6 +9,7 @@ import {
   Film,
   Folder,
   FolderOpen,
+  Music,
   Play,
   Plus,
   Radio,
@@ -19,6 +20,7 @@ import {
   Trash2,
   UserCheck,
   UserPlus,
+  X,
   Youtube,
 } from 'lucide-react';
 import {
@@ -133,6 +135,10 @@ export const YouTubeView: React.FC<YouTubeViewProps> = ({
   const [liveUrlInput, setLiveUrlInput] = useState('');
   const [recentSearch, setRecentSearch] = useState('');
   const [recentSort, setRecentSort] = useState<'recent' | 'title' | 'size'>('recent');
+  const [feedSearch, setFeedSearch] = useState('');
+  const [feedChannelFilter, setFeedChannelFilter] = useState<string>('all');
+  const [shortsFeedSearch, setShortsFeedSearch] = useState('');
+  const [shortsChannelFilter, setShortsChannelFilter] = useState<string>('all');
   const [activeEmbed, setActiveEmbed] = useState<ActiveEmbed | null>(null);
   const [grabStatusMap, setGrabStatusMap] = useState<Record<string, 'queued' | 'error'>>({});
   const [grabNotice, setGrabNotice] = useState<string | null>(null);
@@ -275,6 +281,65 @@ export const YouTubeView: React.FC<YouTubeViewProps> = ({
       ),
     [downloadedVideos]
   );
+
+  const feedChannelOptions = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const entry of allLatestVideos) {
+      if (!map.has(entry.channel.channelId)) {
+        map.set(entry.channel.channelId, entry.channel.title);
+      }
+    }
+    return Array.from(map.entries()).map(([id, title]) => ({ id, title }));
+  }, [allLatestVideos]);
+
+  const filteredLatestVideos = useMemo(() => {
+    const q = feedSearch.trim().toLowerCase();
+    return allLatestVideos.filter(({ channel, video }) => {
+      if (feedChannelFilter !== 'all' && channel.channelId !== feedChannelFilter) return false;
+      if (!q) return true;
+      return (
+        video.title.toLowerCase().includes(q) ||
+        channel.title.toLowerCase().includes(q) ||
+        channel.handle.toLowerCase().includes(q)
+      );
+    });
+  }, [allLatestVideos, feedSearch, feedChannelFilter]);
+
+  const shortsChannelOptions = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const entry of allChannelShorts) {
+      if (!map.has(entry.channel.channelId)) {
+        map.set(entry.channel.channelId, entry.channel.title);
+      }
+    }
+    return Array.from(map.entries()).map(([id, title]) => ({ id, title }));
+  }, [allChannelShorts]);
+
+  const filteredChannelShorts = useMemo(() => {
+    if (shortsChannelFilter === '__local__') return [];
+    const q = shortsFeedSearch.trim().toLowerCase();
+    return allChannelShorts.filter(({ channel, short }) => {
+      if (shortsChannelFilter !== 'all' && channel.channelId !== shortsChannelFilter) return false;
+      if (!q) return true;
+      return (
+        short.title.toLowerCase().includes(q) ||
+        channel.title.toLowerCase().includes(q) ||
+        channel.handle.toLowerCase().includes(q)
+      );
+    });
+  }, [allChannelShorts, shortsFeedSearch, shortsChannelFilter]);
+
+  const filteredLocalShorts = useMemo(() => {
+    if (shortsChannelFilter !== 'all' && shortsChannelFilter !== '__local__') return [];
+    const q = shortsFeedSearch.trim().toLowerCase();
+    if (!q) return localShortsItems;
+    return localShortsItems.filter(
+      (item) =>
+        getCleanMediaTitle(item).toLowerCase().includes(q) ||
+        item.title.toLowerCase().includes(q) ||
+        (item.relativePath || '').toLowerCase().includes(q)
+    );
+  }, [localShortsItems, shortsFeedSearch, shortsChannelFilter]);
 
   const channelDownloadedVideos = useMemo(() => {
     if (!selectedChannel) return [];
@@ -1017,39 +1082,161 @@ export const YouTubeView: React.FC<YouTubeViewProps> = ({
 
           {/* TAB 3: LATEST YOUTUBE UPLOADS */}
           {tab === 'videos' && (
-            <div className="grid grid-cols-1 gap-5 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
-              {allLatestVideos.length === 0 ? (
-                <div className="col-span-full rounded-xl border border-[#1E293B] bg-[#111622] p-12 text-center text-sm text-[#94A3B8]">
-                  Sync your YouTube folder channels or add a channel above to view its live YouTube
-                  uploads.
+            <div className="space-y-4">
+              {allLatestVideos.length > 0 && (
+                <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+                  <div className="flex flex-1 flex-wrap items-center gap-2">
+                    <div className="relative min-w-[200px] flex-1 max-w-sm">
+                      <Search
+                        size={14}
+                        className="pointer-events-none absolute top-1/2 left-3 -translate-y-1/2 text-[#94A3B8]"
+                      />
+                      <input
+                        type="text"
+                        value={feedSearch}
+                        onChange={(e) => setFeedSearch(e.target.value)}
+                        placeholder="Search feed titles or channels..."
+                        className="h-9 w-full rounded-lg border border-[#1E293B] bg-[#111622] pr-8 pl-9 text-xs text-[#F1F5F9] placeholder:text-[#94A3B8]/60"
+                      />
+                      {feedSearch && (
+                        <button
+                          type="button"
+                          onClick={() => setFeedSearch('')}
+                          aria-label="Clear feed search"
+                          className="absolute top-1/2 right-2.5 -translate-y-1/2 text-[#94A3B8] hover:text-white"
+                        >
+                          <X size={13} />
+                        </button>
+                      )}
+                    </div>
+                    <select
+                      aria-label="Filter YouTube Feed by Channel"
+                      value={feedChannelFilter}
+                      onChange={(e) => setFeedChannelFilter(e.target.value)}
+                      className="h-9 rounded-lg border border-[#1E293B] bg-[#111622] px-3 text-xs text-[#F1F5F9]"
+                    >
+                      <option value="all">All Followed Channels ({feedChannelOptions.length})</option>
+                      {feedChannelOptions.map((opt) => (
+                        <option key={opt.id} value={opt.id}>
+                          {opt.title}
+                        </option>
+                      ))}
+                    </select>
+                    {(feedSearch || feedChannelFilter !== 'all') && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setFeedSearch('');
+                          setFeedChannelFilter('all');
+                        }}
+                        className="h-9 rounded-lg border border-[#1E293B] bg-[#111622] px-3 text-xs text-[#94A3B8] hover:text-white whitespace-nowrap shrink-0"
+                      >
+                        Reset
+                      </button>
+                    )}
+                  </div>
+                  <p className="font-mono-data text-xs text-[#94A3B8]">
+                    {filteredLatestVideos.length} of {allLatestVideos.length} uploads
+                  </p>
                 </div>
-              ) : (
-                allLatestVideos.map(({ channel, video }) => (
-                  <VideoFeedCard
-                    key={`${channel.channelId}_${video.videoId}`}
-                    video={video}
-                    channelTitle={channel.title}
-                    channelAvatar={channel.avatarUrl}
-                    grabStatus={grabStatusMap[video.videoId]}
-                    onWatch={() =>
-                      setActiveEmbed({
-                        videoId: video.videoId,
-                        title: video.title,
-                        channelTitle: channel.title,
-                        url: video.url,
-                      })
-                    }
-                    onGrab={() => handleGrabToMediaGrabber(video.url, video.videoId, video.title)}
-                    formatDate={formatDate}
-                  />
-                ))
               )}
+
+              <div className="grid grid-cols-1 gap-5 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
+                {allLatestVideos.length === 0 ? (
+                  <div className="col-span-full rounded-xl border border-[#1E293B] bg-[#111622] p-12 text-center text-sm text-[#94A3B8]">
+                    Sync your YouTube folder channels or add a channel above to view its live YouTube
+                    uploads.
+                  </div>
+                ) : filteredLatestVideos.length === 0 ? (
+                  <div className="col-span-full rounded-xl border border-[#1E293B] bg-[#111622] p-10 text-center text-sm text-[#94A3B8]">
+                    No uploads match the active search or channel filter.
+                  </div>
+                ) : (
+                  filteredLatestVideos.map(({ channel, video }) => (
+                    <VideoFeedCard
+                      key={`${channel.channelId}_${video.videoId}`}
+                      video={video}
+                      channelTitle={channel.title}
+                      channelAvatar={channel.avatarUrl}
+                      grabStatus={grabStatusMap[video.videoId]}
+                      audioGrabStatus={grabStatusMap[`${video.videoId}_audio`]}
+                      onWatch={() =>
+                        setActiveEmbed({
+                          videoId: video.videoId,
+                          title: video.title,
+                          channelTitle: channel.title,
+                          url: video.url,
+                        })
+                      }
+                      onGrab={() => handleGrabToMediaGrabber(video.url, video.videoId, video.title)}
+                      onGrabAudio={() =>
+                        handleGrabToMediaGrabber(
+                          video.url,
+                          `${video.videoId}_audio`,
+                          video.title,
+                          'audio'
+                        )
+                      }
+                      formatDate={formatDate}
+                    />
+                  ))
+                )}
+              </div>
             </div>
           )}
 
           {/* TAB 3B: YOUTUBE SHORTS (Across Followed/Synced Channels & Downloaded Shorts) */}
           {tab === 'shorts' && (
-            <div className="space-y-6">
+            <div className="space-y-4">
+              {(allChannelShorts.length > 0 || localShortsItems.length > 0) && (
+                <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+                  <div className="flex flex-1 flex-wrap items-center gap-2">
+                    <div className="relative min-w-[200px] flex-1 max-w-sm">
+                      <Search
+                        size={14}
+                        className="pointer-events-none absolute top-1/2 left-3 -translate-y-1/2 text-[#94A3B8]"
+                      />
+                      <input
+                        type="text"
+                        value={shortsFeedSearch}
+                        onChange={(e) => setShortsFeedSearch(e.target.value)}
+                        placeholder="Search Shorts or creators..."
+                        className="h-9 w-full rounded-lg border border-[#1E293B] bg-[#111622] pr-8 pl-9 text-xs text-[#F1F5F9] placeholder:text-[#94A3B8]/60"
+                      />
+                      {shortsFeedSearch && (
+                        <button
+                          type="button"
+                          onClick={() => setShortsFeedSearch('')}
+                          aria-label="Clear Shorts search"
+                          className="absolute top-1/2 right-2.5 -translate-y-1/2 text-[#94A3B8] hover:text-white"
+                        >
+                          <X size={13} />
+                        </button>
+                      )}
+                    </div>
+                    <select
+                      aria-label="Filter Shorts by Channel"
+                      value={shortsChannelFilter}
+                      onChange={(e) => setShortsChannelFilter(e.target.value)}
+                      className="h-9 rounded-lg border border-[#1E293B] bg-[#111622] px-3 text-xs text-[#F1F5F9]"
+                    >
+                      <option value="all">All Shorts Sources</option>
+                      {localShortsItems.length > 0 && (
+                        <option value="__local__">Saved Local ({localShortsItems.length})</option>
+                      )}
+                      {shortsChannelOptions.map((opt) => (
+                        <option key={opt.id} value={opt.id}>
+                          {opt.title}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <p className="font-mono-data text-xs text-[#94A3B8]">
+                    {filteredChannelShorts.length + filteredLocalShorts.length} Shorts
+                  </p>
+                </div>
+              )}
+
               {allChannelShorts.length === 0 && localShortsItems.length === 0 ? (
                 <div className="rounded-2xl border border-[#1E293B] bg-[#111622] p-12 text-center">
                   <Film size={28} className="mx-auto text-[#EF4444]" />
@@ -1060,9 +1247,13 @@ export const YouTubeView: React.FC<YouTubeViewProps> = ({
                     Add or refresh any YouTube channel above to pull its vertical Shorts feed directly here.
                   </p>
                 </div>
+              ) : filteredChannelShorts.length === 0 && filteredLocalShorts.length === 0 ? (
+                <div className="rounded-xl border border-[#1E293B] bg-[#111622] p-10 text-center text-sm text-[#94A3B8]">
+                  No Shorts match your filter criteria.
+                </div>
               ) : (
                 <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6">
-                  {allChannelShorts.map(({ channel, short }) => (
+                  {filteredChannelShorts.map(({ channel, short }) => (
                     <div
                       key={`yt_short_${channel.channelId}_${short.videoId}`}
                       className="group flex flex-col justify-between overflow-hidden rounded-xl border border-[#1E293B] bg-[#111622]"
@@ -1140,7 +1331,7 @@ export const YouTubeView: React.FC<YouTubeViewProps> = ({
                       </div>
                     </div>
                   ))}
-                  {localShortsItems.map((item) => (
+                  {filteredLocalShorts.map((item) => (
                     <button
                       key={`loc_short_${item.id}`}
                       type="button"
@@ -2024,8 +2215,10 @@ interface VideoFeedCardProps {
   channelTitle: string;
   channelAvatar?: string;
   grabStatus?: 'queued' | 'error';
+  audioGrabStatus?: 'queued' | 'error';
   onWatch: () => void;
   onGrab: () => void;
+  onGrabAudio?: () => void;
   formatDate: (iso: string) => string;
 }
 
@@ -2034,8 +2227,10 @@ const VideoFeedCard: React.FC<VideoFeedCardProps> = ({
   channelTitle,
   channelAvatar,
   grabStatus,
+  audioGrabStatus,
   onWatch,
   onGrab,
+  onGrabAudio,
   formatDate,
 }) => {
   return (
@@ -2077,42 +2272,70 @@ const VideoFeedCard: React.FC<VideoFeedCardProps> = ({
         </div>
       </button>
 
-      <div className="flex items-center justify-between border-t border-[#1E293B] px-3.5 py-2">
+      <div className="flex items-center justify-between gap-2 border-t border-[#1E293B] px-3.5 py-2">
         <button
           type="button"
           onClick={onWatch}
-          className="text-xs font-medium text-[#F1F5F9] hover:text-white"
+          className="text-xs font-medium text-[#F1F5F9] hover:text-white whitespace-nowrap shrink-0"
         >
           Watch
         </button>
-        <button
-          type="button"
-          onClick={onGrab}
-          className={`inline-flex items-center gap-1 text-xs font-medium whitespace-nowrap shrink-0 ${
-            grabStatus === 'queued'
-              ? 'text-emerald-400'
-              : grabStatus === 'error'
-              ? 'text-red-400'
-              : 'text-[#94A3B8] hover:text-[#2563EB]'
-          }`}
-        >
-          {grabStatus === 'queued' ? (
-            <>
-              <Check size={12} />
-              Queued
-            </>
-          ) : grabStatus === 'error' ? (
-            <>
-              <DownloadCloud size={12} />
-              Retry Grab
-            </>
-          ) : (
-            <>
-              <DownloadCloud size={12} />
-              Grab to Server
-            </>
+        <div className="flex items-center gap-3 shrink-0">
+          {onGrabAudio && (
+            <button
+              type="button"
+              onClick={onGrabAudio}
+              title="Grab Audio MP3 to Music Library"
+              className={`inline-flex items-center gap-1 text-xs font-medium whitespace-nowrap shrink-0 ${
+                audioGrabStatus === 'queued'
+                  ? 'text-emerald-400'
+                  : audioGrabStatus === 'error'
+                  ? 'text-red-400'
+                  : 'text-[#94A3B8] hover:text-[#06B6D4]'
+              }`}
+            >
+              {audioGrabStatus === 'queued' ? (
+                <>
+                  <Check size={12} />
+                  MP3
+                </>
+              ) : (
+                <>
+                  <Music size={12} />
+                  MP3
+                </>
+              )}
+            </button>
           )}
-        </button>
+          <button
+            type="button"
+            onClick={onGrab}
+            className={`inline-flex items-center gap-1 text-xs font-medium whitespace-nowrap shrink-0 ${
+              grabStatus === 'queued'
+                ? 'text-emerald-400'
+                : grabStatus === 'error'
+                ? 'text-red-400'
+                : 'text-[#94A3B8] hover:text-[#2563EB]'
+            }`}
+          >
+            {grabStatus === 'queued' ? (
+              <>
+                <Check size={12} />
+                Queued
+              </>
+            ) : grabStatus === 'error' ? (
+              <>
+                <DownloadCloud size={12} />
+                Retry Grab
+              </>
+            ) : (
+              <>
+                <DownloadCloud size={12} />
+                Grab to Server
+              </>
+            )}
+          </button>
+        </div>
       </div>
     </div>
   );

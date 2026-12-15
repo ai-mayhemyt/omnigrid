@@ -20,6 +20,9 @@ import {
   FastForward,
   FileText,
   LayoutGrid,
+  Maximize,
+  Minimize,
+  PictureInPicture2,
   Play,
   Plus,
   Radio,
@@ -199,6 +202,10 @@ export const LiveTvView: React.FC<LiveTvViewProps> = ({
 
   const [activeChannel, setActiveChannel] = useState<LiveTvChannel | null>(null);
   const [playbackMode, setPlaybackMode] = useState<'auto' | 'proxy' | 'ffmpeg-hls' | 'direct'>('auto');
+  const [liveFitMode, setLiveFitMode] = useState<'contain' | 'cover'>('contain');
+  const [isPipActive, setIsPipActive] = useState(false);
+  const [drawerSearch, setDrawerSearch] = useState('');
+  const [drawerFavOnly, setDrawerFavOnly] = useState(false);
   const [streamStatus, setStreamStatus] = useState<string | null>(null);
   const [streamError, setStreamError] = useState<string | null>(null);
   const [isMutedAutoplay, setIsMutedAutoplay] = useState(false);
@@ -480,6 +487,37 @@ export const LiveTvView: React.FC<LiveTvViewProps> = ({
     ? surfChannels.findIndex((c) => c.id === activeChannel.id)
     : -1;
 
+  useEffect(() => {
+    const video = videoRef.current;
+    if (!video || !activeChannel) {
+      setIsPipActive(false);
+      return;
+    }
+    const onEnterPip = () => setIsPipActive(true);
+    const onLeavePip = () => setIsPipActive(false);
+    video.addEventListener('enterpictureinpicture', onEnterPip);
+    video.addEventListener('leavepictureinpicture', onLeavePip);
+    setIsPipActive(document.pictureInPictureElement === video);
+    return () => {
+      video.removeEventListener('enterpictureinpicture', onEnterPip);
+      video.removeEventListener('leavepictureinpicture', onLeavePip);
+    };
+  }, [activeChannel]);
+
+  const handleTogglePip = async () => {
+    const video = videoRef.current;
+    if (!video || !document.pictureInPictureEnabled) return;
+    try {
+      if (document.pictureInPictureElement === video) {
+        await document.exitPictureInPicture();
+      } else {
+        await video.requestPictureInPicture();
+      }
+    } catch {
+      // Browser blocked or unsupported PiP on current stream state
+    }
+  };
+
   const stepChannel = (delta: -1 | 1) => {
     if (surfChannels.length <= 1) return;
     const base = activeChannelIndex >= 0 ? activeChannelIndex : 0;
@@ -559,6 +597,24 @@ export const LiveTvView: React.FC<LiveTvViewProps> = ({
     }
     return map;
   }, [channels, programs, nowMs]);
+
+  const drawerChannels = useMemo(() => {
+    const q = drawerSearch.trim().toLowerCase();
+    return channels
+      .filter((ch) => {
+        if (!showHiddenChannels && hiddenSet.has(ch.id)) return false;
+        if (drawerFavOnly && !favoriteSet.has(ch.id)) return false;
+        if (!q) return true;
+        const epgTitle = (channelEpgSummary.get(ch.id)?.current?.title || '').toLowerCase();
+        return (
+          ch.name.toLowerCase().includes(q) ||
+          (ch.number || '').toLowerCase().includes(q) ||
+          (ch.group || '').toLowerCase().includes(q) ||
+          epgTitle.includes(q)
+        );
+      })
+      .sort((a, b) => Number(favoriteSet.has(b.id)) - Number(favoriteSet.has(a.id)));
+  }, [channels, drawerSearch, drawerFavOnly, showHiddenChannels, hiddenSet, favoriteSet, channelEpgSummary]);
 
   const loadM3uFromUrl = async (urlToLoad: string) => {
     const clean = urlToLoad.trim();
@@ -2235,6 +2291,36 @@ export const LiveTvView: React.FC<LiveTvViewProps> = ({
 
               <button
                 type="button"
+                onClick={() => setLiveFitMode((m) => (m === 'contain' ? 'cover' : 'contain'))}
+                title={liveFitMode === 'contain' ? 'Switch to Fill Crop' : 'Switch to Fit Frame'}
+                className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs font-medium whitespace-nowrap shrink-0 ${
+                  liveFitMode === 'cover'
+                    ? 'border-[#38BDF8] bg-[#38BDF8]/15 text-[#38BDF8]'
+                    : 'border-[#1E293B] bg-[#111622] text-[#CBD5E1] hover:text-white'
+                }`}
+              >
+                {liveFitMode === 'cover' ? <Minimize size={13} /> : <Maximize size={13} />}
+                {liveFitMode === 'cover' ? 'Fill' : 'Fit'}
+              </button>
+
+              {typeof document !== 'undefined' && document.pictureInPictureEnabled && (
+                <button
+                  type="button"
+                  onClick={handleTogglePip}
+                  title={isPipActive ? 'Exit Picture-in-Picture' : 'Open Picture-in-Picture'}
+                  className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs font-medium whitespace-nowrap shrink-0 ${
+                    isPipActive
+                      ? 'border-[#38BDF8] bg-[#38BDF8]/15 text-[#38BDF8]'
+                      : 'border-[#1E293B] bg-[#111622] text-[#CBD5E1] hover:text-white'
+                  }`}
+                >
+                  <PictureInPicture2 size={13} />
+                  PiP
+                </button>
+              )}
+
+              <button
+                type="button"
                 disabled={dvrBusyChannelId === activeChannel.id}
                 onClick={() =>
                   handleRecordChannel(activeChannel, {
@@ -2275,7 +2361,9 @@ export const LiveTvView: React.FC<LiveTvViewProps> = ({
                 controls
                 autoPlay
                 playsInline
-                className="max-h-full w-full max-w-6xl rounded-xl border border-[#1E293B] bg-black"
+                className={`max-h-full w-full max-w-6xl rounded-xl border border-[#1E293B] bg-black ${
+                  liveFitMode === 'cover' ? 'aspect-video object-cover' : 'object-contain'
+                }`}
               />
               {/* Live Timeshift Scrub / Go-Live Bar */}
               <div className="flex flex-wrap items-center justify-center gap-2 rounded-full border border-[#1E293B] bg-[#0B0F18]/90 px-4 py-1.5 text-xs">
@@ -2346,44 +2434,107 @@ export const LiveTvView: React.FC<LiveTvViewProps> = ({
             </div>
 
             {/* Channel Switcher Drawer */}
-            <aside className="w-full shrink-0 overflow-y-auto border-t border-[#1E293B] bg-[#07090F] p-3 lg:w-72 lg:border-t-0 lg:border-l">
-              <p className="px-2 pb-2 font-display text-xs font-semibold tracking-wide text-[#94A3B8] uppercase">
-                Channels ({channels.length})
-              </p>
-              <div className="space-y-1">
-                {channels.slice(0, 80).map((ch) => {
-                  const isSelected = ch.id === activeChannel.id;
-                  const chEpg = channelEpgSummary.get(ch.id)?.current;
-                  return (
+            <aside className="flex w-full shrink-0 flex-col border-t border-[#1E293B] bg-[#07090F] lg:w-76 lg:border-t-0 lg:border-l">
+              <div className="space-y-2 border-b border-[#1E293B] p-3">
+                <div className="flex items-center justify-between gap-2">
+                  <p className="font-display text-xs font-semibold tracking-wide text-[#94A3B8] uppercase">
+                    Channels ({drawerChannels.length})
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => setDrawerFavOnly((v) => !v)}
+                    className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] font-medium transition-colors whitespace-nowrap shrink-0 ${
+                      drawerFavOnly
+                        ? 'border-amber-400/50 bg-amber-500/15 text-amber-300'
+                        : 'border-[#1E293B] bg-[#111622] text-[#94A3B8] hover:text-white'
+                    }`}
+                  >
+                    <Star size={11} fill={drawerFavOnly ? 'currentColor' : 'none'} />
+                    Favs
+                  </button>
+                </div>
+                <div className="relative">
+                  <Search
+                    size={13}
+                    className="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 text-[#94A3B8]"
+                  />
+                  <input
+                    type="text"
+                    value={drawerSearch}
+                    onChange={(e) => setDrawerSearch(e.target.value)}
+                    placeholder="Filter channels or live show..."
+                    className="h-8 w-full rounded-lg border border-[#1E293B] bg-[#111622] pr-7 pl-8 text-xs text-[#F1F5F9] placeholder:text-[#94A3B8]/60"
+                  />
+                  {drawerSearch && (
                     <button
-                      key={ch.id}
                       type="button"
-                      onClick={() => {
-                        setPlaybackMode('auto');
-                        setActiveChannel(ch);
-                      }}
-                      className={`flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-xs transition-colors ${
-                        isSelected
-                          ? 'bg-[#2563EB] text-white'
-                          : 'text-[#CBD5E1] hover:bg-[#111622]'
-                      }`}
+                      onClick={() => setDrawerSearch('')}
+                      aria-label="Clear channel search"
+                      className="absolute top-1/2 right-2 -translate-y-1/2 text-[#94A3B8] hover:text-white"
                     >
-                      <Tv size={14} className="shrink-0" />
-                      <div className="min-w-0 flex-1">
-                        <p className="truncate font-medium">{ch.name}</p>
-                        {chEpg && (
-                          <p
-                            className={`truncate text-[11px] ${
-                              isSelected ? 'text-white/80' : 'text-[#94A3B8]'
-                            }`}
-                          >
-                            {chEpg.title}
-                          </p>
-                        )}
-                      </div>
+                      <X size={12} />
                     </button>
-                  );
-                })}
+                  )}
+                </div>
+              </div>
+              <div className="flex-1 space-y-1 overflow-y-auto p-2.5">
+                {drawerChannels.length === 0 ? (
+                  <p className="px-2 py-6 text-center text-xs text-[#94A3B8]">
+                    No matching channels.
+                  </p>
+                ) : (
+                  drawerChannels.slice(0, 120).map((ch) => {
+                    const isSelected = ch.id === activeChannel.id;
+                    const chEpg = channelEpgSummary.get(ch.id)?.current;
+                    const isFav = favoriteSet.has(ch.id);
+                    return (
+                      <button
+                        key={ch.id}
+                        type="button"
+                        onClick={() => {
+                          selectChannel(ch);
+                        }}
+                        className={`flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-xs transition-colors ${
+                          isSelected
+                            ? 'bg-[#2563EB] text-white'
+                            : 'text-[#CBD5E1] hover:bg-[#111622]'
+                        }`}
+                      >
+                        <Tv size={14} className="shrink-0" />
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-1.5">
+                            {ch.number && (
+                              <span
+                                className={`font-mono-data text-[10px] shrink-0 ${
+                                  isSelected ? 'text-white/80' : 'text-[#94A3B8]'
+                                }`}
+                              >
+                                {ch.number}
+                              </span>
+                            )}
+                            <p className="truncate font-medium">{ch.name}</p>
+                            {isFav && (
+                              <Star
+                                size={10}
+                                fill="currentColor"
+                                className={`shrink-0 ${isSelected ? 'text-amber-200' : 'text-amber-400'}`}
+                              />
+                            )}
+                          </div>
+                          {chEpg && (
+                            <p
+                              className={`truncate text-[11px] ${
+                                isSelected ? 'text-white/80' : 'text-[#94A3B8]'
+                              }`}
+                            >
+                              {chEpg.title}
+                            </p>
+                          )}
+                        </div>
+                      </button>
+                    );
+                  })
+                )}
               </div>
             </aside>
           </div>

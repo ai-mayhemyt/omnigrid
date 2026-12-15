@@ -25,6 +25,7 @@ import {
   RefreshCw,
   Repeat,
   Settings,
+  Shuffle,
   Smartphone,
   Trash2,
   Users,
@@ -132,11 +133,13 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
   const [pausedByTap, setPausedByTap] = useState(false);
   const [autoAdvance, setAutoAdvance] = useState(false);
   const [playbackRate, setPlaybackRate] = useState<0.75 | 1 | 1.5 | 2>(1);
+  const [shuffleSeed, setShuffleSeed] = useState<number>(0);
 
   // Gallery Photos Lightbox state
   const [lightboxImage, setLightboxImage] = useState<MediaItem | null>(null);
   const [lightboxZoom, setLightboxZoom] = useState(1);
   const [slideshowActive, setSlideshowActive] = useState(false);
+  const [slideshowIntervalSec, setSlideshowIntervalSec] = useState<3 | 5 | 10>(5);
 
   // Creator Feeds ("Feeds & Channels" tab) state
   const [feedQuery, setFeedQuery] = useState('');
@@ -289,8 +292,20 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
         return sp ? sp.aspectCategory === 'landscape' : false;
       });
     }
+    if (shuffleSeed > 0 && base.length > 1) {
+      const shuffled = [...base];
+      let seed = shuffleSeed;
+      for (let i = shuffled.length - 1; i > 0; i -= 1) {
+        seed = (seed * 1664525 + 1013904223) >>> 0;
+        const j = seed % (i + 1);
+        const tmp = shuffled[i];
+        shuffled[i] = shuffled[j];
+        shuffled[j] = tmp;
+      }
+      return shuffled;
+    }
     return base;
-  }, [shortsVideos, creatorFilterKey, aspectFilter, specsMap]);
+  }, [shortsVideos, creatorFilterKey, aspectFilter, specsMap, shuffleSeed]);
 
   // Filter Gallery Photos by aspect ratio
   const filteredPhotos = useMemo(() => {
@@ -401,12 +416,14 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
       else if (e.key === 'ArrowLeft') stepImage(-1);
     };
     window.addEventListener('keydown', onKey);
-    const slideTimer = slideshowActive ? window.setInterval(() => stepImage(1), 4000) : null;
+    const slideTimer = slideshowActive
+      ? window.setInterval(() => stepImage(1), slideshowIntervalSec * 1000)
+      : null;
     return () => {
       window.removeEventListener('keydown', onKey);
       if (slideTimer) window.clearInterval(slideTimer);
     };
-  }, [lightboxImage, filteredPhotos, slideshowActive]);
+  }, [lightboxImage, filteredPhotos, slideshowActive, slideshowIntervalSec]);
 
   useEffect(() => {
     if (activeTab !== 'shorts' || shortsLayout !== 'feed' || filteredShorts.length === 0 || lightboxImage) return;
@@ -601,6 +618,25 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
                     {playbackRate}x
                   </button>
                 </>
+              )}
+              {shortsVideos.length > 1 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShuffleSeed((s) => (s > 0 ? 0 : Date.now() >>> 0));
+                    setActiveIndex(0);
+                    feedContainerRef.current?.scrollTo({ top: 0, behavior: 'smooth' });
+                  }}
+                  title={shuffleSeed > 0 ? 'Restore chronological order' : 'Shuffle Shorts order'}
+                  className={`inline-flex h-9 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium whitespace-nowrap shrink-0 ${
+                    shuffleSeed > 0
+                      ? 'border-[#EC4899]/60 bg-[#EC4899]/15 text-pink-200'
+                      : 'border-[#1E293B] bg-[#111622] text-[#CBD5E1] hover:text-white'
+                  }`}
+                >
+                  <Shuffle size={12} />
+                  {shuffleSeed > 0 ? 'Shuffled' : 'Shuffle'}
+                </button>
               )}
             </>
           )}
@@ -1756,18 +1792,30 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
                   <ZoomIn size={14} />
                 </button>
                 {filteredPhotos.length > 1 && (
-                  <button
-                    type="button"
-                    onClick={() => setSlideshowActive((s) => !s)}
-                    className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium ${
-                      slideshowActive
-                        ? 'border-[#EC4899] bg-[#EC4899]/20 text-pink-200'
-                        : 'border-white/15 bg-[#111622] text-white'
-                    }`}
-                  >
-                    {slideshowActive ? <Pause size={13} /> : <Play size={13} />}
-                    {slideshowActive ? 'Stop Slideshow' : 'Slideshow'}
-                  </button>
+                  <div className="inline-flex items-center gap-1 rounded-lg border border-white/15 bg-[#111622] p-0.5">
+                    <button
+                      type="button"
+                      onClick={() => setSlideshowActive((s) => !s)}
+                      className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-medium ${
+                        slideshowActive
+                          ? 'bg-[#EC4899] text-white'
+                          : 'text-white hover:bg-white/10'
+                      }`}
+                    >
+                      {slideshowActive ? <Pause size={13} /> : <Play size={13} />}
+                      {slideshowActive ? 'Stop Slideshow' : 'Slideshow'}
+                    </button>
+                    <select
+                      aria-label="Slideshow Interval"
+                      value={slideshowIntervalSec}
+                      onChange={(e) => setSlideshowIntervalSec(Number(e.target.value) as 3 | 5 | 10)}
+                      className="h-7 rounded-md bg-transparent px-1.5 font-mono-data text-xs text-[#CBD5E1] focus:outline-none"
+                    >
+                      <option value={3} className="bg-[#111622]">3s</option>
+                      <option value={5} className="bg-[#111622]">5s</option>
+                      <option value={10} className="bg-[#111622]">10s</option>
+                    </select>
+                  </div>
                 )}
                 <button
                   type="button"

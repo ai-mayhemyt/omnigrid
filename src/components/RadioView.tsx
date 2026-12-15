@@ -7,6 +7,7 @@ import {
   Check,
   CircleDot,
   Clock,
+  Copy,
   Download,
   Edit3,
   Globe,
@@ -105,6 +106,8 @@ export const RadioView: React.FC<RadioViewProps> = ({
 }) => {
   const [radioTab, setRadioTab] = useState<'stations' | 'directory' | 'schedules' | 'history'>('stations');
   const [stationSearch, setStationSearch] = useState('');
+  const [tagFilter, setTagFilter] = useState<string>('All');
+  const [copiedTrack, setCopiedTrack] = useState(false);
   const [favOnly, setFavOnly] = useState(false);
   const [favStationIds, setFavStationIds] = useState<Record<string, boolean>>(() => {
     try {
@@ -142,11 +145,29 @@ export const RadioView: React.FC<RadioViewProps> = ({
     [stations, favStationIds]
   );
 
+  const stationTagChips = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const s of stations) {
+      for (const raw of (s.tags || '').split(/[,·/|]+/)) {
+        const clean = raw.trim();
+        if (clean.length >= 2 && clean.length <= 24) {
+          counts.set(clean, (counts.get(clean) || 0) + 1);
+        }
+      }
+    }
+    return Array.from(counts.entries())
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 8)
+      .map(([tag]) => tag);
+  }, [stations]);
+
   const filteredStations = useMemo(() => {
     const q = stationSearch.trim().toLowerCase();
+    const t = tagFilter !== 'All' ? tagFilter.toLowerCase() : '';
     return stations
       .filter((s) => {
         if (favOnly && !favStationIds[s.id]) return false;
+        if (t && !(s.tags || '').toLowerCase().includes(t)) return false;
         if (!q) return true;
         return (
           s.name.toLowerCase().includes(q) ||
@@ -155,7 +176,7 @@ export const RadioView: React.FC<RadioViewProps> = ({
         );
       })
       .sort((a, b) => Number(Boolean(favStationIds[b.id])) - Number(Boolean(favStationIds[a.id])));
-  }, [stations, stationSearch, favOnly, favStationIds]);
+  }, [stations, stationSearch, tagFilter, favOnly, favStationIds]);
 
   const handlePlayRandomStation = () => {
     const pool = filteredStations.length > 0 ? filteredStations : stations;
@@ -490,6 +511,25 @@ export const RadioView: React.FC<RadioViewProps> = ({
                     >
                       <Download size={13} />
                       Grab Song
+                    </button>
+                  )}
+                  {activeStation && (liveIcy?.streamTitle || nowPlaying?.streamTitle || nowPlaying?.trackTitle) && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const txt =
+                          liveIcy?.streamTitle ||
+                          nowPlaying?.streamTitle ||
+                          `${nowPlaying?.artist ? `${nowPlaying.artist} - ` : ''}${nowPlaying?.trackTitle || ''}`;
+                        if (!txt.trim()) return;
+                        navigator.clipboard?.writeText(txt.trim()).catch(() => {});
+                        setCopiedTrack(true);
+                        window.setTimeout(() => setCopiedTrack(false), 2000);
+                      }}
+                      className="inline-flex items-center gap-1.5 rounded-full border border-white/15 bg-black/40 px-3.5 py-1.5 text-xs font-medium text-[#F1F5F9] backdrop-blur-md hover:bg-white/10 whitespace-nowrap shrink-0"
+                    >
+                      {copiedTrack ? <Check size={13} className="text-emerald-400" /> : <Copy size={13} />}
+                      {copiedTrack ? 'Copied Track' : 'Copy Track'}
                     </button>
                   )}
                   {onOpenArtist &&
@@ -987,6 +1027,25 @@ export const RadioView: React.FC<RadioViewProps> = ({
           </div>
         </div>
 
+        {stationTagChips.length > 0 && (
+          <div className="flex flex-wrap items-center gap-1.5">
+            {['All', ...stationTagChips].map((tag) => (
+              <button
+                key={tag}
+                type="button"
+                onClick={() => setTagFilter(tag)}
+                className={`rounded-md border px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                  tagFilter === tag
+                    ? 'border-[#F59E0B] bg-[#F59E0B]/20 text-[#FCD34D]'
+                    : 'border-[#1E293B] bg-[#111622] text-[#94A3B8] hover:border-[#334155] hover:text-white'
+                }`}
+              >
+                {tag}
+              </button>
+            ))}
+          </div>
+        )}
+
         {stations.length === 0 ? (
           <div className="rounded-xl border border-[#1E293B] bg-[#111622] p-12 text-center text-sm text-[#94A3B8]">
             No radio stations configured. Add a custom stream URL above or restore removed presets.
@@ -998,6 +1057,7 @@ export const RadioView: React.FC<RadioViewProps> = ({
               type="button"
               onClick={() => {
                 setStationSearch('');
+                setTagFilter('All');
                 setFavOnly(false);
               }}
               className="rounded-lg border border-[#1E293B] bg-[#0B0E15] px-3.5 py-1.5 text-xs font-medium text-[#FCD34D] hover:border-[#F59E0B]"

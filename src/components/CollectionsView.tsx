@@ -15,6 +15,7 @@ import {
   Plus,
   Search,
   Share2,
+  Shuffle,
   Sparkles,
   Trash2,
   X,
@@ -45,6 +46,7 @@ interface CollectionsViewProps {
   onSaveCollection: (payload: Partial<MediaCollection> & { name: string }) => Promise<void>;
   onDeleteCollection: (id: string) => Promise<void>;
   onPlayMediaItem: (item: MediaItem) => void;
+  onPlayCollectionQueue?: (items: MediaItem[], shuffle?: boolean) => void;
   onUnpinOffline: (id: string) => Promise<void>;
   onClearOffline: () => Promise<void>;
   onSendToGrabber?: (queryOrTitle: string) => void;
@@ -112,6 +114,7 @@ export const CollectionsView: React.FC<CollectionsViewProps> = ({
   onSaveCollection,
   onDeleteCollection,
   onPlayMediaItem,
+  onPlayCollectionQueue,
   onUnpinOffline,
   onClearOffline,
   onSendToGrabber,
@@ -523,6 +526,25 @@ export const CollectionsView: React.FC<CollectionsViewProps> = ({
                     {activeCollection.description && (
                       <p className="text-xs text-[#94A3B8]">{activeCollection.description}</p>
                     )}
+                    {activeCollection.items.length > 0 && (() => {
+                      const totalBytes = activeCollection.items.reduce(
+                        (sum, it) => sum + (it.sizeBytes || 0),
+                        0
+                      );
+                      const watchedCount = activeCollection.items.filter((it) => {
+                        const prog = progressMap[it.id];
+                        return Boolean(
+                          prog && prog.durationSec > 0 && prog.positionSec / prog.durationSec >= 0.85
+                        );
+                      }).length;
+                      const pct = Math.round((watchedCount / activeCollection.items.length) * 100);
+                      return (
+                        <p className="mt-0.5 font-mono-data tabular-nums text-xs text-[#94A3B8]">
+                          {activeCollection.items.length} items · {watchedCount} completed ({pct}%)
+                          {totalBytes > 0 ? ` · ${formatBytes(totalBytes)}` : ''}
+                        </p>
+                      );
+                    })()}
                   </div>
                   <div className="flex flex-wrap items-center gap-2">
                     {activeCollection.items.length > 0 && (
@@ -555,20 +577,76 @@ export const CollectionsView: React.FC<CollectionsViewProps> = ({
                           type="button"
                           onClick={() => {
                             const q = collectionFilter.trim().toLowerCase();
-                            const target = q
-                              ? activeCollection.items.find(
+                            const matching = q
+                              ? activeCollection.items.filter(
                                   (it) =>
                                     it.title.toLowerCase().includes(q) ||
                                     (it.artist || '').toLowerCase().includes(q) ||
                                     String(it.year || '').includes(q)
-                                ) || activeCollection.items[0]
-                              : activeCollection.items[0];
-                            if (target) onPlayMediaItem(target);
+                                )
+                              : activeCollection.items;
+                            const pool = matching.length > 0 ? matching : activeCollection.items;
+                            if (onPlayCollectionQueue) {
+                              onPlayCollectionQueue(pool, false);
+                            } else if (pool[0]) {
+                              onPlayMediaItem(pool[0]);
+                            }
                           }}
-                          className="inline-flex items-center gap-1.5 rounded-lg bg-[#2563EB] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#1D4ED8]"
+                          className="inline-flex items-center gap-1.5 rounded-lg bg-[#2563EB] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#1D4ED8] whitespace-nowrap shrink-0"
                         >
                           <Play size={12} fill="currentColor" />
-                          Play First
+                          Play Queue
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const q = collectionFilter.trim().toLowerCase();
+                            const matching = q
+                              ? activeCollection.items.filter(
+                                  (it) =>
+                                    it.title.toLowerCase().includes(q) ||
+                                    (it.artist || '').toLowerCase().includes(q) ||
+                                    String(it.year || '').includes(q)
+                                )
+                              : activeCollection.items;
+                            const pool = matching.length > 0 ? matching : activeCollection.items;
+                            if (onPlayCollectionQueue) {
+                              onPlayCollectionQueue(pool, true);
+                            } else if (pool.length > 0) {
+                              onPlayMediaItem(pool[Math.floor(Math.random() * pool.length)]);
+                            }
+                          }}
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-[#1E293B] bg-[#0A0D14] px-3 py-1.5 text-xs font-medium text-[#CBD5E1] hover:border-[#2563EB] hover:text-white whitespace-nowrap shrink-0"
+                        >
+                          <Shuffle size={12} />
+                          Shuffle
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const lines = ['#EXTM3U', `#PLAYLIST:${activeCollection.name}`];
+                            for (const it of activeCollection.items) {
+                              const label = it.artist
+                                ? `${it.artist} - ${getCleanMediaTitle(it)}`
+                                : getCleanMediaTitle(it);
+                              const streamHref = it.streamUrl.startsWith('http')
+                                ? it.streamUrl
+                                : `${window.location.origin}${it.streamUrl.startsWith('/') ? '' : '/'}${it.streamUrl}`;
+                              lines.push(`#EXTINF:-1,${label}`);
+                              lines.push(streamHref);
+                            }
+                            const blob = new Blob([lines.join('\n')], { type: 'audio/x-mpegurl;charset=utf-8' });
+                            const url = URL.createObjectURL(blob);
+                            const a = document.createElement('a');
+                            a.href = url;
+                            a.download = `${activeCollection.name.replace(/[^a-z0-9_-]+/gi, '_').toLowerCase() || 'collection'}.m3u`;
+                            a.click();
+                            window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+                          }}
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-[#1E293B] bg-[#0A0D14] px-3 py-1.5 text-xs font-medium text-[#CBD5E1] hover:border-[#38BDF8] hover:text-white whitespace-nowrap shrink-0"
+                        >
+                          <Download size={12} />
+                          Export M3U
                         </button>
                       </>
                     )}
@@ -587,7 +665,7 @@ export const CollectionsView: React.FC<CollectionsViewProps> = ({
                         setCopiedColShare(true);
                         window.setTimeout(() => setCopiedColShare(false), 2500);
                       }}
-                      className="inline-flex items-center gap-1.5 rounded-lg border border-[#1E293B] bg-[#0A0D14] px-3 py-1.5 text-xs font-medium text-[#38BDF8] hover:border-[#38BDF8]"
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-[#1E293B] bg-[#0A0D14] px-3 py-1.5 text-xs font-medium text-[#38BDF8] hover:border-[#38BDF8] whitespace-nowrap shrink-0"
                     >
                       {copiedColShare ? <Check size={13} /> : <Share2 size={13} />}
                       {copiedColShare ? 'Copied Guest Link' : 'Share 72h Link'}

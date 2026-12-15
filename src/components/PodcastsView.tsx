@@ -35,6 +35,7 @@ interface PodcastsViewProps {
   onToggleSilenceSkip?: () => void;
   onFeedsChange: (feeds: PodcastFeed[]) => void;
   onPlayEpisode: (feed: PodcastFeed, episode: PodcastEpisode, startSec?: number) => void;
+  onPlayQueue?: (feed: PodcastFeed, episodes: PodcastEpisode[]) => void;
   onTogglePlay: () => void;
 }
 
@@ -88,6 +89,7 @@ export const PodcastsView: React.FC<PodcastsViewProps> = ({
   onToggleSilenceSkip,
   onFeedsChange,
   onPlayEpisode,
+  onPlayQueue,
   onTogglePlay,
 }) => {
   const [selectedId, setSelectedId] = useState<string | null>(feeds[0]?.id || null);
@@ -126,6 +128,29 @@ export const PodcastsView: React.FC<PodcastsViewProps> = ({
     setPlayedIds((prev) => {
       const next = { ...prev, [epId]: !prev[epId] };
       if (!next[epId]) delete next[epId];
+      try {
+        localStorage.setItem('omnigrid_podcast_played_v1', JSON.stringify(next));
+      } catch {
+        // ignore storage quota
+      }
+      return next;
+    });
+  };
+
+  const unplayedEpisodes = useMemo(
+    () => (activeFeed ? activeFeed.episodes.filter((ep) => !playedIds[ep.id]) : []),
+    [activeFeed, playedIds]
+  );
+
+  const handleToggleAllShowPlayed = () => {
+    if (!activeFeed || activeFeed.episodes.length === 0) return;
+    const allMarked = unplayedEpisodes.length === 0;
+    setPlayedIds((prev) => {
+      const next = { ...prev };
+      for (const ep of activeFeed.episodes) {
+        if (allMarked) delete next[ep.id];
+        else next[ep.id] = true;
+      }
       try {
         localStorage.setItem('omnigrid_podcast_played_v1', JSON.stringify(next));
       } catch {
@@ -384,11 +409,46 @@ export const PodcastsView: React.FC<PodcastsViewProps> = ({
                       className="h-20 w-20 shrink-0 rounded-xl border border-[#1E293B] object-cover"
                     />
                   )}
-                  <div className="min-w-0">
-                    <h2 className="font-display text-lg font-bold text-[#F1F5F9]">
-                      {activeFeed.title}
-                    </h2>
-                    <p className="text-xs text-[#06B6D4]">{activeFeed.author}</p>
+                  <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-start justify-between gap-2">
+                      <div>
+                        <h2 className="font-display text-lg font-bold text-[#F1F5F9]">
+                          {activeFeed.title}
+                        </h2>
+                        <p className="text-xs text-[#06B6D4]">
+                          {activeFeed.author}
+                          <span className="font-mono-data tabular-nums text-[#94A3B8]">
+                            {' '}· {unplayedEpisodes.length} of {activeFeed.episodes.length} unplayed
+                          </span>
+                        </p>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2 shrink-0">
+                        {unplayedEpisodes.length > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (onPlayQueue) {
+                                onPlayQueue(activeFeed, unplayedEpisodes);
+                              } else {
+                                onPlayEpisode(activeFeed, unplayedEpisodes[0]);
+                              }
+                            }}
+                            className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-[#06B6D4] px-3 text-xs font-semibold text-[#07090F] hover:bg-[#22D3EE] whitespace-nowrap"
+                          >
+                            <Play size={12} fill="currentColor" />
+                            Play Unplayed ({unplayedEpisodes.length})
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={handleToggleAllShowPlayed}
+                          className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[#1E293B] bg-[#07090F] px-3 text-xs font-medium text-[#CBD5E1] hover:border-[#06B6D4] hover:text-white whitespace-nowrap"
+                        >
+                          <Check size={12} />
+                          {unplayedEpisodes.length === 0 ? 'Reset All Unplayed' : 'Mark All Played'}
+                        </button>
+                      </div>
+                    </div>
                     {activeFeed.description && (
                       <p className="mt-1.5 line-clamp-2 text-xs text-[#94A3B8]">
                         {activeFeed.description}
@@ -475,16 +535,15 @@ export const PodcastsView: React.FC<PodcastsViewProps> = ({
                               {isActive && isPlaying ? <Pause size={13} /> : <Play size={13} />}
                               {isActive && isPlaying ? 'Pause' : 'Play'}
                             </button>
-                            {bridgeSettings.serverUrl.trim() && (
-                              <button
-                                type="button"
-                                onClick={() => handleDownloadEpisode(ep)}
-                                aria-label="Send episode to MediaGrabber"
-                                className="flex h-8 w-8 items-center justify-center rounded-lg border border-[#1E293B] bg-[#07090F] text-[#94A3B8] hover:text-white"
-                              >
-                                <DownloadCloud size={14} />
-                              </button>
-                            )}
+                            <button
+                              type="button"
+                              onClick={() => handleDownloadEpisode(ep)}
+                              title="Download episode to OmniGrid Server Music folder"
+                              aria-label={`Download ${ep.title} to server`}
+                              className="flex h-8 w-8 items-center justify-center rounded-lg border border-[#1E293B] bg-[#07090F] text-[#94A3B8] hover:border-[#06B6D4] hover:text-white"
+                            >
+                              <DownloadCloud size={14} />
+                            </button>
                           </div>
                         </div>
                         {chapters.length > 0 && (

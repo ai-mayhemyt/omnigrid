@@ -115,6 +115,7 @@ export const MediaDetailModal: React.FC<MediaDetailModalProps> = ({
   const [watchlistAdded, setWatchlistAdded] = useState(false);
   const [showTrailer, setShowTrailer] = useState(false);
   const [copiedStreamUrl, setCopiedStreamUrl] = useState(false);
+  const [selectedSeasonFilter, setSelectedSeasonFilter] = useState<number | 'all'>('all');
 
   useEffect(() => {
     setLogoFailed(false);
@@ -124,6 +125,7 @@ export const MediaDetailModal: React.FC<MediaDetailModalProps> = ({
     setShowSharePanel(false);
     setWatchlistAdded(false);
     setShowTrailer(false);
+    setSelectedSeasonFilter('all');
 
     if (!item) return;
     setIdentifyQuery(getCleanMediaTitle(item));
@@ -215,6 +217,29 @@ export const MediaDetailModal: React.FC<MediaDetailModalProps> = ({
       .slice(0, 10)
       .map((entry) => entry.other);
   }, [item, allItems]);
+
+  const availableSeasons = useMemo(() => {
+    if (!item || !isTvEpisode(item) || folderEpisodes.length <= 1) return [];
+    const set = new Set<number>();
+    for (const ep of folderEpisodes) {
+      set.add(parseTvEpisodeInfo(ep).seasonNumber ?? 1);
+    }
+    return Array.from(set).sort((a, b) => a - b);
+  }, [item, folderEpisodes]);
+
+  const visibleFolderEpisodes = useMemo(() => {
+    if (selectedSeasonFilter === 'all' || availableSeasons.length <= 1) {
+      return folderEpisodes;
+    }
+    return folderEpisodes.filter(
+      (ep) => (parseTvEpisodeInfo(ep).seasonNumber ?? 1) === selectedSeasonFilter
+    );
+  }, [folderEpisodes, selectedSeasonFilter, availableSeasons.length]);
+
+  const nextUnwatchedEpisode = useMemo(() => {
+    const pool = visibleFolderEpisodes.length > 0 ? visibleFolderEpisodes : folderEpisodes;
+    return pool.find((ep) => !isMediaWatched(progressMap[ep.id])) || null;
+  }, [visibleFolderEpisodes, folderEpisodes, progressMap]);
 
   if (!item) return null;
 
@@ -872,20 +897,70 @@ export const MediaDetailModal: React.FC<MediaDetailModalProps> = ({
       <div className="mx-auto max-w-7xl space-y-10 px-5 py-8 lg:px-10">
         {folderEpisodes.length > 1 && (
           <section className="space-y-4">
-            <div className="flex items-center gap-2">
-              <Tv size={17} className="text-[#38BDF8]" />
-              <h2 className="font-display text-lg font-bold text-[#F1F5F9]">
-                Episodes &amp; Related Files ({folderEpisodes.length})
-              </h2>
+            <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+              <div className="flex flex-wrap items-center gap-3">
+                <div className="flex items-center gap-2">
+                  <Tv size={17} className="text-[#38BDF8]" />
+                  <h2 className="font-display text-lg font-bold text-[#F1F5F9]">
+                    Episodes &amp; Related Files ({visibleFolderEpisodes.length})
+                  </h2>
+                </div>
+                {availableSeasons.length > 1 && (
+                  <div className="flex flex-wrap items-center gap-1 rounded-lg border border-[#1E293B] bg-[#111622] p-0.5">
+                    <button
+                      type="button"
+                      onClick={() => setSelectedSeasonFilter('all')}
+                      className={`rounded-md px-2.5 py-1 font-mono-data text-[11px] font-medium transition-colors whitespace-nowrap ${
+                        selectedSeasonFilter === 'all'
+                          ? 'bg-[#2563EB] text-white'
+                          : 'text-[#94A3B8] hover:text-white'
+                      }`}
+                    >
+                      All
+                    </button>
+                    {availableSeasons.map((seasonNum) => (
+                      <button
+                        key={seasonNum}
+                        type="button"
+                        onClick={() => setSelectedSeasonFilter(seasonNum)}
+                        className={`rounded-md px-2.5 py-1 font-mono-data text-[11px] font-medium transition-colors whitespace-nowrap ${
+                          selectedSeasonFilter === seasonNum
+                            ? 'bg-[#2563EB] text-white'
+                            : 'text-[#94A3B8] hover:text-white'
+                        }`}
+                      >
+                        S{seasonNum}
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {nextUnwatchedEpisode && (
+                <button
+                  type="button"
+                  onClick={() => onPlayVideo(nextUnwatchedEpisode, selectedQuality)}
+                  className="inline-flex h-9 items-center gap-1.5 self-start rounded-lg bg-[#2563EB] px-3.5 text-xs font-semibold text-white hover:bg-[#1D4ED8] whitespace-nowrap shrink-0"
+                >
+                  <Play size={13} fill="currentColor" />
+                  Play Next Unwatched
+                </button>
+              )}
             </div>
             <div className="divide-y divide-[#1E293B] overflow-hidden rounded-xl border border-[#1E293B] bg-[#111622]">
-              {folderEpisodes.map((ep, idx) => {
+              {visibleFolderEpisodes.map((ep, idx) => {
                 const isCurrent = ep.id === item.id;
                 const epProg = progressMap[ep.id];
+                const epWatched = isMediaWatched(epProg);
                 const epPct =
                   epProg && epProg.durationSec > 0
                     ? Math.min(100, Math.round((epProg.positionSec / epProg.durationSec) * 100))
                     : 0;
+                const tvInfo = isTvEpisode(ep) ? parseTvEpisodeInfo(ep) : null;
+                const epCode =
+                  tvInfo?.seasonNumber != null && tvInfo?.episodeNumber != null
+                    ? `S${String(tvInfo.seasonNumber).padStart(2, '0')}E${String(tvInfo.episodeNumber).padStart(2, '0')}`
+                    : null;
 
                 return (
                   <div
@@ -899,8 +974,8 @@ export const MediaDetailModal: React.FC<MediaDetailModalProps> = ({
                       onClick={() => onSelectSuggestion(ep)}
                       className="flex min-w-0 flex-1 items-center gap-4 text-left"
                     >
-                      <span className="font-mono-data w-6 shrink-0 text-xs text-[#94A3B8]">
-                        {idx + 1}
+                      <span className="font-mono-data w-12 shrink-0 text-xs text-[#94A3B8]">
+                        {epCode || idx + 1}
                       </span>
                       <div className="relative h-14 w-24 shrink-0 overflow-hidden rounded-lg border border-[#1E293B] bg-[#0A0D14]">
                         <MediaArtwork
@@ -912,20 +987,31 @@ export const MediaDetailModal: React.FC<MediaDetailModalProps> = ({
                         />
                         {epPct > 0 && (
                           <div className="absolute right-0 bottom-0 left-0 h-1 bg-black/60">
-                            <div className="h-full bg-[#2563EB]" style={{ width: `${epPct}%` }} />
+                            <div
+                              className={`h-full ${epWatched ? 'bg-emerald-400' : 'bg-[#2563EB]'}`}
+                              style={{ width: `${epPct}%` }}
+                            />
                           </div>
                         )}
                       </div>
                       <div className="min-w-0">
-                        <p
-                          className={`truncate text-sm font-medium ${
-                            isCurrent ? 'text-[#38BDF8]' : 'text-[#F1F5F9]'
-                          }`}
-                        >
-                          {getCleanMediaTitle(ep)}
-                        </p>
+                        <div className="flex items-center gap-2">
+                          <p
+                            className={`truncate text-sm font-medium ${
+                              isCurrent ? 'text-[#38BDF8]' : 'text-[#F1F5F9]'
+                            }`}
+                          >
+                            {getCleanMediaTitle(ep)}
+                          </p>
+                          {epWatched && (
+                            <span className="inline-flex items-center gap-0.5 font-mono-data text-[11px] font-medium text-emerald-400 shrink-0">
+                              <Check size={11} />
+                              Watched
+                            </span>
+                          )}
+                        </div>
                         <p className="font-mono-data truncate text-xs text-[#94A3B8]">
-                          {isTvEpisode(ep) ? `${parseTvEpisodeInfo(ep).seriesName} · ` : ''}
+                          {tvInfo ? `${tvInfo.seriesName} · ` : ''}
                           {ep.extension.replace('.', '').toUpperCase()} · {formatBytes(ep.sizeBytes)}
                         </p>
                       </div>
