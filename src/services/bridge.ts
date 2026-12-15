@@ -8,6 +8,7 @@ import {
   CbzPagesResponse,
   DiscoveredLibraryCandidate,
   DvrRecording,
+  DvrSeriesPass,
   EpubChaptersResponse,
   GrabRequest,
   HealthAuditReport,
@@ -1139,6 +1140,10 @@ export async function scheduleDvrRecording(payload: {
   title: string;
   startMs?: number;
   durationMin: number;
+  padBeforeMin?: number;
+  padAfterMin?: number;
+  seriesPassId?: string;
+  programKey?: string;
 }): Promise<DvrRecording> {
   const res = await fetch('/api/server/dvr', {
     method: 'POST',
@@ -1158,6 +1163,103 @@ export async function scheduleDvrRecording(payload: {
 export async function cancelOrDeleteDvrRecording(id: string): Promise<void> {
   const res = await fetch(`/api/server/dvr/${encodeURIComponent(id)}`, { method: 'DELETE' });
   if (!res.ok) throw new Error(`Failed to remove DVR job (${res.status})`);
+}
+
+export async function fetchDvrSeriesPasses(): Promise<DvrSeriesPass[]> {
+  try {
+    const res = await fetch('/api/server/dvr/passes');
+    if (!res.ok) return [];
+    const data = (await res.json()) as { passes?: DvrSeriesPass[] };
+    return data.passes || [];
+  } catch {
+    return [];
+  }
+}
+
+export async function createDvrSeriesPass(payload: {
+  seriesTitle: string;
+  channelId: string;
+  channelName?: string;
+  matchMode?: 'all' | 'new-window';
+  padBeforeMin?: number;
+  padAfterMin?: number;
+  keepMaxEpisodes?: number;
+  programs?: Array<{
+    id?: string;
+    channelId?: string;
+    channelName?: string;
+    streamUrl?: string;
+    title?: string;
+    startMs?: number;
+    stopMs?: number;
+  }>;
+}): Promise<{ pass: DvrSeriesPass; passes: DvrSeriesPass[]; newlyScheduled: DvrRecording[] }> {
+  const res = await fetch('/api/server/dvr/passes', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  const data = (await res.json().catch(() => ({}))) as {
+    pass?: DvrSeriesPass;
+    passes?: DvrSeriesPass[];
+    newlyScheduled?: DvrRecording[];
+    error?: string;
+  };
+  if (!res.ok || !data.pass) {
+    throw new Error(data.error || `Failed to create series pass (${res.status})`);
+  }
+  return {
+    pass: data.pass,
+    passes: data.passes || [],
+    newlyScheduled: data.newlyScheduled || [],
+  };
+}
+
+export async function updateDvrSeriesPass(
+  id: string,
+  patch: Partial<Pick<DvrSeriesPass, 'enabled' | 'padBeforeMin' | 'padAfterMin' | 'keepMaxEpisodes'>>
+): Promise<DvrSeriesPass[]> {
+  const res = await fetch(`/api/server/dvr/passes/${encodeURIComponent(id)}`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(patch),
+  });
+  const data = (await res.json().catch(() => ({}))) as { passes?: DvrSeriesPass[] };
+  return data.passes || [];
+}
+
+export async function deleteDvrSeriesPass(id: string): Promise<DvrSeriesPass[]> {
+  const res = await fetch(`/api/server/dvr/passes/${encodeURIComponent(id)}`, { method: 'DELETE' });
+  const data = (await res.json().catch(() => ({}))) as { passes?: DvrSeriesPass[] };
+  return data.passes || [];
+}
+
+export async function matchDvrSeriesPasses(
+  programs: Array<{
+    id?: string;
+    channelId?: string;
+    channelName?: string;
+    streamUrl?: string;
+    title?: string;
+    startMs?: number;
+    stopMs?: number;
+  }>
+): Promise<{ newlyScheduled: DvrRecording[]; recordings: DvrRecording[]; passes: DvrSeriesPass[] }> {
+  const res = await fetch('/api/server/dvr/passes/match', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ programs }),
+  });
+  const data = (await res.json().catch(() => ({}))) as {
+    newlyScheduled?: DvrRecording[];
+    recordings?: DvrRecording[];
+    passes?: DvrSeriesPass[];
+  };
+  return {
+    newlyScheduled: data.newlyScheduled || [],
+    recordings: data.recordings || [],
+    passes: data.passes || [],
+  };
 }
 
 // --- Watch-Together Rooms ---

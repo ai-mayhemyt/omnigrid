@@ -4,9 +4,11 @@ import dgram from 'dgram';
 import type express from 'express';
 import type { Request, Response } from 'express';
 import fs from 'fs';
+import type http from 'http';
 import net from 'net';
 import os from 'os';
 import path from 'path';
+import { WebSocket, WebSocketServer } from 'ws';
 
 export interface ServerIndexedEntry {
   id: string;
@@ -115,11 +117,29 @@ interface StoredDvrRecording {
   title: string;
   startMs: number;
   endMs: number;
+  padBeforeMin?: number;
+  padAfterMin?: number;
+  seriesPassId?: string;
+  programKey?: string;
   status: 'scheduled' | 'recording' | 'completed' | 'failed' | 'cancelled';
   outputPath?: string;
   fileSizeBytes?: number;
   error?: string;
   createdAt: number;
+}
+
+interface StoredDvrSeriesPass {
+  id: string;
+  seriesTitle: string;
+  channelId: string;
+  channelName?: string;
+  matchMode: 'all' | 'new-window';
+  padBeforeMin: number;
+  padAfterMin: number;
+  keepMaxEpisodes: number;
+  enabled: boolean;
+  createdAt: number;
+  queuedProgramKeys: string[];
 }
 
 interface StoredCollection {
@@ -129,6 +149,7 @@ interface StoredCollection {
   kind: 'manual' | 'smart';
   itemIds: string[];
   rules?: Array<{ field: string; operator: string; value: string }>;
+  musicRules?: unknown;
   artworkUrl?: string;
   createdAt: number;
   updatedAt: number;
@@ -183,6 +204,7 @@ interface ExtraStateFile {
   collections: StoredCollection[];
   podcasts: StoredPodcastFeed[];
   dvrRecordings: StoredDvrRecording[];
+  dvrSeriesPasses: StoredDvrSeriesPass[];
   introMarkers: Record<string, StoredIntroMarker>;
   youtubeChannels: StoredYouTubeChannelPref[];
   autoGrabSeenIds: Record<string, number>;
@@ -477,6 +499,7 @@ export function registerOmniGridFeatureRoutes(ctx: FeatureRoutesContext) {
       collections: [],
       podcasts: [],
       dvrRecordings: [],
+      dvrSeriesPasses: [],
       introMarkers: {},
       youtubeChannels: [],
       autoGrabSeenIds: {},
@@ -516,6 +539,7 @@ export function registerOmniGridFeatureRoutes(ctx: FeatureRoutesContext) {
         collections: Array.isArray(parsed.collections) ? parsed.collections : [],
         podcasts: Array.isArray(parsed.podcasts) ? parsed.podcasts : [],
         dvrRecordings: Array.isArray(parsed.dvrRecordings) ? parsed.dvrRecordings : [],
+        dvrSeriesPasses: Array.isArray(parsed.dvrSeriesPasses) ? parsed.dvrSeriesPasses : [],
         introMarkers:
           parsed.introMarkers && typeof parsed.introMarkers === 'object' ? parsed.introMarkers : {},
         youtubeChannels: Array.isArray(parsed.youtubeChannels) ? parsed.youtubeChannels : [],
@@ -1211,33 +1235,27 @@ export function registerOmniGridFeatureRoutes(ctx: FeatureRoutesContext) {
   }
   saveExtraState();
 
-  app.get('/api/server/dvr', (_req: Request, res: Response) => {
-    res.json({
-      recordings: [...extraState.dvrRecordings].sort((a, b) => b.createdAt - a.createdAt),
-    });
-  });
-
-  app.post('/api/server/dvr', (req: Request, res: Response) => {
-    const body = (req.body || {}) as {
-      channelId?: string;
-      channelName?: string;
-      streamUrl?: string;
-      title?: string;
-      startMs?: number;
-      durationMin?: number;
-    };
+  function scheduleOrStartDvrJob(body: {
+    channelId?: string;
+    channelName?: string;
+    streamUrl?: string;
+    title?: string;
+    startMs?: number;
+    durationMin?: number;
+    padBeforeMin?: number;
+    padAfterMin?: number;
+    seriesPassId?: string;
+    programKey?: string;
+  }): StoredDvrRecording {
     const streamUrl = String(body.streamUrl || '').trim();
-    try {
-      // Allow LAN tuners (e.g., HDHomeRun) while blocking cloud metadata IPs
-      assertSafeExternalUrl(streamUrl, true);
-    } catch (err) {
-      res.status(400).json({ error: err instanceof Error ? err.message : 'Invalid stream URL.' });
-      return;
-    }
-
+    assertSafeExternalUrl(streamUrl, true);
+    const padBeforeMin = Math.max(0, Math.min(15, Number(body.padBeforeMin || 0) || 0));
+    const padAfterMin = Math.max(0, Math.min(30, Number(body.padAfterMin || 0) || 0));
     const durationMin = Math.max(1, Math.min(360, Number(body.durationMin || 30)));
-    const startMs = body.startMs && Number(body.startMs) > Date.now() + 5000 ? Number(body.startMs) : Date.now();
-    const endMs = startMs + durationMin * 60 * 1000;
+    const rawStartMs =
+      body.startMs && Number(body.startMs) > Date.now() + 5000 ? Number(body.startMs) : Date.now();
+    const paddedStartMs = Math.max(Date.now(), rawStartMs - padBeforeMin * 60 * 1000);
+    const endMs = rawStartMs + (durationMin + padAfterMin) * 60 * 1000;
 
     const recording: StoredDvrRecording = {
       id: `dvr_${crypto.randomBytes(5).toString('hex')}`,
@@ -1245,16 +1263,20 @@ export function registerOmniGridFeatureRoutes(ctx: FeatureRoutesContext) {
       channelName: String(body.channelName || 'Live Channel'),
       streamUrl,
       title: String(body.title || body.channelName || 'Live Recording').trim(),
-      startMs,
+      startMs: paddedStartMs,
       endMs,
-      status: startMs <= Date.now() + 4000 ? 'recording' : 'scheduled',
+      padBeforeMin,
+      padAfterMin,
+      seriesPassId: body.seriesPassId,
+      programKey: body.programKey,
+      status: paddedStartMs <= Date.now() + 4000 ? 'recording' : 'scheduled',
       createdAt: Date.now(),
     };
 
     extraState.dvrRecordings.unshift(recording);
     saveExtraState();
 
-    const delay = startMs - Date.now();
+    const delay = paddedStartMs - Date.now();
     if (delay <= 4000) {
       startDvrCapture(recording).catch(() => {});
     } else {
@@ -1266,7 +1288,48 @@ export function registerOmniGridFeatureRoutes(ctx: FeatureRoutesContext) {
       scheduledDvrTimers.set(recording.id, timer);
     }
 
-    res.json({ ok: true, recording });
+    return recording;
+  }
+
+  app.get('/api/server/dvr', (_req: Request, res: Response) => {
+    res.json({
+      recordings: [...extraState.dvrRecordings].sort((a, b) => b.createdAt - a.createdAt),
+    });
+  });
+
+  app.post('/api/server/dvr', (req: Request, res: Response) => {
+    try {
+      const recording = scheduleOrStartDvrJob((req.body || {}) as Record<string, unknown>);
+      res.json({ ok: true, recording });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Invalid stream URL.' });
+    }
+  });
+
+  app.get('/api/server/dvr/:id/stream', (req: Request, res: Response) => {
+    const id = String(req.params.id || '');
+    const job = extraState.dvrRecordings.find((d) => d.id === id);
+    if (!job || !job.outputPath || !fs.existsSync(job.outputPath)) {
+      res.status(404).json({ error: 'DVR file not ready yet.' });
+      return;
+    }
+    const stat = fs.statSync(job.outputPath);
+    const total = stat.size;
+    const range = req.headers.range;
+    res.setHeader('Content-Type', 'video/mp4');
+    res.setHeader('Accept-Ranges', 'bytes');
+    if (range) {
+      const match = range.match(/bytes=(\d+)-(\d*)/);
+      const start = match ? Math.min(total - 1, Math.max(0, Number(match[1]) || 0)) : 0;
+      const end = match && match[2] ? Math.min(total - 1, Number(match[2])) : Math.max(start, total - 1);
+      res.status(206);
+      res.setHeader('Content-Range', `bytes ${start}-${end}/${total}`);
+      res.setHeader('Content-Length', String(end - start + 1));
+      fs.createReadStream(job.outputPath, { start, end }).pipe(res);
+      return;
+    }
+    res.setHeader('Content-Length', String(total));
+    fs.createReadStream(job.outputPath).pipe(res);
   });
 
   app.delete('/api/server/dvr/:id', (req: Request, res: Response) => {
@@ -1296,9 +1359,182 @@ export function registerOmniGridFeatureRoutes(ctx: FeatureRoutesContext) {
     res.json({ ok: true });
   });
 
+  // Live TV DVR Series Passes
+  app.get('/api/server/dvr/passes', (_req: Request, res: Response) => {
+    res.json({ passes: extraState.dvrSeriesPasses });
+  });
+
+  function applySeriesPassesToPrograms(
+    passes: StoredDvrSeriesPass[],
+    programs: Array<{
+      id?: string;
+      channelId?: string;
+      channelName?: string;
+      streamUrl?: string;
+      title?: string;
+      startMs?: number;
+      stopMs?: number;
+    }>
+  ) {
+    const newlyScheduled: StoredDvrRecording[] = [];
+    const now = Date.now();
+    for (const pass of passes) {
+      if (!pass.enabled) continue;
+      const titleLower = pass.seriesTitle.trim().toLowerCase();
+      if (!titleLower) continue;
+      for (const prog of programs) {
+        const progTitle = String(prog.title || '').trim();
+        if (!progTitle) continue;
+        const progLower = progTitle.toLowerCase();
+        if (!progLower.includes(titleLower) && !titleLower.includes(progLower)) continue;
+        if (pass.channelId !== 'any' && prog.channelId !== pass.channelId) continue;
+        const startMs = Number(prog.startMs || 0);
+        const stopMs = Number(prog.stopMs || 0);
+        if (!startMs || !stopMs || stopMs <= now + 30_000) continue;
+        if (!prog.streamUrl) continue;
+        const key = `${prog.channelId || ''}:${startMs}:${progLower}`;
+        if (pass.queuedProgramKeys.includes(key)) continue;
+        if (
+          extraState.dvrRecordings.some(
+            (r) =>
+              r.status !== 'cancelled' &&
+              (r.programKey === key ||
+                (r.channelId === prog.channelId && Math.abs(r.startMs - startMs) < 120_000))
+          )
+        ) {
+          pass.queuedProgramKeys.push(key);
+          continue;
+        }
+        try {
+          const durationMin = Math.max(5, Math.round((stopMs - startMs) / 60000));
+          const rec = scheduleOrStartDvrJob({
+            channelId: prog.channelId,
+            channelName: prog.channelName || pass.channelName || prog.channelId,
+            streamUrl: prog.streamUrl,
+            title: progTitle,
+            startMs,
+            durationMin,
+            padBeforeMin: pass.padBeforeMin,
+            padAfterMin: pass.padAfterMin,
+            seriesPassId: pass.id,
+            programKey: key,
+          });
+          pass.queuedProgramKeys.push(key);
+          newlyScheduled.push(rec);
+        } catch {
+          // Skip invalid stream url
+        }
+      }
+      if (pass.queuedProgramKeys.length > 200) {
+        pass.queuedProgramKeys = pass.queuedProgramKeys.slice(-200);
+      }
+    }
+    if (newlyScheduled.length > 0) saveExtraState();
+    return newlyScheduled;
+  }
+
+  app.post('/api/server/dvr/passes', (req: Request, res: Response) => {
+    const body = (req.body || {}) as {
+      seriesTitle?: string;
+      channelId?: string;
+      channelName?: string;
+      matchMode?: 'all' | 'new-window';
+      padBeforeMin?: number;
+      padAfterMin?: number;
+      keepMaxEpisodes?: number;
+      programs?: Array<{
+        id?: string;
+        channelId?: string;
+        channelName?: string;
+        streamUrl?: string;
+        title?: string;
+        startMs?: number;
+        stopMs?: number;
+      }>;
+    };
+    const seriesTitle = String(body.seriesTitle || '').trim().slice(0, 120);
+    if (!seriesTitle) {
+      res.status(400).json({ error: 'Series title is required.' });
+      return;
+    }
+    const pass: StoredDvrSeriesPass = {
+      id: `pass_${crypto.randomBytes(5).toString('hex')}`,
+      seriesTitle,
+      channelId: String(body.channelId || 'any'),
+      channelName: body.channelName ? String(body.channelName) : undefined,
+      matchMode: body.matchMode === 'new-window' ? 'new-window' : 'all',
+      padBeforeMin: Math.max(0, Math.min(15, Number(body.padBeforeMin ?? 1) || 0)),
+      padAfterMin: Math.max(0, Math.min(30, Number(body.padAfterMin ?? 3) || 0)),
+      keepMaxEpisodes: Math.max(1, Math.min(100, Number(body.keepMaxEpisodes ?? 10) || 10)),
+      enabled: true,
+      createdAt: Date.now(),
+      queuedProgramKeys: [],
+    };
+    extraState.dvrSeriesPasses.unshift(pass);
+    const newlyScheduled = Array.isArray(body.programs)
+      ? applySeriesPassesToPrograms([pass], body.programs)
+      : [];
+    saveExtraState();
+    res.json({ pass, passes: extraState.dvrSeriesPasses, newlyScheduled });
+  });
+
+  app.put('/api/server/dvr/passes/:id', (req: Request, res: Response) => {
+    const pass = extraState.dvrSeriesPasses.find((p) => p.id === req.params.id);
+    if (!pass) {
+      res.status(404).json({ error: 'Series pass not found.' });
+      return;
+    }
+    const body = (req.body || {}) as Partial<StoredDvrSeriesPass>;
+    if (typeof body.enabled === 'boolean') pass.enabled = body.enabled;
+    if (typeof body.padBeforeMin === 'number') {
+      pass.padBeforeMin = Math.max(0, Math.min(15, body.padBeforeMin));
+    }
+    if (typeof body.padAfterMin === 'number') {
+      pass.padAfterMin = Math.max(0, Math.min(30, body.padAfterMin));
+    }
+    if (typeof body.keepMaxEpisodes === 'number') {
+      pass.keepMaxEpisodes = Math.max(1, Math.min(100, body.keepMaxEpisodes));
+    }
+    saveExtraState();
+    res.json({ pass, passes: extraState.dvrSeriesPasses });
+  });
+
+  app.delete('/api/server/dvr/passes/:id', (req: Request, res: Response) => {
+    extraState.dvrSeriesPasses = extraState.dvrSeriesPasses.filter((p) => p.id !== req.params.id);
+    saveExtraState();
+    res.json({ passes: extraState.dvrSeriesPasses });
+  });
+
+  app.post('/api/server/dvr/passes/match', (req: Request, res: Response) => {
+    const body = (req.body || {}) as {
+      programs?: Array<{
+        id?: string;
+        channelId?: string;
+        channelName?: string;
+        streamUrl?: string;
+        title?: string;
+        startMs?: number;
+        stopMs?: number;
+      }>;
+    };
+    const newlyScheduled = Array.isArray(body.programs)
+      ? applySeriesPassesToPrograms(extraState.dvrSeriesPasses, body.programs)
+      : [];
+    res.json({
+      newlyScheduled,
+      recordings: [...extraState.dvrRecordings].sort((a, b) => b.createdAt - a.createdAt),
+      passes: extraState.dvrSeriesPasses,
+    });
+  });
+
   // ============================================================================
-  // 6. WATCH-TOGETHER SYNC ROOMS (Server-Authoritative HTTP + SSE)
+  // 6. WATCH-TOGETHER SYNC ROOMS (Server-Authoritative WebSocket + SSE Fallback)
   // ============================================================================
+  interface WsRoomClient {
+    ws: WebSocket;
+    clientId: string;
+    name: string;
+  }
   interface LiveRoomRecord {
     roomId: string;
     hostName: string;
@@ -1312,6 +1548,7 @@ export function registerOmniGridFeatureRoutes(ctx: FeatureRoutesContext) {
     chatMessages: Array<{ id: string; sender: string; text: string; sentAt: number }>;
     reactions: Array<{ id: string; sender: string; emoji: string; sentAt: number }>;
     clients: Set<Response>;
+    wsClients: Set<WsRoomClient>;
   }
   const watchRooms = new Map<string, LiveRoomRecord>();
 
@@ -1331,25 +1568,115 @@ export function registerOmniGridFeatureRoutes(ctx: FeatureRoutesContext) {
   }
 
   function broadcastRoomState(room: LiveRoomRecord) {
-    const payload = `event: sync\ndata: ${JSON.stringify(serializeRoom(room))}\n\n`;
+    const serialized = serializeRoom(room);
+    const ssePayload = `event: sync\ndata: ${JSON.stringify(serialized)}\n\n`;
     for (const c of room.clients) {
       try {
-        c.write(payload);
+        c.write(ssePayload);
       } catch {
         room.clients.delete(c);
+      }
+    }
+    const wsPayload = JSON.stringify({ type: 'sync', room: serialized });
+    for (const wc of room.wsClients) {
+      try {
+        if (wc.ws.readyState === WebSocket.OPEN) {
+          wc.ws.send(wsPayload);
+        }
+      } catch {
+        room.wsClients.delete(wc);
       }
     }
   }
 
   function broadcastRoomEvent(room: LiveRoomRecord, eventName: string, data: unknown) {
-    const payload = `event: ${eventName}\ndata: ${JSON.stringify(data)}\n\n`;
+    const ssePayload = `event: ${eventName}\ndata: ${JSON.stringify(data)}\n\n`;
     for (const c of room.clients) {
       try {
-        c.write(payload);
+        c.write(ssePayload);
       } catch {
         room.clients.delete(c);
       }
     }
+    const wsPayload = JSON.stringify({ type: eventName, payload: data });
+    for (const wc of room.wsClients) {
+      try {
+        if (wc.ws.readyState === WebSocket.OPEN) {
+          wc.ws.send(wsPayload);
+        }
+      } catch {
+        room.wsClients.delete(wc);
+      }
+    }
+  }
+
+  function applyRoomSync(
+    room: LiveRoomRecord,
+    patch: {
+      clientId?: string;
+      name?: string;
+      positionSec?: number;
+      paused?: boolean;
+      playbackRate?: number;
+      mediaId?: string;
+      mediaTitle?: string;
+    }
+  ) {
+    if (patch.clientId && !room.participants.some((p) => p.clientId === patch.clientId)) {
+      room.participants.push({
+        clientId: patch.clientId,
+        name: String(patch.name || 'Guest').slice(0, 32),
+        joinedAt: Date.now(),
+      });
+    }
+    if (typeof patch.positionSec === 'number' && Number.isFinite(patch.positionSec)) {
+      room.positionSec = Math.max(0, patch.positionSec);
+    }
+    if (typeof patch.paused === 'boolean') room.paused = patch.paused;
+    if (typeof patch.playbackRate === 'number' && patch.playbackRate > 0) {
+      room.playbackRate = patch.playbackRate;
+    }
+    if (patch.mediaId) room.mediaId = String(patch.mediaId);
+    if (patch.mediaTitle) room.mediaTitle = String(patch.mediaTitle);
+    room.updatedAt = Date.now();
+    broadcastRoomState(room);
+  }
+
+  function appendRoomChat(room: LiveRoomRecord, senderRaw: string, textRaw: string, clientMsgId?: string) {
+    const text = String(textRaw || '').trim().slice(0, 300);
+    if (!text) return null;
+    const msgId = clientMsgId ? String(clientMsgId).slice(0, 64) : `wp_${crypto.randomBytes(4).toString('hex')}`;
+    const existing = room.chatMessages.find((m) => m.id === msgId);
+    if (existing) return existing;
+    const msg = {
+      id: msgId,
+      sender: String(senderRaw || 'Guest').trim().slice(0, 32) || 'Guest',
+      text,
+      sentAt: Date.now(),
+    };
+    room.chatMessages.push(msg);
+    if (room.chatMessages.length > 100) room.chatMessages = room.chatMessages.slice(-100);
+    room.updatedAt = Date.now();
+    broadcastRoomEvent(room, 'chat', msg);
+    return msg;
+  }
+
+  function appendRoomReaction(room: LiveRoomRecord, senderRaw: string, emojiRaw: string, clientRxId?: string) {
+    const emoji = String(emojiRaw || '🔥').trim().slice(0, 8) || '🔥';
+    const rxId = clientRxId ? String(clientRxId).slice(0, 64) : `rx_${crypto.randomBytes(4).toString('hex')}`;
+    const existing = room.reactions.find((r) => r.id === rxId);
+    if (existing) return existing;
+    const reaction = {
+      id: rxId,
+      sender: String(senderRaw || 'Guest').trim().slice(0, 32) || 'Guest',
+      emoji,
+      sentAt: Date.now(),
+    };
+    room.reactions.push(reaction);
+    if (room.reactions.length > 50) room.reactions = room.reactions.slice(-50);
+    room.updatedAt = Date.now();
+    broadcastRoomEvent(room, 'reaction', reaction);
+    return reaction;
   }
 
   app.post('/api/watch-party', (req: Request, res: Response) => {
@@ -1374,6 +1701,7 @@ export function registerOmniGridFeatureRoutes(ctx: FeatureRoutesContext) {
       chatMessages: [],
       reactions: [],
       clients: new Set(),
+      wsClients: new Set(),
     };
     watchRooms.set(roomId, room);
     res.json({ room: serializeRoom(room) });
@@ -1422,7 +1750,7 @@ export function registerOmniGridFeatureRoutes(ctx: FeatureRoutesContext) {
       room.clients.delete(res);
       room.participants = room.participants.filter((p) => p.clientId !== clientId);
       broadcastRoomState(room);
-      if (room.clients.size === 0 && Date.now() - room.updatedAt > 60 * 60 * 1000) {
+      if (room.clients.size === 0 && room.wsClients.size === 0 && Date.now() - room.updatedAt > 60 * 60 * 1000) {
         watchRooms.delete(room.roomId);
       }
     });
@@ -1443,24 +1771,7 @@ export function registerOmniGridFeatureRoutes(ctx: FeatureRoutesContext) {
       mediaId?: string;
       mediaTitle?: string;
     };
-    if (body.clientId && !room.participants.some((p) => p.clientId === body.clientId)) {
-      room.participants.push({
-        clientId: body.clientId,
-        name: String(body.name || 'Guest').slice(0, 32),
-        joinedAt: Date.now(),
-      });
-    }
-    if (typeof body.positionSec === 'number' && Number.isFinite(body.positionSec)) {
-      room.positionSec = Math.max(0, body.positionSec);
-    }
-    if (typeof body.paused === 'boolean') room.paused = body.paused;
-    if (typeof body.playbackRate === 'number' && body.playbackRate > 0) {
-      room.playbackRate = body.playbackRate;
-    }
-    if (body.mediaId) room.mediaId = String(body.mediaId);
-    if (body.mediaTitle) room.mediaTitle = String(body.mediaTitle);
-    room.updatedAt = Date.now();
-    broadcastRoomState(room);
+    applyRoomSync(room, body);
     res.json({ room: serializeRoom(room) });
   });
 
@@ -1470,22 +1781,12 @@ export function registerOmniGridFeatureRoutes(ctx: FeatureRoutesContext) {
       res.status(404).json({ error: 'Watch Party room not found.' });
       return;
     }
-    const body = (req.body || {}) as { sender?: string; text?: string };
-    const text = String(body.text || '').trim().slice(0, 300);
-    if (!text) {
+    const body = (req.body || {}) as { id?: string; sender?: string; text?: string };
+    const msg = appendRoomChat(room, body.sender || 'Guest', body.text || '', body.id);
+    if (!msg) {
       res.status(400).json({ error: 'Message text required.' });
       return;
     }
-    const msg = {
-      id: `wp_${crypto.randomBytes(4).toString('hex')}`,
-      sender: String(body.sender || 'Guest').trim().slice(0, 32) || 'Guest',
-      text,
-      sentAt: Date.now(),
-    };
-    room.chatMessages.push(msg);
-    if (room.chatMessages.length > 100) room.chatMessages = room.chatMessages.slice(-100);
-    room.updatedAt = Date.now();
-    broadcastRoomEvent(room, 'chat', msg);
     res.json({ message: msg });
   });
 
@@ -1495,19 +1796,75 @@ export function registerOmniGridFeatureRoutes(ctx: FeatureRoutesContext) {
       res.status(404).json({ error: 'Watch Party room not found.' });
       return;
     }
-    const body = (req.body || {}) as { sender?: string; emoji?: string };
-    const emoji = String(body.emoji || '🔥').trim().slice(0, 8) || '🔥';
-    const reaction = {
-      id: `rx_${crypto.randomBytes(4).toString('hex')}`,
-      sender: String(body.sender || 'Guest').trim().slice(0, 32) || 'Guest',
-      emoji,
-      sentAt: Date.now(),
-    };
-    room.reactions.push(reaction);
-    if (room.reactions.length > 50) room.reactions = room.reactions.slice(-50);
-    room.updatedAt = Date.now();
-    broadcastRoomEvent(room, 'reaction', reaction);
+    const body = (req.body || {}) as { id?: string; sender?: string; emoji?: string };
+    const reaction = appendRoomReaction(room, body.sender || 'Guest', body.emoji || '🔥', body.id);
     res.json({ reaction });
+  });
+
+  const watchPartyWss = new WebSocketServer({ noServer: true });
+  watchPartyWss.on('connection', (ws: WebSocket, req: http.IncomingMessage) => {
+    try {
+      const parsed = new URL(req.url || '/', 'http://localhost');
+      const roomId = String(parsed.searchParams.get('roomId') || '').toUpperCase();
+      const clientId = String(parsed.searchParams.get('clientId') || crypto.randomBytes(4).toString('hex'));
+      const name = String(parsed.searchParams.get('name') || 'Guest').slice(0, 32);
+      const room = watchRooms.get(roomId);
+      if (!room) {
+        ws.close(4004, 'Room not found');
+        return;
+      }
+      const clientEntry: WsRoomClient = { ws, clientId, name };
+      if (!room.participants.some((p) => p.clientId === clientId)) {
+        room.participants.push({ clientId, name, joinedAt: Date.now() });
+      }
+      room.wsClients.add(clientEntry);
+      ws.send(JSON.stringify({ type: 'sync', room: serializeRoom(room) }));
+      broadcastRoomState(room);
+
+      ws.on('message', (raw) => {
+        try {
+          const msg = JSON.parse(String(raw || '{}')) as {
+            type?: string;
+            id?: string;
+            positionSec?: number;
+            paused?: boolean;
+            playbackRate?: number;
+            mediaId?: string;
+            mediaTitle?: string;
+            text?: string;
+            emoji?: string;
+          };
+          if (msg.type === 'sync') {
+            applyRoomSync(room, {
+              clientId,
+              name,
+              positionSec: msg.positionSec,
+              paused: msg.paused,
+              playbackRate: msg.playbackRate,
+              mediaId: msg.mediaId,
+              mediaTitle: msg.mediaTitle,
+            });
+          } else if (msg.type === 'chat') {
+            appendRoomChat(room, name, msg.text || '', msg.id);
+          } else if (msg.type === 'react') {
+            appendRoomReaction(room, name, msg.emoji || '🔥', msg.id);
+          }
+        } catch {
+          // Ignore malformed WS message
+        }
+      });
+
+      ws.on('close', () => {
+        room.wsClients.delete(clientEntry);
+        room.participants = room.participants.filter((p) => p.clientId !== clientId);
+        broadcastRoomState(room);
+        if (room.clients.size === 0 && room.wsClients.size === 0 && Date.now() - room.updatedAt > 60 * 60 * 1000) {
+          watchRooms.delete(room.roomId);
+        }
+      });
+    } catch {
+      ws.close();
+    }
   });
 
   // ============================================================================
@@ -1533,6 +1890,7 @@ export function registerOmniGridFeatureRoutes(ctx: FeatureRoutesContext) {
         existing.kind = body.kind === 'smart' ? 'smart' : 'manual';
         existing.itemIds = Array.isArray(body.itemIds) ? body.itemIds.map(String) : existing.itemIds;
         existing.rules = Array.isArray(body.rules) ? body.rules : existing.rules;
+        if (body.musicRules !== undefined) existing.musicRules = body.musicRules;
         existing.artworkUrl = body.artworkUrl ?? existing.artworkUrl;
         existing.updatedAt = now;
         saveExtraState();
@@ -1547,6 +1905,7 @@ export function registerOmniGridFeatureRoutes(ctx: FeatureRoutesContext) {
       kind: body.kind === 'smart' ? 'smart' : 'manual',
       itemIds: Array.isArray(body.itemIds) ? body.itemIds.map(String) : [],
       rules: Array.isArray(body.rules) ? body.rules : [],
+      musicRules: body.musicRules,
       artworkUrl: body.artworkUrl,
       createdAt: now,
       updatedAt: now,
@@ -2244,4 +2603,21 @@ export function registerOmniGridFeatureRoutes(ctx: FeatureRoutesContext) {
       });
     }
   });
+
+  return {
+    attachWatchPartyWebSocket: (httpServer: http.Server) => {
+      httpServer.on('upgrade', (req, socket, head) => {
+        try {
+          const parsed = new URL(req.url || '/', 'http://localhost');
+          if (parsed.pathname === '/api/watch-party/ws') {
+            watchPartyWss.handleUpgrade(req, socket, head, (ws) => {
+              watchPartyWss.emit('connection', ws, req);
+            });
+          }
+        } catch {
+          socket.destroy();
+        }
+      });
+    },
+  };
 }

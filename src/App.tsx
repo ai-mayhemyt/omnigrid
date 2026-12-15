@@ -160,6 +160,7 @@ import { QrConnectBackupModal } from './components/QrConnectBackupModal';
 import { AnalyticsWrappedModal } from './components/AnalyticsWrappedModal';
 import { GuestShareView } from './components/GuestShareView';
 import { ArtistPageModal } from './components/ArtistPageModal';
+import { ActorPageModal } from './components/ActorPageModal';
 import { RemoteControlModal } from './components/RemoteControlModal';
 import { MultiViewModal } from './components/MultiViewModal';
 import { AmbientScreensaverModal } from './components/AmbientScreensaverModal';
@@ -355,9 +356,15 @@ export default function App() {
     }
   }, [activePillar]);
 
-  // Unified Audio Engine State (Music, Live Radio, Audiobooks)
+  // Unified Dual-Deck Audio Engine State (Music, Live Radio, Audiobooks)
+  const deckARef = useRef<HTMLAudioElement | null>(null);
+  const deckBRef = useRef<HTMLAudioElement | null>(null);
+  const activeDeckRef = useRef<'A' | 'B'>('A');
+  const [activeDeckKey, setActiveDeckKey] = useState<'A' | 'B'>('A');
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const audioTranscodedRef = useRef<string | null>(null);
+  const crossfadeAutoTriggeredForIdRef = useRef<string | null>(null);
+  const handleNextTrackRef = useRef<() => void>(() => {});
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const [audioSession, setAudioSession] = useState<ActiveAudioSession | null>(null);
@@ -419,6 +426,7 @@ export default function App() {
   );
   const [parentalPolicy, setParentalPolicy] = useState<ParentalPolicy | null>(null);
   const [artistModalName, setArtistModalName] = useState<string | null>(null);
+  const [actorModalName, setActorModalName] = useState<string | null>(null);
   const [showRemoteModal, setShowRemoteModal] = useState(false);
   const [showMultiViewModal, setShowMultiViewModal] = useState(false);
   const [showScreensaver, setShowScreensaver] = useState(false);
@@ -471,12 +479,20 @@ export default function App() {
     updateMediaSessionPlaybackState('paused');
   }, []);
 
-  const audioDsp = useAudioEngineEq(audioRef, activeAudioSrc, isAudioPlaying, pauseAudioForSleep);
+  const audioDsp = useAudioEngineEq(
+    audioRef,
+    activeAudioSrc,
+    isAudioPlaying,
+    pauseAudioForSleep,
+    activeDeckKey
+  );
 
   const handleTvBack = useCallback(() => {
     if (showAudioControls) return setShowAudioControls(false);
     if (showProfileGate) return setShowProfileGate(false);
     if (editingMetadataItem) return setEditingMetadataItem(null);
+    if (actorModalName) return setActorModalName(null);
+    if (artistModalName) return setArtistModalName(null);
     if (showSpotifyPlayer) return setShowSpotifyPlayer(false);
     if (activeVideo) return setActiveVideo(null);
     if (detailMediaItem) return setDetailMediaItem(null);
@@ -485,6 +501,8 @@ export default function App() {
     showAudioControls,
     showProfileGate,
     editingMetadataItem,
+    actorModalName,
+    artistModalName,
     showSpotifyPlayer,
     activeVideo,
     detailMediaItem,
@@ -1765,13 +1783,39 @@ export default function App() {
     }
   };
 
-  // Music / Audiobook / Radio Audio Engine controls
+  // Music / Audiobook / Radio Audio Engine controls (Dual-Deck Crossfade ready)
   const startTrack = useCallback(
     async (track: MediaItem, queue: MediaItem[]) => {
       const idx = Math.max(
         0,
         queue.findIndex((t) => t.id === track.id)
       );
+      crossfadeAutoTriggeredForIdRef.current = null;
+
+      const currentEl = audioRef.current;
+      const shouldCrossfadeDeck =
+        track.kind === 'music' &&
+        audioDsp.eqSettings.crossfadeSec > 0 &&
+        audioSession?.mode === 'music' &&
+        audioSession.item?.id !== track.id &&
+        Boolean(currentEl && !currentEl.paused && currentEl.src);
+
+      let el = currentEl;
+      if (shouldCrossfadeDeck && currentEl) {
+        audioDsp.triggerDeckFadeOut(currentEl, audioMuted);
+        const nextDeck: 'A' | 'B' = activeDeckRef.current === 'A' ? 'B' : 'A';
+        activeDeckRef.current = nextDeck;
+        setActiveDeckKey(nextDeck);
+        el = nextDeck === 'A' ? deckARef.current : deckBRef.current;
+        audioRef.current = el;
+      } else {
+        const idleEl = activeDeckRef.current === 'A' ? deckBRef.current : deckARef.current;
+        if (idleEl && !idleEl.paused) {
+          audioDsp.clearDeckFade(idleEl);
+          idleEl.pause();
+        }
+      }
+
       setRadioNowPlaying(null);
       setAudioSession({
         mode: track.kind === 'audiobook' ? 'audiobook' : 'music',
@@ -1780,8 +1824,8 @@ export default function App() {
         queueIndex: idx,
       });
 
-      const el = audioRef.current;
       if (el) {
+        audioDsp.clearDeckFade(el);
         audioTranscodedRef.current = null;
         const ext = track.extension.toLowerCase();
         const needsAudioTranscode =
@@ -1795,6 +1839,10 @@ export default function App() {
           audioTranscodedRef.current = track.id;
         }
         el.playbackRate = track.kind === 'audiobook' ? audiobookRate : 1;
+        el.muted = audioMuted;
+        if (track.kind !== 'music' || audioDsp.eqSettings.crossfadeSec <= 0) {
+          el.volume = audioVolume;
+        }
         const saved = progressMap[track.id];
         el.onloadedmetadata = () => {
           setAudioDuration(el.duration || 0);
@@ -1808,7 +1856,9 @@ export default function App() {
           }
         };
         el.play().catch(() => {});
-        audioDsp.triggerVolumeFadeIn(audioVolume, audioMuted);
+        if (track.kind === 'music' && audioDsp.eqSettings.crossfadeSec > 0) {
+          audioDsp.triggerVolumeFadeIn(audioVolume, audioMuted, el);
+        }
       }
 
       updateMediaSessionMetadata({
@@ -1830,7 +1880,18 @@ export default function App() {
         }
       }
     },
-    [audiobookRate, audioDsp, audioMuted, audioVolume, bridgeSettings, lyricsCache, progressMap, transcodingConfig?.enabled]
+    [
+      audiobookRate,
+      audioDsp,
+      audioMuted,
+      audioSession?.item?.id,
+      audioSession?.mode,
+      audioVolume,
+      bridgeSettings,
+      lyricsCache,
+      progressMap,
+      transcodingConfig?.enabled,
+    ]
   );
 
   const handleFetchLyricsForTrack = useCallback(
@@ -1848,34 +1909,48 @@ export default function App() {
     [bridgeSettings]
   );
 
-  const startRadioStation = useCallback((station: RadioStation) => {
-    radioFailoverTriedRef.current = null;
-    setRadioNowPlaying(null);
-    setAudioSession({
-      mode: 'radio',
-      station,
-    });
-    setAudioCurrentTime(0);
-    setAudioDuration(0);
+  const startRadioStation = useCallback(
+    (station: RadioStation) => {
+      crossfadeAutoTriggeredForIdRef.current = null;
+      radioFailoverTriedRef.current = null;
+      setRadioNowPlaying(null);
+      setAudioSession({
+        mode: 'radio',
+        station,
+      });
+      setAudioCurrentTime(0);
+      setAudioDuration(0);
 
-    const el = audioRef.current;
-    if (el) {
-      el.playbackRate = 1;
-      el.src = `/api/radio/stream?url=${encodeURIComponent(station.url)}`;
-      el.play().catch(() => {});
-    }
+      const idleEl = activeDeckRef.current === 'A' ? deckBRef.current : deckARef.current;
+      if (idleEl && !idleEl.paused) {
+        audioDsp.clearDeckFade(idleEl);
+        idleEl.pause();
+      }
 
-    updateMediaSessionMetadata({
-      title: station.name,
-      artist: station.tags || 'Live Radio',
-      album: 'OmniGrid Radio',
-      artworkUrl: station.favicon,
-    });
-  }, []);
+      const el = audioRef.current;
+      if (el) {
+        audioDsp.clearDeckFade(el);
+        el.volume = audioVolume;
+        el.muted = audioMuted;
+        el.playbackRate = 1;
+        el.src = `/api/radio/stream?url=${encodeURIComponent(station.url)}`;
+        el.play().catch(() => {});
+      }
+
+      updateMediaSessionMetadata({
+        title: station.name,
+        artist: station.tags || 'Live Radio',
+        album: 'OmniGrid Radio',
+        artworkUrl: station.favicon,
+      });
+    },
+    [audioDsp, audioMuted, audioVolume]
+  );
 
   // Background Audio-Only Mode for Videos (concerts, podcasts, YouTube essays)
   const handleListenAudioOnly = useCallback(
     (item: MediaItem, currentSec: number) => {
+      crossfadeAutoTriggeredForIdRef.current = null;
       setActiveVideo(null);
       setMiniPlayerItem(null);
       setRadioNowPlaying(null);
@@ -1885,8 +1960,15 @@ export default function App() {
         queue: [item],
         queueIndex: 0,
       });
+      const idleEl = activeDeckRef.current === 'A' ? deckBRef.current : deckARef.current;
+      if (idleEl && !idleEl.paused) {
+        audioDsp.clearDeckFade(idleEl);
+        idleEl.pause();
+      }
       const el = audioRef.current;
       if (el) {
+        audioDsp.clearDeckFade(el);
+        el.muted = audioMuted;
         el.src = item.streamUrl;
         el.onloadedmetadata = () => {
           setAudioDuration(el.duration || 0);
@@ -1895,7 +1977,7 @@ export default function App() {
           }
         };
         el.play().catch(() => {});
-        audioDsp.triggerVolumeFadeIn(audioVolume, audioMuted);
+        audioDsp.triggerVolumeFadeIn(audioVolume, audioMuted, el);
       }
       updateMediaSessionMetadata({
         title: item.title,
@@ -1974,6 +2056,10 @@ export default function App() {
     }
     startTrack(queue[nextIdx], queue);
   }, [audioSession, repeatMode, shuffle, startTrack]);
+
+  useEffect(() => {
+    handleNextTrackRef.current = handleNextTrack;
+  }, [handleNextTrack]);
 
   const handlePrevTrack = useCallback(() => {
     if (!audioSession || audioSession.mode === 'radio' || !audioSession.queue?.length) return;
@@ -2617,92 +2703,124 @@ export default function App() {
         }
       }}
     >
-      {/* Hidden Shared HTML5 Audio Element */}
-      <audio
-        ref={audioRef}
-        onPlay={() => {
-          setIsAudioPlaying(true);
-          updateMediaSessionPlaybackState('playing');
-        }}
-        onPause={() => {
-          setIsAudioPlaying(false);
-          updateMediaSessionPlaybackState('paused');
-        }}
-        onTimeUpdate={() => {
-          const el = audioRef.current;
-          if (!el) return;
-          setAudioCurrentTime(el.currentTime);
-          if (Number.isFinite(el.duration) && el.duration > 0) {
-            setAudioDuration(el.duration);
-            if (audioSession?.mode !== 'radio') {
-              updateMediaSessionPosition(el.duration, el.currentTime, el.playbackRate);
+      {/* Hidden Dual-Deck HTML5 Audio Elements for Gapless & Crossfade Playback */}
+      {(['A', 'B'] as const).map((deckId) => (
+        <audio
+          key={deckId}
+          data-deck={deckId}
+          ref={(node) => {
+            if (deckId === 'A') deckARef.current = node;
+            else deckBRef.current = node;
+            if (activeDeckRef.current === deckId) {
+              audioRef.current = node;
             }
-          }
-          if (
-            audioSession?.mode === 'audiobook' &&
-            audioSession.item &&
-            Number.isFinite(el.duration) &&
-            el.duration > 0
-          ) {
-            handleSaveProgress({
-              itemId: audioSession.item.id,
-              kind: 'audiobook',
-              title: audioSession.item.title,
-              subtitle: audioSession.item.artist || 'Audiobook',
-              artworkUrl: audioSession.item.artworkUrl,
-              positionSec: el.currentTime,
-              durationSec: el.duration,
-              updatedAt: Date.now(),
-            });
-          }
-        }}
-        onEnded={() => {
-          if (audioDsp.sleepEndOfTrack) {
-            audioDsp.cancelSleepTimer();
+          }}
+          onPlay={() => {
+            if (activeDeckRef.current !== deckId) return;
+            setIsAudioPlaying(true);
+            updateMediaSessionPlaybackState('playing');
+          }}
+          onPause={() => {
+            if (activeDeckRef.current !== deckId) return;
             setIsAudioPlaying(false);
             updateMediaSessionPlaybackState('paused');
-            return;
-          }
-          if (audioSession?.mode === 'music') {
-            if (repeatMode === 'one' && audioRef.current) {
-              audioRef.current.currentTime = 0;
-              audioRef.current.play().catch(() => {});
+          }}
+          onTimeUpdate={(e) => {
+            if (activeDeckRef.current !== deckId) return;
+            const el = e.currentTarget;
+            setAudioCurrentTime(el.currentTime);
+            if (Number.isFinite(el.duration) && el.duration > 0) {
+              setAudioDuration(el.duration);
+              if (audioSession?.mode !== 'radio') {
+                updateMediaSessionPosition(el.duration, el.currentTime, el.playbackRate);
+              }
+            }
+            if (
+              audioSession?.mode === 'music' &&
+              audioSession.item &&
+              audioDsp.eqSettings.crossfadeSec > 0 &&
+              repeatMode !== 'one' &&
+              !audioDsp.sleepEndOfTrack &&
+              Number.isFinite(el.duration) &&
+              el.duration > audioDsp.eqSettings.crossfadeSec + 2 &&
+              el.duration - el.currentTime <= audioDsp.eqSettings.crossfadeSec &&
+              crossfadeAutoTriggeredForIdRef.current !== audioSession.item.id
+            ) {
+              const q = audioSession.queue || [];
+              const idx = audioSession.queueIndex ?? 0;
+              const hasNext =
+                q.length > 1 && (shuffle || repeatMode === 'all' || idx + 1 < q.length);
+              if (hasNext) {
+                crossfadeAutoTriggeredForIdRef.current = audioSession.item.id;
+                handleNextTrackRef.current();
+              }
+            }
+            if (
+              audioSession?.mode === 'audiobook' &&
+              audioSession.item &&
+              Number.isFinite(el.duration) &&
+              el.duration > 0
+            ) {
+              handleSaveProgress({
+                itemId: audioSession.item.id,
+                kind: 'audiobook',
+                title: audioSession.item.title,
+                subtitle: audioSession.item.artist || 'Audiobook',
+                artworkUrl: audioSession.item.artworkUrl,
+                positionSec: el.currentTime,
+                durationSec: el.duration,
+                updatedAt: Date.now(),
+              });
+            }
+          }}
+          onEnded={() => {
+            if (activeDeckRef.current !== deckId) return;
+            if (audioDsp.sleepEndOfTrack) {
+              audioDsp.cancelSleepTimer();
+              setIsAudioPlaying(false);
+              updateMediaSessionPlaybackState('paused');
+              return;
+            }
+            if (audioSession?.mode === 'music') {
+              if (repeatMode === 'one' && audioRef.current) {
+                audioRef.current.currentTime = 0;
+                audioRef.current.play().catch(() => {});
+              } else {
+                handleNextTrack();
+              }
             } else {
-              handleNextTrack();
+              setIsAudioPlaying(false);
+              updateMediaSessionPlaybackState('paused');
             }
-          } else {
-            setIsAudioPlaying(false);
-            updateMediaSessionPlaybackState('paused');
-          }
-        }}
-        onError={() => {
-          const el = audioRef.current;
-          const item = audioSession?.item;
-          if (
-            el &&
-            audioSession?.mode === 'radio' &&
-            audioSession.station?.backupUrl &&
-            radioFailoverTriedRef.current !== audioSession.station.id
-          ) {
-            radioFailoverTriedRef.current = audioSession.station.id;
-            el.src = `/api/radio/stream?url=${encodeURIComponent(audioSession.station.backupUrl)}`;
-            el.play().catch(() => {});
-            return;
-          }
-          if (
-            el &&
-            item &&
-            !item.isLocal &&
-            audioSession?.mode !== 'radio' &&
-            transcodingConfig?.enabled !== false &&
-            audioTranscodedRef.current !== item.id
-          ) {
-            audioTranscodedRef.current = item.id;
-            el.src = buildTranscodeUrl(item, { kind: 'audio' });
-            el.play().catch(() => {});
-          }
-        }}
-      />
+          }}
+          onError={(e) => {
+            if (activeDeckRef.current !== deckId) return;
+            const el = e.currentTarget;
+            const item = audioSession?.item;
+            if (
+              audioSession?.mode === 'radio' &&
+              audioSession.station?.backupUrl &&
+              radioFailoverTriedRef.current !== audioSession.station.id
+            ) {
+              radioFailoverTriedRef.current = audioSession.station.id;
+              el.src = `/api/radio/stream?url=${encodeURIComponent(audioSession.station.backupUrl)}`;
+              el.play().catch(() => {});
+              return;
+            }
+            if (
+              item &&
+              !item.isLocal &&
+              audioSession?.mode !== 'radio' &&
+              transcodingConfig?.enabled !== false &&
+              audioTranscodedRef.current !== item.id
+            ) {
+              audioTranscodedRef.current = item.id;
+              el.src = buildTranscodeUrl(item, { kind: 'audio' });
+              el.play().catch(() => {});
+            }
+          }}
+        />
+      ))}
 
       {/* General Local Files Picker */}
       <input
@@ -3389,6 +3507,9 @@ export default function App() {
               favoriteIds={profileFavorites}
               playlists={collections}
               radioProps={musicRadioProps}
+              analyserRef={audioDsp.analyserRef}
+              crossfadeSec={audioDsp.eqSettings.crossfadeSec}
+              onChangeCrossfadeSec={audioDsp.setCrossfadeSec}
               onToggleFavorite={handleToggleFavoriteMedia}
               onSavePlaylist={handleSaveMusicPlaylist}
               onDeletePlaylist={handleDeleteMusicPlaylist}
@@ -3561,6 +3682,9 @@ export default function App() {
                   requestedAlbumKey={requestedMusicAlbum}
                   favoriteIds={profileFavorites}
                   playlists={collections}
+                  analyserRef={audioDsp.analyserRef}
+                  crossfadeSec={audioDsp.eqSettings.crossfadeSec}
+                  onChangeCrossfadeSec={audioDsp.setCrossfadeSec}
                   onToggleFavorite={handleToggleFavoriteMedia}
                   onSavePlaylist={handleSaveMusicPlaylist}
                   onDeletePlaylist={handleDeleteMusicPlaylist}
@@ -3806,6 +3930,19 @@ export default function App() {
         }}
         onSelectSuggestion={(nextItem) => setDetailMediaItem(nextItem)}
         onToggleWatched={handleToggleWatchedItem}
+        onOpenActor={(name) => setActorModalName(name)}
+        onStartWatchParty={(item) => {
+          setDetailMediaItem(null);
+          setMiniPlayerItem(null);
+          setPendingVideoQuality(undefined);
+          setActiveVideo(item);
+          watchParty.startRoom(
+            item.id,
+            item.title,
+            progressMap[item.id]?.positionSec || 0,
+            false
+          );
+        }}
         onOpenMetadataEditor={(item) => setEditingMetadataItem(item)}
         onMetadataUpdated={(itemId, patch) => {
           setDetailMediaItem((prev) => (prev && prev.id === itemId ? { ...prev, ...patch } : prev));
@@ -3850,6 +3987,7 @@ export default function App() {
         activeProfileId={activeProfile.id}
         biasLighting={biasLighting}
         watchPartyRoom={watchParty.room}
+        watchPartyTransport={watchParty.transportMode}
         watchPartyChat={watchParty.chatMessages}
         watchPartyReactions={watchParty.reactions}
         watchPartyError={watchParty.partyError}
@@ -3866,6 +4004,7 @@ export default function App() {
           return joined;
         }}
         onLeaveWatchParty={watchParty.leaveRoom}
+        onResyncWatchParty={watchParty.resyncToRoom}
         onSyncWatchParty={watchParty.publishSync}
         onSendWatchPartyChat={watchParty.sendChat}
         onSendWatchPartyReaction={watchParty.sendReaction}
@@ -3999,6 +4138,7 @@ export default function App() {
         audiobookRate={audiobookRate}
         onChangeAudiobookRate={setAudiobookRate}
         eqActive={audioDsp.eqSettings.enabled}
+        crossfadeSec={audioDsp.eqSettings.crossfadeSec}
         vocalReducer={audioDsp.eqSettings.vocalReducer}
         onToggleVocalReducer={audioDsp.toggleVocalReducer}
         biasLighting={biasLighting}
@@ -4078,11 +4218,14 @@ export default function App() {
         onGoToAlbum={handleOpenAlbumFromTrack}
         onOpenArtist={(name) => setArtistModalName(name)}
         onClose={() => {
-          const el = audioRef.current;
-          if (el) {
-            el.pause();
-            el.removeAttribute('src');
-            el.load();
+          crossfadeAutoTriggeredForIdRef.current = null;
+          for (const el of [deckARef.current, deckBRef.current]) {
+            if (el) {
+              audioDsp.clearDeckFade(el);
+              el.pause();
+              el.removeAttribute('src');
+              el.load();
+            }
           }
           setAudioSession(null);
           setShowSpotifyPlayer(false);
@@ -4231,6 +4374,22 @@ export default function App() {
           setActivePillar('music');
         }}
         onOpenArtist={(nextArtist) => setArtistModalName(nextArtist)}
+      />
+
+      <ActorPageModal
+        actorName={actorModalName}
+        allItems={allCollectionMediaItems}
+        onClose={() => setActorModalName(null)}
+        onOpenDetail={(item) => {
+          setActorModalName(null);
+          setDetailMediaItem(item);
+        }}
+        onPlayVideo={(item) => {
+          setActorModalName(null);
+          setPendingVideoQuality(undefined);
+          setActiveVideo(item);
+        }}
+        onOpenActor={(nextActor) => setActorModalName(nextActor)}
       />
 
       <RemoteControlModal

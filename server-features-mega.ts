@@ -65,6 +65,14 @@ interface MegaStateFile {
       fetchedAt: number;
     }
   >;
+  actorCache: Record<
+    string,
+    {
+      bio: string;
+      imageUrl?: string;
+      fetchedAt: number;
+    }
+  >;
   radioHistory: Array<{
     id: string;
     stationId: string;
@@ -108,6 +116,7 @@ const DEFAULT_MEGA_STATE: MegaStateFile = {
   householdRequests: [],
   retentionRules: [],
   artistCache: {},
+  actorCache: {},
   radioHistory: [],
   radioSchedules: [],
   radioPresets: [],
@@ -520,6 +529,7 @@ export function registerOmniGridMegaRoutes(ctx: FeatureRoutesContext) {
           householdRequests: Array.isArray(parsed.householdRequests) ? parsed.householdRequests : [],
           retentionRules: Array.isArray(parsed.retentionRules) ? parsed.retentionRules : [],
           artistCache: parsed.artistCache || {},
+          actorCache: parsed.actorCache || {},
           radioHistory: Array.isArray(parsed.radioHistory) ? parsed.radioHistory : [],
           radioSchedules: Array.isArray(parsed.radioSchedules) ? parsed.radioSchedules : [],
           radioPresets: Array.isArray(parsed.radioPresets) ? parsed.radioPresets : [],
@@ -2030,6 +2040,137 @@ export function registerOmniGridMegaRoutes(ctx: FeatureRoutesContext) {
         appearsOnIds: appearsOn.slice(0, 12).map((t) => t.id),
         relatedVideoIds: relatedVideos.slice(0, 10).map((v) => v.id),
         similarArtists,
+      },
+    });
+  });
+
+  // ==========================================================================
+  // 17B. CAST & CREW ACTOR DETAIL PAGES
+  // ==========================================================================
+  app.get('/api/server/actors/profile', async (req: Request, res: Response) => {
+    await ensureServerIndexPopulated();
+    const actorName = String(req.query.name || '').trim();
+    if (!actorName) {
+      res.status(400).json({ error: 'Actor or crew name required.' });
+      return;
+    }
+    const lower = actorName.toLowerCase();
+
+    const movies: Array<{
+      id: string;
+      title: string;
+      year?: string;
+      artworkUrl?: string;
+      kind: 'movie' | 'tv';
+    }> = [];
+    const seriesMap = new Map<
+      string,
+      { seriesName: string; episodeCount: number; year?: string; artworkUrl?: string; episodeIds: string[] }
+    >();
+    const genres = new Set<string>();
+    const coStarCounts = new Map<string, { name: string; count: number; artworkUrl?: string }>();
+    let matchedTitlesCount = 0;
+
+    for (const entry of serverFileIndex.values()) {
+      if (entry.kind !== 'cinema') continue;
+      const castList = Array.isArray(entry.cast) ? entry.cast.map((c) => String(c || '').trim()).filter(Boolean) : [];
+      const matchesCast = castList.some((c) => c.toLowerCase() === lower);
+      if (!matchesCast) continue;
+
+      matchedTitlesCount++;
+      const hasArtwork = Boolean(entry.artworkPath || entry.exactArtworkPath || entry.posterUrl);
+      const artUrl = hasArtwork ? `/api/server/artwork?id=${encodeURIComponent(entry.id)}` : undefined;
+      (entry.genres || []).forEach((g) => genres.add(g));
+
+      for (const co of castList) {
+        if (co.toLowerCase() === lower) continue;
+        const coKey = co.toLowerCase();
+        const prev = coStarCounts.get(coKey) || { name: co, count: 0, artworkUrl: artUrl };
+        prev.count++;
+        if (!prev.artworkUrl && artUrl) prev.artworkUrl = artUrl;
+        coStarCounts.set(coKey, prev);
+      }
+
+      const fileName = path.basename(entry.filePath);
+      const isTv = entry.sourceLibrary === 'tv' || /S\d{1,2}E\d{1,3}/i.test(fileName);
+      if (isTv) {
+        const cleanSeries = path.basename(path.dirname(entry.filePath));
+        const seriesName = /^Season\s+\d+$/i.test(cleanSeries)
+          ? path.basename(path.dirname(path.dirname(entry.filePath))) || entry.title
+          : cleanSeries || entry.title;
+        const key = seriesName.toLowerCase();
+        const existing = seriesMap.get(key) || {
+          seriesName,
+          episodeCount: 0,
+          year: entry.year !== undefined ? String(entry.year) : undefined,
+          artworkUrl: artUrl,
+          episodeIds: [],
+        };
+        existing.episodeCount++;
+        if (!existing.artworkUrl && artUrl) existing.artworkUrl = artUrl;
+        existing.episodeIds.push(entry.id);
+        seriesMap.set(key, existing);
+      } else {
+        movies.push({
+          id: entry.id,
+          title: entry.title,
+          year: entry.year !== undefined ? String(entry.year) : undefined,
+          artworkUrl: artUrl,
+          kind: 'movie',
+        });
+      }
+    }
+
+    let cached = megaState.actorCache[lower];
+    if (!cached || Date.now() - cached.fetchedAt > 7 * 86400 * 1000) {
+      try {
+        const slug = encodeURIComponent(actorName.replace(/\s+/g, '_'));
+        const url = assertSafeHttpUrl(`https://en.wikipedia.org/api/rest_v1/page/summary/${slug}`, true);
+        const r = await fetch(url.toString(), {
+          headers: { 'User-Agent': 'OmniGrid-MediaServer/2.0' },
+          signal: AbortSignal.timeout(2500),
+        });
+        if (r.ok) {
+          const data = (await r.json()) as {
+            extract?: string;
+            thumbnail?: { source?: string };
+          };
+          cached = {
+            bio:
+              data.extract ||
+              `${actorName} appears in ${matchedTitlesCount} title(s) across your OmniGrid library.`,
+            imageUrl: data.thumbnail?.source,
+            fetchedAt: Date.now(),
+          };
+          megaState.actorCache[lower] = cached;
+          persistMegaState();
+        }
+      } catch {
+        // Offline / timeout fallback
+      }
+    }
+
+    const sortedMovies = movies.sort((a, b) => (Number(b.year) || 0) - (Number(a.year) || 0));
+    const sortedSeries = Array.from(seriesMap.values()).sort((a, b) => b.episodeCount - a.episodeCount);
+    const fallbackArt =
+      cached?.imageUrl || sortedMovies.find((m) => m.artworkUrl)?.artworkUrl || sortedSeries.find((s) => s.artworkUrl)?.artworkUrl;
+
+    res.json({
+      profile: {
+        actorName,
+        bio:
+          cached?.bio ||
+          `${actorName} · Appears in ${sortedMovies.length} movie(s) and ${sortedSeries.length} TV series in your library.`,
+        imageUrl: fallbackArt,
+        genres: Array.from(genres).slice(0, 8),
+        totalTitles: sortedMovies.length + sortedSeries.length,
+        movieCount: sortedMovies.length,
+        tvCount: sortedSeries.length,
+        movies: sortedMovies,
+        seriesGroups: sortedSeries,
+        coStars: Array.from(coStarCounts.values())
+          .sort((a, b) => b.count - a.count)
+          .slice(0, 8),
       },
     });
   });

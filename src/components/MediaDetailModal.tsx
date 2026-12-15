@@ -19,6 +19,7 @@ import {
   Sparkles,
   Trash2,
   Tv,
+  Users,
   X,
 } from 'lucide-react';
 import {
@@ -72,6 +73,8 @@ interface MediaDetailModalProps {
   isOfflinePinned?: boolean;
   isOfflineDownloading?: boolean;
   onToggleOffline?: (item: MediaItem) => void;
+  onOpenActor?: (actorName: string) => void;
+  onStartWatchParty?: (item: MediaItem) => void;
 }
 
 export const MediaDetailModal: React.FC<MediaDetailModalProps> = ({
@@ -91,6 +94,8 @@ export const MediaDetailModal: React.FC<MediaDetailModalProps> = ({
   isOfflinePinned = false,
   isOfflineDownloading = false,
   onToggleOffline,
+  onOpenActor,
+  onStartWatchParty,
 }) => {
   const [selectedQuality, setSelectedQuality] = useState<TranscodeQuality>('direct');
   const [probeInfo, setProbeInfo] = useState<MediaProbeResponse | null>(null);
@@ -387,10 +392,29 @@ export const MediaDetailModal: React.FC<MediaDetailModalProps> = ({
             )}
 
             {item.cast && item.cast.length > 0 && (
-              <p className="text-xs text-[#94A3B8]">
-                <span className="font-semibold text-[#CBD5E1]">Starring:</span>{' '}
-                {item.cast.join(', ')}
-              </p>
+              <div className="flex flex-wrap items-center gap-x-1.5 gap-y-1 text-xs text-[#94A3B8]">
+                <span className="font-semibold text-[#CBD5E1]">Starring:</span>
+                {item.cast.map((actor, idx) => (
+                  <React.Fragment key={`${actor}_${idx}`}>
+                    {onOpenActor ? (
+                      <button
+                        type="button"
+                        onClick={() => onOpenActor(actor)}
+                        className="text-left text-[#CBD5E1] underline-offset-2 transition-colors hover:text-[#38BDF8] hover:underline"
+                      >
+                        {actor}
+                      </button>
+                    ) : (
+                      <span>{actor}</span>
+                    )}
+                    {idx < item.cast!.length - 1 && (
+                      <span aria-hidden="true" className="text-[#64748B]">
+                        ·
+                      </span>
+                    )}
+                  </React.Fragment>
+                ))}
+              </div>
             )}
 
             {/* Primary Controls */}
@@ -445,6 +469,17 @@ export const MediaDetailModal: React.FC<MediaDetailModalProps> = ({
                 >
                   <Film size={14} />
                   Watch Trailer
+                </button>
+              )}
+
+              {isVideo && onStartWatchParty && (
+                <button
+                  type="button"
+                  onClick={() => onStartWatchParty(item)}
+                  className="inline-flex h-11 items-center gap-1.5 rounded-lg border border-white/15 bg-black/45 px-4 text-xs font-semibold text-[#F1F5F9] backdrop-blur-md hover:border-[#38BDF8]/50 hover:bg-white/10 whitespace-nowrap shrink-0"
+                >
+                  <Users size={14} className="text-[#38BDF8]" />
+                  Watch Party
                 </button>
               )}
 

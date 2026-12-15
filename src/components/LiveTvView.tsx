@@ -3,6 +3,7 @@ import Hls from 'hls.js';
 import {
   Activity,
   AlertCircle,
+  AlertTriangle,
   Bell,
   BellRing,
   CalendarDays,
@@ -23,6 +24,7 @@ import {
   Plus,
   Radio,
   RefreshCw,
+  Repeat,
   Rewind,
   Search,
   Star,
@@ -35,6 +37,7 @@ import {
   BridgeSettings,
   BridgeVerifyResponse,
   DvrRecording,
+  DvrSeriesPass,
   LiveTvChannel,
   LiveTvChannelOverride,
   LiveTvPreferences,
@@ -45,9 +48,14 @@ import {
 } from '../types/omnigrid';
 import {
   cancelOrDeleteDvrRecording,
+  createDvrSeriesPass,
+  deleteDvrSeriesPass,
   fetchDvrRecordings,
+  fetchDvrSeriesPasses,
   grabMedia,
+  matchDvrSeriesPasses,
   scheduleDvrRecording,
+  updateDvrSeriesPass,
 } from '../services/bridge';
 import {
   checkStreamsHealth,
@@ -196,10 +204,20 @@ export const LiveTvView: React.FC<LiveTvViewProps> = ({
   const [isMutedAutoplay, setIsMutedAutoplay] = useState(false);
   const [dvrQueuedId, setDvrQueuedId] = useState<string | null>(null);
   const [dvrRecordings, setDvrRecordings] = useState<DvrRecording[]>([]);
+  const [dvrSeriesPasses, setDvrSeriesPasses] = useState<DvrSeriesPass[]>([]);
   const [dvrLoading, setDvrLoading] = useState(false);
   const [dvrDurationMin, setDvrDurationMin] = useState<number>(30);
+  const [dvrPadBeforeMin, setDvrPadBeforeMin] = useState<number>(2);
+  const [dvrPadAfterMin, setDvrPadAfterMin] = useState<number>(5);
   const [dvrBusyChannelId, setDvrBusyChannelId] = useState<string | null>(null);
+  const [passTitleInput, setPassTitleInput] = useState('');
+  const [passChannelId, setPassChannelId] = useState('any');
+  const [passMatchMode, setPassMatchMode] = useState<'all' | 'new-window'>('all');
+  const [passKeepMax, setPassKeepMax] = useState<number>(10);
+  const [passBusy, setPassBusy] = useState(false);
+  const [previewDvrId, setPreviewDvrId] = useState<string | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
+  const lastAutoMatchedEpgRef = useRef<string>('');
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const hlsRef = useRef<Hls | null>(null);
@@ -218,8 +236,12 @@ export const LiveTvView: React.FC<LiveTvViewProps> = ({
   const loadDvr = async () => {
     setDvrLoading(true);
     try {
-      const list = await fetchDvrRecordings();
+      const [list, passes] = await Promise.all([
+        fetchDvrRecordings(),
+        fetchDvrSeriesPasses(),
+      ]);
       setDvrRecordings(list);
+      setDvrSeriesPasses(passes);
     } catch {
       // ignore transient
     } finally {
@@ -647,6 +669,105 @@ export const LiveTvView: React.FC<LiveTvViewProps> = ({
     setTunerMessage(`Added channel "${customName.trim()}".`);
   };
 
+  const buildMatchableEpgPrograms = () => {
+    const out: Array<{
+      id: string;
+      channelId: string;
+      channelName: string;
+      streamUrl: string;
+      title: string;
+      startMs: number;
+      stopMs: number;
+    }> = [];
+    for (const ch of channels) {
+      const matched = matchChannelPrograms(ch, programs);
+      for (const p of matched) {
+        out.push({
+          id: `${ch.id}_${p.startMs}`,
+          channelId: ch.id,
+          channelName: ch.name,
+          streamUrl: ch.url,
+          title: p.title,
+          startMs: p.startMs,
+          stopMs: p.stopMs,
+        });
+      }
+    }
+    return out;
+  };
+
+  useEffect(() => {
+    if (channels.length === 0 || programs.length === 0 || dvrSeriesPasses.length === 0) return;
+    const sig = `${channels.length}_${programs.length}_${dvrSeriesPasses.length}`;
+    if (lastAutoMatchedEpgRef.current === sig) return;
+    lastAutoMatchedEpgRef.current = sig;
+    const payload = buildMatchableEpgPrograms();
+    if (payload.length === 0) return;
+    matchDvrSeriesPasses(payload)
+      .then((res) => {
+        if (res.newlyScheduled.length > 0) {
+          setDvrRecordings(res.recordings);
+          setDvrSeriesPasses(res.passes);
+          setTunerMessage(
+            `Series Passes queued ${res.newlyScheduled.length} upcoming recording(s).`
+          );
+        }
+      })
+      .catch(() => {});
+  }, [channels, programs, dvrSeriesPasses.length]);
+
+  const conflictingDvrIds = useMemo(() => {
+    const activeJobs = dvrRecordings.filter(
+      (r) => r.status === 'scheduled' || r.status === 'recording'
+    );
+    const conflicts = new Set<string>();
+    for (let i = 0; i < activeJobs.length; i++) {
+      for (let j = i + 1; j < activeJobs.length; j++) {
+        const a = activeJobs[i];
+        const b = activeJobs[j];
+        if (a.startMs < b.endMs && b.startMs < a.endMs) {
+          conflicts.add(a.id);
+          conflicts.add(b.id);
+        }
+      }
+    }
+    return conflicts;
+  }, [dvrRecordings]);
+
+  const handleCreateSeriesPassForProgram = async (
+    seriesTitle: string,
+    channel?: LiveTvChannel
+  ) => {
+    const cleanTitle = seriesTitle.trim();
+    if (!cleanTitle) return;
+    setPassBusy(true);
+    setTunerError(null);
+    try {
+      const res = await createDvrSeriesPass({
+        seriesTitle: cleanTitle,
+        channelId: channel?.id || passChannelId || 'any',
+        channelName: channel?.name || (passChannelId === 'any' ? 'Any Channel' : undefined),
+        matchMode: passMatchMode,
+        padBeforeMin: dvrPadBeforeMin,
+        padAfterMin: dvrPadAfterMin,
+        keepMaxEpisodes: passKeepMax,
+        programs: buildMatchableEpgPrograms(),
+      });
+      setDvrSeriesPasses(res.passes);
+      if (res.newlyScheduled.length > 0) {
+        await loadDvr();
+      }
+      setTunerMessage(
+        `Series Pass saved for "${cleanTitle}" (${res.newlyScheduled.length} episode(s) queued).`
+      );
+      setPassTitleInput('');
+    } catch (err) {
+      setTunerError(err instanceof Error ? err.message : 'Unable to save Series Pass.');
+    } finally {
+      setPassBusy(false);
+    }
+  };
+
   const handleRecordChannel = async (
     channel: LiveTvChannel,
     opts?: { durationMin?: number; startAtMs?: number; programTitle?: string }
@@ -661,6 +782,8 @@ export const LiveTvView: React.FC<LiveTvViewProps> = ({
         title: opts?.programTitle || channel.name,
         startMs: opts?.startAtMs,
         durationMin: opts?.durationMin ?? dvrDurationMin,
+        padBeforeMin: dvrPadBeforeMin,
+        padAfterMin: dvrPadAfterMin,
       });
       setDvrQueuedId(channel.id);
       setTunerMessage(
@@ -1158,6 +1281,15 @@ export const LiveTvView: React.FC<LiveTvViewProps> = ({
                               )}
                             </button>
                             <div className="flex shrink-0 items-center gap-1">
+                              <button
+                                type="button"
+                                onClick={() => handleCreateSeriesPassForProgram(slot.title, ch)}
+                                title={`Create Series Pass for ${slot.title}`}
+                                aria-label={`Create Series Pass for ${slot.title}`}
+                                className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md border border-[#1E293B] text-[#94A3B8] hover:border-[#38BDF8] hover:text-[#38BDF8]"
+                              >
+                                <Repeat size={12} />
+                              </button>
                               {!isAiring && slot.startMs > nowMs && (
                                 <button
                                   type="button"
@@ -1285,34 +1417,62 @@ export const LiveTvView: React.FC<LiveTvViewProps> = ({
                   </div>
                 </div>
 
-                <button
-                  type="button"
-                  onClick={() => selectChannel(ch)}
-                  className="inline-flex h-10 items-center gap-1.5 rounded-lg bg-[#2563EB] px-4 text-xs font-semibold text-white hover:bg-[#1D4ED8] whitespace-nowrap shrink-0"
-                >
-                  <Play size={14} fill="currentColor" />
-                  Tune In
-                </button>
+                <div className="flex shrink-0 items-center gap-1.5">
+                  {current && (
+                    <button
+                      type="button"
+                      onClick={() => handleCreateSeriesPassForProgram(current.title, ch)}
+                      title={`Series Pass: ${current.title}`}
+                      className="inline-flex h-10 items-center gap-1 rounded-lg border border-[#1E293B] bg-[#0A0D14] px-2.5 text-xs text-[#CBD5E1] hover:border-[#38BDF8] hover:text-white whitespace-nowrap shrink-0"
+                    >
+                      <Repeat size={13} />
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    disabled={dvrBusyChannelId === ch.id}
+                    onClick={() =>
+                      handleRecordChannel(ch, {
+                        programTitle: current?.title || ch.name,
+                        durationMin: current
+                          ? Math.max(5, Math.min(240, Math.round((current.stopMs - Date.now()) / 60000)))
+                          : dvrDurationMin,
+                      })
+                    }
+                    title="Record Now"
+                    className="inline-flex h-10 items-center gap-1 rounded-lg border border-[#1E293B] bg-[#0A0D14] px-2.5 text-xs text-red-400 hover:border-red-500/40 whitespace-nowrap shrink-0"
+                  >
+                    <CircleDot size={13} />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => selectChannel(ch)}
+                    className="inline-flex h-10 items-center gap-1.5 rounded-lg bg-[#2563EB] px-4 text-xs font-semibold text-white hover:bg-[#1D4ED8] whitespace-nowrap shrink-0"
+                  >
+                    <Play size={14} fill="currentColor" />
+                    Tune In
+                  </button>
+                </div>
               </div>
             );
           })}
         </div>
       )}
 
-      {/* TAB: SERVER FFmpeg DVR RECORDINGS */}
+      {/* TAB: SERVER FFmpeg DVR RECORDINGS & SERIES PASSES */}
       {tab === 'dvr' && (
         <div className="space-y-5">
           <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#1E293B] bg-[#111622] p-4">
             <div>
               <h2 className="font-display text-base font-semibold text-[#F1F5F9]">
-                Live TV DVR &amp; Scheduled Recordings
+                Live TV DVR &amp; Series Passes
               </h2>
               <p className="text-xs text-[#94A3B8]">
-                FFmpeg server capture directly into your TV / Live TV DVR library folder.
+                FFmpeg server capture with pre/post broadcast padding, overlap detection, and watch-while-recording playback.
               </p>
             </div>
             <div className="flex flex-wrap items-center gap-2">
-              <label className="text-xs text-[#94A3B8]">Default Duration:</label>
+              <label className="text-xs text-[#94A3B8]">Duration</label>
               <select
                 value={dvrDurationMin}
                 onChange={(e) => setDvrDurationMin(Number(e.target.value))}
@@ -1323,11 +1483,35 @@ export const LiveTvView: React.FC<LiveTvViewProps> = ({
                 <option value={60}>60 min</option>
                 <option value={120}>120 min</option>
               </select>
+              <label className="text-xs text-[#94A3B8]">Pre-Pad</label>
+              <select
+                aria-label="Pre-padding minutes"
+                value={dvrPadBeforeMin}
+                onChange={(e) => setDvrPadBeforeMin(Number(e.target.value))}
+                className="h-8 rounded-lg border border-[#1E293B] bg-[#0A0D14] px-2 font-mono-data text-xs text-[#F1F5F9]"
+              >
+                <option value={0}>0m</option>
+                <option value={1}>1m</option>
+                <option value={2}>2m</option>
+                <option value={5}>5m</option>
+              </select>
+              <label className="text-xs text-[#94A3B8]">Post-Pad</label>
+              <select
+                aria-label="Post-padding minutes"
+                value={dvrPadAfterMin}
+                onChange={(e) => setDvrPadAfterMin(Number(e.target.value))}
+                className="h-8 rounded-lg border border-[#1E293B] bg-[#0A0D14] px-2 font-mono-data text-xs text-[#F1F5F9]"
+              >
+                <option value={0}>0m</option>
+                <option value={3}>3m</option>
+                <option value={5}>5m</option>
+                <option value={10}>10m</option>
+              </select>
               <button
                 type="button"
                 onClick={loadDvr}
                 disabled={dvrLoading}
-                className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[#1E293B] bg-[#0A0D14] px-3 text-xs font-medium text-[#F1F5F9] hover:bg-[#161D2D]"
+                className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[#1E293B] bg-[#0A0D14] px-3 text-xs font-medium text-[#F1F5F9] hover:bg-[#161D2D] whitespace-nowrap shrink-0"
               >
                 <RefreshCw size={12} className={dvrLoading ? 'animate-spin' : ''} />
                 Refresh
@@ -1335,12 +1519,205 @@ export const LiveTvView: React.FC<LiveTvViewProps> = ({
             </div>
           </div>
 
+          {/* Series Passes Panel */}
+          <section className="rounded-xl border border-[#1E293B] bg-[#111622] p-4 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h3 className="flex items-center gap-2 font-display text-sm font-semibold text-[#F1F5F9]">
+                  <Repeat size={15} className="text-[#38BDF8]" />
+                  Series Passes ({dvrSeriesPasses.length})
+                </h3>
+                <p className="text-xs text-[#94A3B8]">
+                  Automatically schedules upcoming EPG broadcasts matching a show title.
+                </p>
+              </div>
+              {dvrSeriesPasses.length > 0 && programs.length > 0 && (
+                <button
+                  type="button"
+                  onClick={async () => {
+                    const res = await matchDvrSeriesPasses(buildMatchableEpgPrograms());
+                    setDvrRecordings(res.recordings);
+                    setDvrSeriesPasses(res.passes);
+                    setTunerMessage(
+                      res.newlyScheduled.length > 0
+                        ? `Scheduled ${res.newlyScheduled.length} matching broadcast(s).`
+                        : 'All matching EPG broadcasts are already scheduled.'
+                    );
+                  }}
+                  className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[#1E293B] bg-[#0A0D14] px-3 text-xs font-medium text-[#38BDF8] hover:border-[#38BDF8] whitespace-nowrap shrink-0"
+                >
+                  <RefreshCw size={12} />
+                  Scan EPG Now
+                </button>
+              )}
+            </div>
+
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                const selectedChannel =
+                  passChannelId === 'any'
+                    ? undefined
+                    : channels.find((c) => c.id === passChannelId);
+                handleCreateSeriesPassForProgram(passTitleInput, selectedChannel);
+              }}
+              className="grid grid-cols-1 gap-2.5 sm:grid-cols-12"
+            >
+              <input
+                type="text"
+                required
+                value={passTitleInput}
+                onChange={(e) => setPassTitleInput(e.target.value)}
+                placeholder="Show or keyword (e.g. Evening News)"
+                className="h-9 rounded-lg border border-[#1E293B] bg-[#0A0D14] px-3 text-xs text-[#F1F5F9] sm:col-span-4"
+              />
+              <select
+                aria-label="Channel Scope"
+                value={passChannelId}
+                onChange={(e) => setPassChannelId(e.target.value)}
+                className="h-9 rounded-lg border border-[#1E293B] bg-[#0A0D14] px-2.5 text-xs text-[#F1F5F9] sm:col-span-3"
+              >
+                <option value="any">Any Channel</option>
+                {channels.map((ch) => (
+                  <option key={ch.id} value={ch.id}>
+                    {ch.name}
+                  </option>
+                ))}
+              </select>
+              <select
+                aria-label="Episode Match Mode"
+                value={passMatchMode}
+                onChange={(e) => setPassMatchMode(e.target.value as 'all' | 'new-window')}
+                className="h-9 rounded-lg border border-[#1E293B] bg-[#0A0D14] px-2.5 text-xs text-[#F1F5F9] sm:col-span-2"
+              >
+                <option value="all">All Airings</option>
+                <option value="new-window">Skip Back-to-Back</option>
+              </select>
+              <select
+                aria-label="Keep Max Episodes"
+                value={passKeepMax}
+                onChange={(e) => setPassKeepMax(Number(e.target.value))}
+                className="h-9 rounded-lg border border-[#1E293B] bg-[#0A0D14] px-2.5 font-mono-data text-xs text-[#F1F5F9] sm:col-span-1"
+              >
+                <option value={5}>5 ep</option>
+                <option value={10}>10 ep</option>
+                <option value={25}>25 ep</option>
+                <option value={0}>All</option>
+              </select>
+              <button
+                type="submit"
+                disabled={passBusy}
+                className="inline-flex h-9 items-center justify-center gap-1.5 rounded-lg bg-[#2563EB] px-3 text-xs font-semibold text-white hover:bg-[#1D4ED8] disabled:opacity-50 sm:col-span-2 whitespace-nowrap shrink-0"
+              >
+                <Plus size={13} />
+                Add Pass
+              </button>
+            </form>
+
+            {dvrSeriesPasses.length > 0 && (
+              <div className="divide-y divide-[#1E293B] rounded-lg border border-[#1E293B] bg-[#0A0D14]">
+                {dvrSeriesPasses.map((pass) => (
+                  <div
+                    key={pass.id}
+                    className="flex flex-wrap items-center justify-between gap-3 px-4 py-2.5"
+                  >
+                    <div className="min-w-0 flex-1">
+                      <p className="truncate text-xs font-semibold text-[#F1F5F9]">
+                        {pass.seriesTitle}
+                      </p>
+                      <p className="font-mono-data text-[11px] text-[#94A3B8] tabular-nums">
+                        {[
+                          pass.channelName || 'Any Channel',
+                          `-${pass.padBeforeMin}m / +${pass.padAfterMin}m pad`,
+                          pass.keepMaxEpisodes > 0 ? `Keep ${pass.keepMaxEpisodes}` : 'Keep all',
+                          pass.enabled ? 'Active' : 'Paused',
+                        ].join(' · ')}
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          const updated = await updateDvrSeriesPass(pass.id, {
+                            enabled: !pass.enabled,
+                          });
+                          setDvrSeriesPasses(updated);
+                        }}
+                        className={`rounded-md border px-2.5 py-1 text-[11px] font-medium whitespace-nowrap shrink-0 ${
+                          pass.enabled
+                            ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300'
+                            : 'border-[#1E293B] bg-[#111622] text-[#94A3B8]'
+                        }`}
+                      >
+                        {pass.enabled ? 'Enabled' : 'Paused'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          const updated = await deleteDvrSeriesPass(pass.id);
+                          setDvrSeriesPasses(updated);
+                        }}
+                        aria-label={`Delete Series Pass ${pass.seriesTitle}`}
+                        className="rounded-md border border-[#1E293B] p-1.5 text-[#94A3B8] hover:text-rose-400"
+                      >
+                        <Trash2 size={12} />
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </section>
+
+          {/* Overlap Conflict Warning */}
+          {conflictingDvrIds.size > 0 && (
+            <div className="flex items-center gap-2.5 rounded-xl border border-amber-500/40 bg-amber-500/10 px-4 py-3 text-xs text-amber-200">
+              <AlertTriangle size={16} className="shrink-0 text-amber-400" />
+              <span>
+                Overlapping DVR schedules detected ({conflictingDvrIds.size} jobs share time windows
+                including padding). Check highlighted rows below if your IPTV source limits
+                concurrent streams.
+              </span>
+            </div>
+          )}
+
+          {/* Inline Watch-While-Recording / Finished Recording Player */}
+          {previewDvrId && (() => {
+            const activePreview = dvrRecordings.find((r) => r.id === previewDvrId);
+            if (!activePreview) return null;
+            return (
+              <div className="overflow-hidden rounded-xl border border-[#38BDF8]/40 bg-[#0A0D14]">
+                <div className="flex items-center justify-between border-b border-[#1E293B] px-4 py-2.5">
+                  <p className="truncate text-xs font-semibold text-[#F1F5F9]">
+                    DVR Playback · {activePreview.title}
+                    {activePreview.status === 'recording' ? ' (Watch While Recording)' : ''}
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => setPreviewDvrId(null)}
+                    className="rounded-md border border-[#1E293B] px-2.5 py-1 text-[11px] text-[#CBD5E1] hover:text-white"
+                  >
+                    Close Player
+                  </button>
+                </div>
+                <video
+                  key={activePreview.id}
+                  src={`/api/server/dvr/${encodeURIComponent(activePreview.id)}/stream`}
+                  controls
+                  autoPlay
+                  playsInline
+                  className="aspect-video max-h-[380px] w-full bg-black"
+                />
+              </div>
+            );
+          })()}
+
           {dvrRecordings.length === 0 ? (
             <div className="rounded-xl border border-[#1E293B] bg-[#111622] px-6 py-14 text-center">
               <CircleDot size={28} className="mx-auto text-red-400" />
               <p className="mt-3 text-sm font-medium text-[#F1F5F9]">No DVR recordings yet</p>
               <p className="mt-1 text-xs text-[#94A3B8]">
-                Click Record Now on any channel or click the record icon on an upcoming Guide slot.
+                Click Record Now on any channel, click the record icon on an upcoming Guide slot, or create a Series Pass above.
               </p>
             </div>
           ) : (
@@ -1354,24 +1731,36 @@ export const LiveTvView: React.FC<LiveTvViewProps> = ({
                     : rec.status === 'scheduled'
                     ? 'text-[#38BDF8]'
                     : 'text-amber-400';
+                const hasOverlap = conflictingDvrIds.has(rec.id);
+                const canStreamDvr = rec.status === 'completed' || rec.status === 'recording';
                 return (
                   <div
                     key={rec.id}
-                    className="flex flex-wrap items-center justify-between gap-4 px-5 py-3.5"
+                    className={`flex flex-wrap items-center justify-between gap-4 px-5 py-3.5 ${
+                      hasOverlap ? 'bg-amber-500/[0.06]' : ''
+                    }`}
                   >
                     <div className="min-w-0 flex-1 space-y-0.5">
-                      <div className="flex items-center gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
                         <span className={`font-mono-data text-[11px] font-bold uppercase ${statusColor}`}>
                           {rec.status}
                         </span>
-                        <span className="font-semibold text-sm text-[#F1F5F9] truncate">
+                        <span className="truncate text-sm font-semibold text-[#F1F5F9]">
                           {rec.title}
                         </span>
+                        {hasOverlap && (
+                          <span className="inline-flex items-center gap-1 text-[11px] font-medium text-amber-300">
+                            <AlertTriangle size={11} /> Overlap
+                          </span>
+                        )}
                       </div>
-                      <p className="font-mono-data text-xs text-[#94A3B8] truncate">
+                      <p className="font-mono-data truncate text-xs text-[#94A3B8] tabular-nums">
                         {[
                           rec.channelName,
                           `${Math.max(1, Math.round((rec.endMs - rec.startMs) / 60000))}m`,
+                          rec.padBeforeMin || rec.padAfterMin
+                            ? `pad -${rec.padBeforeMin || 0}m/+${rec.padAfterMin || 0}m`
+                            : null,
                           new Date(rec.startMs).toLocaleString(),
                           rec.outputPath ? rec.outputPath.split(/[\\/]/).pop() : null,
                         ]
@@ -1380,17 +1769,36 @@ export const LiveTvView: React.FC<LiveTvViewProps> = ({
                       </p>
                       {rec.error && <p className="text-xs text-red-300">{rec.error}</p>}
                     </div>
-                    <button
-                      type="button"
-                      onClick={async () => {
-                        await cancelOrDeleteDvrRecording(rec.id);
-                        await loadDvr();
-                      }}
-                      className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[#1E293B] bg-[#0A0D14] px-3 text-xs text-[#CBD5E1] hover:border-red-500/40 hover:text-red-300 whitespace-nowrap shrink-0"
-                    >
-                      {rec.status === 'recording' ? <Clock size={12} /> : <Trash2 size={12} />}
-                      {rec.status === 'recording' ? 'Stop' : rec.status === 'scheduled' ? 'Cancel' : 'Remove'}
-                    </button>
+                    <div className="flex items-center gap-2 shrink-0">
+                      {canStreamDvr && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setPreviewDvrId((cur) => (cur === rec.id ? null : rec.id))
+                          }
+                          className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-[#2563EB] px-3 text-xs font-semibold text-white hover:bg-[#1D4ED8] whitespace-nowrap shrink-0"
+                        >
+                          <Play size={12} fill="currentColor" />
+                          {rec.status === 'recording' ? 'Watch Live' : 'Watch'}
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          await cancelOrDeleteDvrRecording(rec.id);
+                          if (previewDvrId === rec.id) setPreviewDvrId(null);
+                          await loadDvr();
+                        }}
+                        className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[#1E293B] bg-[#0A0D14] px-3 text-xs text-[#CBD5E1] hover:border-red-500/40 hover:text-red-300 whitespace-nowrap shrink-0"
+                      >
+                        {rec.status === 'recording' ? <Clock size={12} /> : <Trash2 size={12} />}
+                        {rec.status === 'recording'
+                          ? 'Stop'
+                          : rec.status === 'scheduled'
+                          ? 'Cancel'
+                          : 'Remove'}
+                      </button>
+                    </div>
                   </div>
                 );
               })}

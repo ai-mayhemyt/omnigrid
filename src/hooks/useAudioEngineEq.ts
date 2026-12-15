@@ -40,7 +40,8 @@ export function useAudioEngineEq(
   audioRef: React.RefObject<HTMLAudioElement | null>,
   activeSrc: string | undefined,
   isPlaying: boolean,
-  onSleepPause: () => void
+  onSleepPause: () => void,
+  activeDeckKey: 'A' | 'B' = 'A'
 ) {
   const [eqSettings, setEqSettings] = useState<AudioEqSettings>(() => {
     try {
@@ -74,13 +75,14 @@ export function useAudioEngineEq(
   const [silenceBoosting, setSilenceBoosting] = useState(false);
 
   const audioCtxRef = useRef<AudioContext | null>(null);
-  const sourceNodeRef = useRef<MediaElementAudioSourceNode | null>(null);
+  const inputBusRef = useRef<GainNode | null>(null);
   const filterNodesRef = useRef<BiquadFilterNode[]>([]);
   const compressorNodeRef = useRef<DynamicsCompressorNode | null>(null);
   const vocalDryGainRef = useRef<GainNode | null>(null);
   const vocalCancelGainRef = useRef<GainNode | null>(null);
   const analyserRef = useRef<AnalyserNode | null>(null);
-  const attachedElementRef = useRef<HTMLAudioElement | null>(null);
+  const attachedElementsRef = useRef<WeakSet<HTMLAudioElement>>(new WeakSet());
+  const fadeTimersRef = useRef<WeakMap<HTMLAudioElement, number>>(new WeakMap());
 
   useEffect(() => {
     try {
@@ -94,19 +96,34 @@ export function useAudioEngineEq(
     eqSettings.enabled || eqSettings.loudnessNormalize || eqSettings.vocalReducer || eqSettings.silenceSkip
   );
 
-  // Connect Web Audio 10-band EQ + DynamicsCompressor (ReplayGain) + Mid-Side Vocal Reducer when enabled
+  const shouldAttachAnalyser = Boolean(
+    isPlaying &&
+      canUseWebAudioForUrl(activeSrc) &&
+      (dspActive || (activeSrc && (activeSrc.startsWith('/api/server/') || activeSrc.startsWith('blob:'))))
+  );
+
+  // Connect Web Audio graph (shared bus for Deck A & Deck B) -> 10-band EQ -> Compressor -> Mid-Side Karaoke -> Analyser
   useEffect(() => {
     const el = audioRef.current;
-    if (!el || !dspActive) {
+    if (!el) return;
+
+    if (!dspActive) {
       filterNodesRef.current.forEach((f) => {
         f.gain.value = 0;
       });
+      if (compressorNodeRef.current) {
+        compressorNodeRef.current.ratio.value = 1;
+        compressorNodeRef.current.threshold.value = 0;
+      }
       if (vocalDryGainRef.current && vocalCancelGainRef.current) {
         vocalDryGainRef.current.gain.value = 1;
         vocalCancelGainRef.current.gain.value = 0;
       }
-      return;
+      if (!shouldAttachAnalyser) {
+        return;
+      }
     }
+
     if (!canUseWebAudioForUrl(activeSrc)) {
       return;
     }
@@ -124,8 +141,8 @@ export function useAudioEngineEq(
         ctx.resume().catch(() => {});
       }
 
-      if (attachedElementRef.current !== el) {
-        const source = ctx.createMediaElementSource(el);
+      if (!inputBusRef.current) {
+        const bus = ctx.createGain();
         const filters = EQ_FREQUENCIES.map((freq, idx) => {
           const filter = ctx.createBiquadFilter();
           filter.type =
@@ -136,22 +153,20 @@ export function useAudioEngineEq(
           return filter;
         });
 
-        let prev: AudioNode = source;
+        let prev: AudioNode = bus;
         for (const f of filters) {
           prev.connect(f);
           prev = f;
         }
 
-        // Loudness normalization compressor
         const comp = ctx.createDynamicsCompressor();
-        comp.threshold.value = -24;
+        comp.threshold.value = eqSettings.loudnessNormalize ? -22 : 0;
         comp.knee.value = 24;
-        comp.ratio.value = 4;
+        comp.ratio.value = eqSettings.loudnessNormalize ? 6 : 1;
         comp.attack.value = 0.005;
         comp.release.value = 0.2;
         prev.connect(comp);
 
-        // Dry vs Mid-Side Karaoke Vocal Reducer bus
         const dryGain = ctx.createGain();
         dryGain.gain.value = eqSettings.vocalReducer ? 0 : 1;
         const cancelGain = ctx.createGain();
@@ -175,20 +190,25 @@ export function useAudioEngineEq(
         merger.connect(cancelGain);
 
         const analyser = ctx.createAnalyser();
-        analyser.fftSize = 128;
+        analyser.fftSize = 256;
         analyser.smoothingTimeConstant = 0.78;
 
         dryGain.connect(analyser);
         cancelGain.connect(analyser);
         analyser.connect(ctx.destination);
 
-        sourceNodeRef.current = source;
+        inputBusRef.current = bus;
         filterNodesRef.current = filters;
         compressorNodeRef.current = comp;
         vocalDryGainRef.current = dryGain;
         vocalCancelGainRef.current = cancelGain;
         analyserRef.current = analyser;
-        attachedElementRef.current = el;
+      }
+
+      if (!attachedElementsRef.current.has(el) && inputBusRef.current) {
+        const source = ctx.createMediaElementSource(el);
+        source.connect(inputBusRef.current);
+        attachedElementsRef.current.add(el);
       }
 
       filterNodesRef.current.forEach((filter, idx) => {
@@ -208,7 +228,9 @@ export function useAudioEngineEq(
   }, [
     audioRef,
     activeSrc,
+    activeDeckKey,
     dspActive,
+    shouldAttachAnalyser,
     eqSettings.enabled,
     eqSettings.gains,
     eqSettings.loudnessNormalize,
@@ -262,7 +284,7 @@ export function useAudioEngineEq(
       }
       setSilenceBoosting(false);
     };
-  }, [audioRef, eqSettings.silenceSkip, isPlaying, silenceBoosting]);
+  }, [audioRef, activeDeckKey, eqSettings.silenceSkip, isPlaying, silenceBoosting]);
 
   // Sleep timer tick
   useEffect(() => {
@@ -341,27 +363,72 @@ export function useAudioEngineEq(
     }));
   }, []);
 
-  // Gentle volume fade-in helper for crossfade transitions
+  const clearDeckFade = useCallback((el: HTMLAudioElement | null) => {
+    if (!el) return;
+    const prevTimer = fadeTimersRef.current.get(el);
+    if (prevTimer) {
+      window.clearInterval(prevTimer);
+      fadeTimersRef.current.delete(el);
+    }
+  }, []);
+
+  // Gentle volume fade-in helper for single-element transitions
   const triggerVolumeFadeIn = useCallback(
-    (targetVolume: number, muted: boolean) => {
-      const el = audioRef.current;
+    (targetVolume: number, muted: boolean, targetEl?: HTMLAudioElement | null) => {
+      const el = targetEl ?? audioRef.current;
       if (!el || muted || eqSettings.crossfadeSec <= 0) return;
-      const steps = 12;
+      clearDeckFade(el);
+      const steps = Math.max(12, Math.round(eqSettings.crossfadeSec * 15));
       const stepMs = (eqSettings.crossfadeSec * 1000) / steps;
       let step = 0;
-      el.volume = 0.05;
+      el.volume = Math.min(targetVolume, 0.04);
       const timer = window.setInterval(() => {
         step++;
-        if (!audioRef.current) {
-          window.clearInterval(timer);
-          return;
-        }
         const ratio = Math.min(1, step / steps);
-        audioRef.current.volume = Math.max(0, Math.min(1, targetVolume * ratio));
-        if (step >= steps) window.clearInterval(timer);
+        // Smooth equal-power fade-in curve
+        const curved = Math.sin((ratio * Math.PI) / 2);
+        el.volume = Math.max(0, Math.min(1, targetVolume * curved));
+        if (step >= steps) {
+          window.clearInterval(timer);
+          fadeTimersRef.current.delete(el);
+        }
       }, stepMs);
+      fadeTimersRef.current.set(el, timer);
     },
-    [audioRef, eqSettings.crossfadeSec]
+    [audioRef, clearDeckFade, eqSettings.crossfadeSec]
+  );
+
+  // True overlapping Dual-Deck Crossfade: fades outgoingEl down to 0 and pauses while incomingEl fades in
+  const triggerDeckFadeOut = useCallback(
+    (outgoingEl: HTMLAudioElement | null, muted: boolean) => {
+      if (!outgoingEl) return;
+      clearDeckFade(outgoingEl);
+      if (muted || eqSettings.crossfadeSec <= 0 || outgoingEl.paused) {
+        outgoingEl.pause();
+        outgoingEl.removeAttribute('src');
+        outgoingEl.load();
+        return;
+      }
+      const startVol = Math.max(0.05, outgoingEl.volume);
+      const steps = Math.max(12, Math.round(eqSettings.crossfadeSec * 15));
+      const stepMs = (eqSettings.crossfadeSec * 1000) / steps;
+      let step = 0;
+      const timer = window.setInterval(() => {
+        step++;
+        const ratio = Math.max(0, 1 - step / steps);
+        // Smooth equal-power fade-out curve
+        const curved = Math.cos(((1 - ratio) * Math.PI) / 2);
+        outgoingEl.volume = Math.max(0, Math.min(1, startVol * curved));
+        if (step >= steps) {
+          window.clearInterval(timer);
+          fadeTimersRef.current.delete(outgoingEl);
+          outgoingEl.pause();
+          outgoingEl.volume = startVol;
+        }
+      }, stepMs);
+      fadeTimersRef.current.set(outgoingEl, timer);
+    },
+    [clearDeckFade, eqSettings.crossfadeSec]
   );
 
   return {
@@ -375,7 +442,9 @@ export function useAudioEngineEq(
     toggleSilenceSkip,
     silenceBoosting,
     setCrossfadeSec,
+    clearDeckFade,
     triggerVolumeFadeIn,
+    triggerDeckFadeOut,
     analyserRef,
     sleepRemainingSec,
     sleepEndOfTrack,

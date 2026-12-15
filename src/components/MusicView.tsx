@@ -29,7 +29,7 @@ import {
   X,
 } from 'lucide-react';
 import { parseBlob } from 'music-metadata';
-import { LrcLine, MediaCollection, MediaItem, MusicReleaseType } from '../types/omnigrid';
+import { LrcLine, MediaCollection, MediaItem, MusicReleaseType, MusicSmartRule } from '../types/omnigrid';
 import {
   AlbumGroup,
   compareLibraryTracksByMetadata,
@@ -46,6 +46,12 @@ import {
   parseLrc,
   stripExtension,
 } from '../utils/format';
+import {
+  AutoMixCollection,
+  buildAutoMusicMixes,
+  evaluateMusicSmartRule,
+} from '../utils/musicMixes';
+import { AudioVisualizerCanvas } from './AudioVisualizerCanvas';
 import { MediaArtwork } from './MediaArtwork';
 import { RadioView } from './RadioView';
 
@@ -74,6 +80,9 @@ interface MusicViewProps {
   favoriteIds?: string[];
   playlists?: MediaCollection[];
   radioProps?: React.ComponentProps<typeof RadioView>;
+  analyserRef?: React.RefObject<AnalyserNode | null>;
+  crossfadeSec?: number;
+  onChangeCrossfadeSec?: (sec: number) => void;
   onToggleFavorite?: (track: MediaItem) => void;
   onSavePlaylist?: (payload: Partial<MediaCollection> & { name: string }) => Promise<void>;
   onDeletePlaylist?: (id: string) => Promise<void>;
@@ -157,6 +166,9 @@ export const MusicView: React.FC<MusicViewProps> = React.memo(({
   favoriteIds = [],
   playlists = [],
   radioProps,
+  analyserRef,
+  crossfadeSec = 2,
+  onChangeCrossfadeSec,
   onToggleFavorite,
   onSavePlaylist,
   onDeletePlaylist,
@@ -202,6 +214,16 @@ export const MusicView: React.FC<MusicViewProps> = React.memo(({
   const [isInspectingRelease, setIsInspectingRelease] = useState(false);
   const [selectedAlbumKey, setSelectedAlbumKey] = useState<string | null>(null);
   const [selectedPlaylistId, setSelectedPlaylistId] = useState<string | null>(null);
+  const [selectedAutoMixId, setSelectedAutoMixId] = useState<string | null>(null);
+  const [mixKindFilter, setMixKindFilter] = useState<'all' | 'mood' | 'decade' | 'genre'>('all');
+  const [showSmartBuilder, setShowSmartBuilder] = useState(false);
+  const [smartName, setSmartName] = useState('');
+  const [smartGenres, setSmartGenres] = useState<string[]>([]);
+  const [smartDecades, setSmartDecades] = useState<number[]>([]);
+  const [smartReleaseTypes, setSmartReleaseTypes] = useState<MusicReleaseType[]>([]);
+  const [smartFavoritesOnly, setSmartFavoritesOnly] = useState(false);
+  const [smartSortBy, setSmartSortBy] = useState<MusicSmartRule['sortBy']>('recent');
+  const [smartLimit, setSmartLimit] = useState<number>(50);
   const [newPlaylistName, setNewPlaylistName] = useState('');
   const [playlistStatus, setPlaylistStatus] = useState<string | null>(null);
   const [albumQueueNotice, setAlbumQueueNotice] = useState<string | null>(null);
@@ -519,23 +541,56 @@ export const MusicView: React.FC<MusicViewProps> = React.memo(({
 
   const artistMixes = useMemo(() => artistDirectory.slice(0, 8), [artistDirectory]);
 
-  const moodMixes = useMemo(() => {
-    const defs = [
-      { id: 'workout', title: 'Workout & High Energy', tags: ['rock', 'hip', 'rap', 'edm', 'dance', 'pop', 'metal', 'electronic'] },
-      { id: 'chill', title: 'Chill & Acoustic', tags: ['chill', 'acoustic', 'indie', 'folk', 'ambient', 'lo-fi', 'soul'] },
-      { id: 'focus', title: 'Deep Focus & Instrumental', tags: ['classical', 'jazz', 'score', 'soundtrack', 'instrumental', 'piano'] },
-      { id: 'latenight', title: 'Late Night Drive', tags: ['r&b', 'synth', 'trip', 'wave', 'blues', 'alternative'] },
-    ];
-    return defs
-      .map((d) => {
-        const matched = tracks.filter((t) => {
-          const text = [...(t.genres || []), t.title, t.album || ''].join(' ').toLowerCase();
-          return d.tags.some((tg) => text.includes(tg));
-        });
-        return { ...d, tracks: matched.length > 0 ? matched : tracks.slice(0, 12) };
-      })
-      .filter((m) => m.tracks.length > 0);
+  const autoMixes = useMemo<AutoMixCollection[]>(
+    () => buildAutoMusicMixes(tracks, favoriteIds),
+    [tracks, favoriteIds]
+  );
+
+  const visibleAutoMixes = useMemo(
+    () => (mixKindFilter === 'all' ? autoMixes : autoMixes.filter((m) => m.kind === mixKindFilter)),
+    [autoMixes, mixKindFilter]
+  );
+
+  const availableSmartGenres = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const t of tracks) {
+      for (const g of t.genres || []) {
+        const clean = g.trim();
+        if (!clean) continue;
+        counts.set(clean, (counts.get(clean) || 0) + 1);
+      }
+    }
+    return Array.from(counts.entries())
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 14)
+      .map(([name]) => name);
   }, [tracks]);
+
+  const availableSmartDecades = useMemo(() => {
+    const set = new Set<number>();
+    for (const t of tracks) {
+      const m = String(t.year || '').match(/\b(19\d{2}|20\d{2})\b/);
+      if (m) set.add(Math.floor(Number(m[1]) / 10) * 10);
+    }
+    return Array.from(set).sort((a, b) => b - a);
+  }, [tracks]);
+
+  const draftSmartRule = useMemo<MusicSmartRule>(
+    () => ({
+      genres: smartGenres.length > 0 ? smartGenres : undefined,
+      decades: smartDecades.length > 0 ? smartDecades : undefined,
+      releaseTypes: smartReleaseTypes.length > 0 ? smartReleaseTypes : undefined,
+      favoritesOnly: smartFavoritesOnly || undefined,
+      sortBy: smartSortBy,
+      limit: smartLimit,
+    }),
+    [smartGenres, smartDecades, smartReleaseTypes, smartFavoritesOnly, smartSortBy, smartLimit]
+  );
+
+  const draftSmartMatches = useMemo(
+    () => (showSmartBuilder ? evaluateMusicSmartRule(tracks, draftSmartRule, favoriteIds) : []),
+    [showSmartBuilder, tracks, draftSmartRule, favoriteIds]
+  );
 
   const parsedLyrics = useMemo<LrcLine[]>(() => {
     if (!lyricsText) return [];
@@ -560,16 +615,31 @@ export const MusicView: React.FC<MusicViewProps> = React.memo(({
 
   const trackById = useMemo(() => new Map(tracks.map((t) => [t.id, t])), [tracks]);
   const musicPlaylists = useMemo(() => {
-    const manual = playlists.filter((p) => p.kind === 'manual');
-    return manual
+    return playlists
+      .filter((p) => p.kind === 'manual' || Boolean(p.musicRules))
       .map((pl) => ({
         ...pl,
-        resolvedTracks: (pl.itemIds || [])
-          .map((id) => trackById.get(id))
-          .filter((t): t is MediaItem => Boolean(t)),
+        resolvedTracks:
+          pl.kind === 'smart' && pl.musicRules
+            ? evaluateMusicSmartRule(tracks, pl.musicRules, favoriteIds)
+            : (pl.itemIds || [])
+                .map((id) => trackById.get(id))
+                .filter((t): t is MediaItem => Boolean(t)),
       }))
-      .filter((pl) => pl.resolvedTracks.length > 0 || (pl.itemIds?.length || 0) === 0 || pl.description?.toLowerCase().includes('music') || pl.description?.toLowerCase().includes('m3u'));
-  }, [playlists, trackById]);
+      .filter(
+        (pl) =>
+          Boolean(pl.musicRules) ||
+          pl.resolvedTracks.length > 0 ||
+          (pl.itemIds?.length || 0) === 0 ||
+          pl.description?.toLowerCase().includes('music') ||
+          pl.description?.toLowerCase().includes('m3u')
+      );
+  }, [playlists, trackById, tracks, favoriteIds]);
+
+  const selectedAutoMix = useMemo(
+    () => autoMixes.find((m) => m.id === selectedAutoMixId) || null,
+    [autoMixes, selectedAutoMixId]
+  );
 
   const activePlaylist = useMemo(
     () =>
@@ -1622,26 +1692,31 @@ export const MusicView: React.FC<MusicViewProps> = React.memo(({
             )}
           </section>
 
-          {moodMixes.length > 0 && (
-            <section className="space-y-4">
-              <h2 className="font-display text-lg font-bold text-[#F1F5F9]">Mood & Tempo Mixes</h2>
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
-                {moodMixes.map((mix) => (
-                  <button
-                    key={mix.id}
-                    type="button"
-                    onClick={() => onPlayTrack(mix.tracks[0], mix.tracks)}
-                    className="rounded-xl border border-[#1E293B] bg-gradient-to-br from-[#111622] to-[#0B1220] p-4 text-left hover:border-[#06B6D4]"
-                  >
-                    <p className="font-display text-sm font-bold text-white">{mix.title}</p>
-                    <p className="mt-1 text-xs text-[#94A3B8]">
-                      {mix.tracks.length} tracks · Instant Shuffle
-                    </p>
-                  </button>
-                ))}
-              </div>
-            </section>
-          )}
+          {(() => {
+            const moodOnly = autoMixes.filter((m) => m.kind === 'mood');
+            const items = moodOnly.length > 0 ? moodOnly : autoMixes.slice(0, 4);
+            if (items.length === 0) return null;
+            return (
+              <section className="space-y-4">
+                <h2 className="font-display text-lg font-bold text-[#F1F5F9]">Mood &amp; Auto-Mixes</h2>
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+                  {items.map((mix) => (
+                    <button
+                      key={mix.id}
+                      type="button"
+                      onClick={() => onPlayTrack(mix.tracks[0], mix.tracks)}
+                      className="rounded-xl border border-[#1E293B] bg-gradient-to-br from-[#111622] to-[#0B1220] p-4 text-left hover:border-[#06B6D4]"
+                    >
+                      <p className="font-display text-sm font-bold text-white">{mix.title}</p>
+                      <p className="mt-1 text-xs text-[#94A3B8]">
+                        {mix.tracks.length} tracks · {mix.subtitle}
+                      </p>
+                    </button>
+                  ))}
+                </div>
+              </section>
+            );
+          })()}
         </div>
       ) : tab === 'tracks' ? (
         <TrackTable
@@ -1705,7 +1780,8 @@ export const MusicView: React.FC<MusicViewProps> = React.memo(({
           </div>
         )
       ) : tab === 'playlists' ? (
-        <div className="space-y-5">
+        <div className="space-y-6">
+          {/* Top Playlist & Smart Rule Toolbar */}
           <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#1E293B] bg-[#111622] p-4">
             <form
               onSubmit={async (e) => {
@@ -1739,7 +1815,19 @@ export const MusicView: React.FC<MusicViewProps> = React.memo(({
               </button>
             </form>
 
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setShowSmartBuilder((v) => !v)}
+                className={`inline-flex h-9 items-center gap-1.5 rounded-lg border px-3 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                  showSmartBuilder
+                    ? 'border-[#06B6D4] bg-[#06B6D4]/15 text-[#67E8F9]'
+                    : 'border-[#1E293B] bg-[#0A0D14] text-[#CBD5E1] hover:border-[#06B6D4] hover:text-white'
+                }`}
+              >
+                <Sparkles size={13} />
+                New Smart Playlist
+              </button>
               <input
                 ref={m3uInputRef}
                 type="file"
@@ -1758,8 +1846,278 @@ export const MusicView: React.FC<MusicViewProps> = React.memo(({
             </div>
           </div>
 
+          {showSmartBuilder && (
+            <div className="space-y-4 rounded-xl border border-[#06B6D4]/40 bg-[#0B111C] p-5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h3 className="font-display text-sm font-bold text-[#F1F5F9]">
+                    Smart Playlist Rule Builder
+                  </h3>
+                  <p className="text-xs text-[#94A3B8]">
+                    Auto-updates whenever matching tracks are added to your music library.
+                  </p>
+                </div>
+                <span className="font-mono-data text-xs font-semibold text-[#06B6D4]">
+                  {draftSmartMatches.length} matching track{draftSmartMatches.length === 1 ? '' : 's'}
+                </span>
+              </div>
+
+              <div className="grid gap-4 md:grid-cols-3">
+                <label className="space-y-1.5">
+                  <span className="text-xs font-medium text-[#CBD5E1]">Playlist Name</span>
+                  <input
+                    type="text"
+                    value={smartName}
+                    onChange={(e) => setSmartName(e.target.value)}
+                    placeholder="e.g. 90s Alt Rock Rotation"
+                    className="h-9 w-full rounded-lg border border-[#1E293B] bg-[#07090F] px-3 text-xs text-[#F1F5F9]"
+                  />
+                </label>
+                <label className="space-y-1.5">
+                  <span className="text-xs font-medium text-[#CBD5E1]">Sort Order</span>
+                  <select
+                    value={smartSortBy}
+                    onChange={(e) => setSmartSortBy(e.target.value as MusicSmartRule['sortBy'])}
+                    className="h-9 w-full rounded-lg border border-[#1E293B] bg-[#07090F] px-3 text-xs text-[#F1F5F9]"
+                  >
+                    <option value="recent">Recently Added</option>
+                    <option value="year">Release Year (Newest)</option>
+                    <option value="title">Title (A–Z)</option>
+                    <option value="random">Shuffled Mix</option>
+                  </select>
+                </label>
+                <label className="space-y-1.5">
+                  <span className="text-xs font-medium text-[#CBD5E1]">Track Limit</span>
+                  <select
+                    value={smartLimit}
+                    onChange={(e) => setSmartLimit(Number(e.target.value) || 50)}
+                    className="h-9 w-full rounded-lg border border-[#1E293B] bg-[#07090F] px-3 text-xs text-[#F1F5F9]"
+                  >
+                    <option value={25}>25 Tracks</option>
+                    <option value={50}>50 Tracks</option>
+                    <option value={100}>100 Tracks</option>
+                    <option value={200}>200 Tracks</option>
+                  </select>
+                </label>
+              </div>
+
+              {availableSmartGenres.length > 0 && (
+                <div className="space-y-1.5">
+                  <span className="text-xs font-medium text-[#CBD5E1]">Genres (optional)</span>
+                  <div className="flex flex-wrap gap-1.5">
+                    {availableSmartGenres.map((genre) => {
+                      const active = smartGenres.includes(genre);
+                      return (
+                        <button
+                          key={genre}
+                          type="button"
+                          onClick={() =>
+                            setSmartGenres((prev) =>
+                              active ? prev.filter((g) => g !== genre) : [...prev, genre]
+                            )
+                          }
+                          className={`rounded-md border px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap ${
+                            active
+                              ? 'border-[#06B6D4] bg-[#06B6D4] text-[#07090F]'
+                              : 'border-[#1E293B] bg-[#111622] text-[#CBD5E1] hover:border-[#334155]'
+                          }`}
+                        >
+                          {genre}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              {availableSmartDecades.length > 0 && (
+                <div className="space-y-1.5">
+                  <span className="text-xs font-medium text-[#CBD5E1]">Decades (optional)</span>
+                  <div className="flex flex-wrap gap-1.5">
+                    {availableSmartDecades.map((dec) => {
+                      const active = smartDecades.includes(dec);
+                      return (
+                        <button
+                          key={dec}
+                          type="button"
+                          onClick={() =>
+                            setSmartDecades((prev) =>
+                              active ? prev.filter((d) => d !== dec) : [...prev, dec]
+                            )
+                          }
+                          className={`font-mono-data rounded-md border px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap ${
+                            active
+                              ? 'border-[#06B6D4] bg-[#06B6D4] text-[#07090F]'
+                              : 'border-[#1E293B] bg-[#111622] text-[#CBD5E1] hover:border-[#334155]'
+                          }`}
+                        >
+                          {dec}s
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[#1E293B] pt-3">
+                <div className="flex flex-wrap items-center gap-3">
+                  {(['album', 'single', 'ep', 'live'] as MusicReleaseType[]).map((rt) => {
+                    const active = smartReleaseTypes.includes(rt);
+                    return (
+                      <button
+                        key={rt}
+                        type="button"
+                        onClick={() =>
+                          setSmartReleaseTypes((prev) =>
+                            active ? prev.filter((r) => r !== rt) : [...prev, rt]
+                          )
+                        }
+                        className={`rounded-md border px-2.5 py-1 text-xs font-medium transition-colors ${
+                          active
+                            ? 'border-[#06B6D4] bg-[#06B6D4]/20 text-[#67E8F9]'
+                            : 'border-[#1E293B] bg-[#111622] text-[#94A3B8]'
+                        }`}
+                      >
+                        {getReleaseTypeLabel(rt)}
+                      </button>
+                    );
+                  })}
+                  <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-[#CBD5E1]">
+                    <input
+                      type="checkbox"
+                      checked={smartFavoritesOnly}
+                      onChange={(e) => setSmartFavoritesOnly(e.target.checked)}
+                      className="accent-[#06B6D4]"
+                    />
+                    Favorites only
+                  </label>
+                </div>
+
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setShowSmartBuilder(false)}
+                    className="rounded-lg border border-[#1E293B] px-3 py-1.5 text-xs text-[#CBD5E1] hover:text-white"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!smartName.trim() || !onSavePlaylist}
+                    onClick={async () => {
+                      if (!onSavePlaylist || !smartName.trim()) return;
+                      const summaryParts: string[] = [];
+                      if (smartGenres.length > 0) summaryParts.push(smartGenres.join(', '));
+                      if (smartDecades.length > 0) summaryParts.push(smartDecades.map((d) => `${d}s`).join(', '));
+                      if (smartFavoritesOnly) summaryParts.push('Favorites');
+                      await onSavePlaylist({
+                        name: smartName.trim(),
+                        description: summaryParts.join(' · ') || 'Smart Rule Playlist',
+                        kind: 'smart',
+                        itemIds: [],
+                        musicRules: draftSmartRule,
+                      });
+                      setPlaylistStatus(`Saved Smart Playlist "${smartName.trim()}" (${draftSmartMatches.length} tracks).`);
+                      setSmartName('');
+                      setSmartGenres([]);
+                      setSmartDecades([]);
+                      setSmartReleaseTypes([]);
+                      setSmartFavoritesOnly(false);
+                      setShowSmartBuilder(false);
+                      setSelectedAutoMixId(null);
+                    }}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-[#06B6D4] px-3.5 py-1.5 text-xs font-semibold text-[#07090F] hover:bg-[#22D3EE] disabled:opacity-40"
+                  >
+                    <Check size={13} />
+                    Save Smart Playlist
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+
           {playlistStatus && (
             <p className="text-xs text-[#38BDF8]">{playlistStatus}</p>
+          )}
+
+          {/* Auto-Generated Genre, Mood & Decade Mixes */}
+          {autoMixes.length > 0 && (
+            <section className="space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h2 className="font-display text-base font-bold text-[#F1F5F9]">
+                    Auto-Generated Mixes
+                  </h2>
+                  <p className="text-xs text-[#94A3B8]">
+                    Instant genre, mood, and decade mixes built from your library metadata.
+                  </p>
+                </div>
+                <div className="flex items-center gap-1 rounded-lg bg-[#111622] p-1">
+                  {(['all', 'mood', 'decade', 'genre'] as const).map((kind) => (
+                    <button
+                      key={kind}
+                      type="button"
+                      onClick={() => setMixKindFilter(kind)}
+                      className={`rounded-md px-2.5 py-1 text-xs font-medium capitalize transition-colors whitespace-nowrap ${
+                        mixKindFilter === kind
+                          ? 'bg-[#06B6D4] text-[#07090F]'
+                          : 'text-[#94A3B8] hover:text-white'
+                      }`}
+                    >
+                      {kind === 'all' ? 'All Mixes' : `${kind}s`}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+                {visibleAutoMixes.map((mix) => {
+                  const isSelected = selectedAutoMix?.id === mix.id;
+                  return (
+                    <div
+                      key={mix.id}
+                      className={`flex items-center gap-3 rounded-xl border p-3 transition-colors ${
+                        isSelected
+                          ? 'border-[#06B6D4] bg-[#0B1824]'
+                          : 'border-[#1E293B] bg-[#111622] hover:border-[#334155]'
+                      }`}
+                    >
+                      <button
+                        type="button"
+                        onClick={() => setSelectedAutoMixId(mix.id)}
+                        className="flex min-w-0 flex-1 items-center gap-3 text-left"
+                      >
+                        <MediaArtwork
+                          src={mix.artworkUrl}
+                          alt={mix.title}
+                          kind="music"
+                          className="h-12 w-12 shrink-0 rounded-lg"
+                          iconSize={18}
+                        />
+                        <div className="min-w-0 flex-1">
+                          <p className="truncate text-sm font-semibold text-[#F1F5F9]">
+                            {mix.title}
+                          </p>
+                          <p className="font-mono-data truncate text-[11px] text-[#94A3B8]">
+                            {mix.kind.toUpperCase()} · {mix.tracks.length} tracks
+                          </p>
+                        </div>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (mix.tracks.length > 0) onPlayTrack(mix.tracks[0], mix.tracks);
+                        }}
+                        aria-label={`Play ${mix.title}`}
+                        className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-[#06B6D4] text-[#07090F] hover:bg-[#22D3EE]"
+                      >
+                        <Play size={13} fill="currentColor" />
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            </section>
           )}
 
           <div className="grid gap-6 lg:grid-cols-12">
@@ -1767,9 +2125,9 @@ export const MusicView: React.FC<MusicViewProps> = React.memo(({
               {musicPlaylists.length === 0 ? (
                 <div className="rounded-xl border border-[#1E293B] bg-[#111622] p-6 text-center">
                   <ListMusic size={24} className="mx-auto text-[#06B6D4]" />
-                  <p className="mt-2 text-sm font-semibold text-[#F1F5F9]">No playlists yet</p>
+                  <p className="mt-2 text-sm font-semibold text-[#F1F5F9]">No custom playlists yet</p>
                   <p className="mt-1 text-xs text-[#94A3B8]">
-                    Create a playlist above or import an existing `.m3u` / `.m3u8` file.
+                    Create a manual or smart playlist above, or pick an auto-mix.
                   </p>
                 </div>
               ) : (
@@ -1777,20 +2135,24 @@ export const MusicView: React.FC<MusicViewProps> = React.memo(({
                   <div
                     key={pl.id}
                     className={`flex items-center justify-between gap-2 rounded-xl border p-3.5 transition-colors ${
-                      activePlaylist?.id === pl.id
+                      !selectedAutoMix && activePlaylist?.id === pl.id
                         ? 'border-[#06B6D4] bg-[#0B1824]'
                         : 'border-[#1E293B] bg-[#111622] hover:border-[#334155]'
                     }`}
                   >
                     <button
                       type="button"
-                      onClick={() => setSelectedPlaylistId(pl.id)}
+                      onClick={() => {
+                        setSelectedAutoMixId(null);
+                        setSelectedPlaylistId(pl.id);
+                      }}
                       className="min-w-0 flex-1 text-left"
                     >
                       <p className="truncate font-display text-sm font-semibold text-[#F1F5F9]">
                         {pl.name}
                       </p>
                       <p className="font-mono-data mt-0.5 text-[11px] text-[#94A3B8]">
+                        {pl.kind === 'smart' ? 'Smart · ' : ''}
                         {pl.resolvedTracks.length} {pl.resolvedTracks.length === 1 ? 'track' : 'tracks'}
                       </p>
                     </button>
@@ -1810,7 +2172,79 @@ export const MusicView: React.FC<MusicViewProps> = React.memo(({
             </div>
 
             <div className="lg:col-span-8">
-              {activePlaylist ? (
+              {selectedAutoMix ? (
+                <div className="space-y-4 rounded-xl border border-[#1E293B] bg-[#111622] p-5">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div>
+                      <h2 className="font-display text-lg font-bold text-white">
+                        {selectedAutoMix.title}
+                      </h2>
+                      <p className="font-mono-data text-xs text-[#94A3B8]">
+                        {selectedAutoMix.tracks.length} tracks · {formatDuration(selectedAutoMix.totalDurationSec)} · {selectedAutoMix.subtitle}
+                      </p>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      {selectedAutoMix.tracks.length > 0 && (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => onPlayTrack(selectedAutoMix.tracks[0], selectedAutoMix.tracks)}
+                            className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-[#06B6D4] px-3 text-xs font-semibold text-[#07090F] hover:bg-[#22D3EE]"
+                          >
+                            <Play size={13} fill="currentColor" />
+                            Play Mix
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const shuffled = [...selectedAutoMix.tracks].sort(() => Math.random() - 0.5);
+                              onPlayTrack(shuffled[0], shuffled);
+                            }}
+                            className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[#1E293B] bg-[#0A0D14] px-3 text-xs font-medium text-[#CBD5E1] hover:text-white"
+                          >
+                            <Shuffle size={13} />
+                            Shuffle
+                          </button>
+                        </>
+                      )}
+                      {onSavePlaylist && (
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            await onSavePlaylist({
+                              name: selectedAutoMix.title,
+                              description: selectedAutoMix.subtitle,
+                              kind: 'manual',
+                              itemIds: selectedAutoMix.tracks.map((t) => t.id),
+                            });
+                            setPlaylistStatus(`Saved "${selectedAutoMix.title}" to your playlists.`);
+                          }}
+                          className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[#1E293B] bg-[#0A0D14] px-3 text-xs font-medium text-[#CBD5E1] hover:border-[#06B6D4] hover:text-white"
+                        >
+                          <Plus size={13} />
+                          Save Copy
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                  <TrackTable
+                    tracks={selectedAutoMix.tracks}
+                    activeTrack={activeTrack}
+                    isPlaying={isPlaying}
+                    favoriteSet={favoriteSet}
+                    playlists={musicPlaylists}
+                    albumArtworkMap={albumArtworkByTrackId}
+                    onToggleFavorite={onToggleFavorite}
+                    onAddToPlaylist={onAddToPlaylist}
+                    onPlayTrack={(t) => onPlayTrack(t, selectedAutoMix.tracks)}
+                    onPlayNext={onPlayNext}
+                    onAddToQueue={onAddToQueue}
+                    onTogglePlay={onTogglePlay}
+                    onOpenAlbum={openAlbumForTrack}
+                    onOpenArtist={onOpenArtist}
+                  />
+                </div>
+              ) : activePlaylist ? (
                 <div className="space-y-4 rounded-xl border border-[#1E293B] bg-[#111622] p-5">
                   <div className="flex flex-wrap items-center justify-between gap-3">
                     <div>
@@ -1818,6 +2252,7 @@ export const MusicView: React.FC<MusicViewProps> = React.memo(({
                         {activePlaylist.name}
                       </h2>
                       <p className="text-xs text-[#94A3B8]">
+                        {activePlaylist.kind === 'smart' ? 'Auto-Updated Smart Playlist · ' : ''}
                         {activePlaylist.resolvedTracks.length} tracks
                         {activePlaylist.description ? ` · ${activePlaylist.description}` : ''}
                       </p>
@@ -1853,20 +2288,24 @@ export const MusicView: React.FC<MusicViewProps> = React.memo(({
                           </button>
                         </>
                       )}
-                      <a
-                        href={`/api/server/export/playlist.m3u?collectionId=${encodeURIComponent(activePlaylist.id)}`}
-                        download={`${activePlaylist.name.replace(/[^\w.-]+/g, '_')}.m3u`}
-                        className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[#1E293B] bg-[#0A0D14] px-3 text-xs font-medium text-[#CBD5E1] hover:text-white"
-                      >
-                        <Download size={13} />
-                        Export .M3U
-                      </a>
+                      {activePlaylist.kind !== 'smart' && (
+                        <a
+                          href={`/api/server/export/playlist.m3u?collectionId=${encodeURIComponent(activePlaylist.id)}`}
+                          download={`${activePlaylist.name.replace(/[^\w.-]+/g, '_')}.m3u`}
+                          className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[#1E293B] bg-[#0A0D14] px-3 text-xs font-medium text-[#CBD5E1] hover:text-white"
+                        >
+                          <Download size={13} />
+                          Export .M3U
+                        </a>
+                      )}
                     </div>
                   </div>
 
                   {activePlaylist.resolvedTracks.length === 0 ? (
                     <p className="py-10 text-center text-xs text-[#94A3B8]">
-                      Add tracks from Albums or Tracks using the + button on any song row.
+                      {activePlaylist.kind === 'smart'
+                        ? 'No tracks currently match this smart playlist rule.'
+                        : 'Add tracks from Albums or Tracks using the + button on any song row.'}
                     </p>
                   ) : (
                     <TrackTable
@@ -1889,7 +2328,7 @@ export const MusicView: React.FC<MusicViewProps> = React.memo(({
                 </div>
               ) : (
                 <div className="flex min-h-[200px] items-center justify-center rounded-xl border border-[#1E293B] bg-[#111622] p-8 text-xs text-[#94A3B8]">
-                  Create or import a playlist to manage your track order.
+                  Create a playlist, smart rule, or pick an auto-mix above.
                 </div>
               )}
             </div>
@@ -1936,6 +2375,51 @@ export const MusicView: React.FC<MusicViewProps> = React.memo(({
               })}
             </div>
           </section>
+
+          {autoMixes.length > 0 && (
+            <section className="space-y-4">
+              <div className="flex items-center justify-between gap-2">
+                <h2 className="font-display text-lg font-bold text-[#F1F5F9]">
+                  Genre, Mood & Decade Mixes
+                </h2>
+                <button
+                  type="button"
+                  onClick={() => setTab('playlists')}
+                  className="text-xs font-medium text-[#06B6D4] hover:underline"
+                >
+                  Open Mixes & Smart Playlists
+                </button>
+              </div>
+              <div className="grid grid-cols-2 gap-4 sm:grid-cols-4">
+                {autoMixes.slice(0, 8).map((mix) => (
+                  <button
+                    key={`sug_mix_${mix.id}`}
+                    type="button"
+                    onClick={() => {
+                      if (mix.tracks.length > 0) onPlayTrack(mix.tracks[0], mix.tracks);
+                    }}
+                    className="group flex items-center gap-3 rounded-xl border border-[#1E293B] bg-[#111622] p-3 text-left transition-colors hover:border-[#06B6D4]/60"
+                  >
+                    <MediaArtwork
+                      src={mix.artworkUrl}
+                      alt={mix.title}
+                      kind="music"
+                      className="h-12 w-12 shrink-0 rounded-lg"
+                      iconSize={18}
+                    />
+                    <div className="min-w-0">
+                      <p className="truncate text-sm font-semibold text-[#F1F5F9] group-hover:text-[#06B6D4]">
+                        {mix.title}
+                      </p>
+                      <p className="font-mono-data truncate text-xs text-[#94A3B8]">
+                        {mix.kind} · {mix.tracks.length} tracks
+                      </p>
+                    </div>
+                  </button>
+                ))}
+              </div>
+            </section>
+          )}
 
           <section className="space-y-4">
             <h2 className="font-display text-lg font-bold text-[#F1F5F9]">Quick Picks For You</h2>
@@ -2106,8 +2590,40 @@ export const MusicView: React.FC<MusicViewProps> = React.memo(({
                       className="inline-flex w-full items-center justify-center gap-2 rounded-lg bg-[#06B6D4] px-4 py-2 text-xs font-semibold text-[#07090F] hover:bg-[#22D3EE]"
                     >
                       <Maximize2 size={14} />
-                      Open Full-Screen Player
+                      Open Full-Screen Player & Visualizer
                     </button>
+                  )}
+                </div>
+              )}
+
+              {activeTrack && (
+                <div className="space-y-2 rounded-xl border border-white/10 bg-black/35 p-3">
+                  <AudioVisualizerCanvas
+                    analyserRef={analyserRef}
+                    isPlaying={isPlaying}
+                    mode="bars"
+                    height={46}
+                  />
+                  {onChangeCrossfadeSec && (
+                    <div className="flex items-center justify-between gap-2 pt-1 text-[11px] text-[#94A3B8]">
+                      <span>Crossfade</span>
+                      <div className="flex items-center gap-1">
+                        {[0, 2, 4, 8].map((sec) => (
+                          <button
+                            key={sec}
+                            type="button"
+                            onClick={() => onChangeCrossfadeSec(sec)}
+                            className={`font-mono-data rounded px-1.5 py-0.5 transition-colors ${
+                              crossfadeSec === sec
+                                ? 'bg-[#06B6D4] font-semibold text-[#07090F]'
+                                : 'bg-white/5 text-[#CBD5E1] hover:bg-white/10'
+                            }`}
+                          >
+                            {sec === 0 ? 'Off' : `${sec}s`}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
                   )}
                 </div>
               )}

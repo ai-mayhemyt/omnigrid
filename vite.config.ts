@@ -97,9 +97,25 @@ export default defineConfig(() => {
       },
     ],
     resolve: {
+      dedupe: ['react', 'react-dom'],
       alias: {
         '@': path.resolve(import.meta.dirname, '.'),
       },
+    },
+    optimizeDeps: {
+      entries: ['index.html', 'src/main.tsx', 'src/App.tsx'],
+      include: [
+        'react',
+        'react-dom',
+        'react-dom/client',
+        'react/jsx-runtime',
+        'react/jsx-dev-runtime',
+        'lucide-react',
+        'hls.js',
+        'jszip',
+        'music-metadata',
+        'qrcode',
+      ],
     },
     server: {
       // HMR is disabled in AI Studio via DISABLE_HMR or Cloud Run (K_SERVICE) env var.

@@ -1,4 +1,5 @@
 import {
+  ActorProfileSummary,
   ArtistProfileSummary,
   CalendarEventItem,
   HistoryImportResult,
@@ -62,19 +63,29 @@ export async function sendRemoteCommand(payload: {
 }
 
 // 2. Watch Party Chat & Reactions
-export async function sendWatchPartyChat(roomId: string, sender: string, text: string): Promise<void> {
+export async function sendWatchPartyChat(
+  roomId: string,
+  sender: string,
+  text: string,
+  id?: string
+): Promise<void> {
   await fetch(`/api/watch-party/${encodeURIComponent(roomId)}/chat`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ sender, text }),
+    body: JSON.stringify({ id, sender, text }),
   });
 }
 
-export async function sendWatchPartyReaction(roomId: string, sender: string, emoji: string): Promise<void> {
+export async function sendWatchPartyReaction(
+  roomId: string,
+  sender: string,
+  emoji: string,
+  id?: string
+): Promise<void> {
   await fetch(`/api/watch-party/${encodeURIComponent(roomId)}/react`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ sender, emoji }),
+    body: JSON.stringify({ id, sender, emoji }),
   });
 }
 
@@ -399,11 +410,18 @@ export async function runRetentionRulesNow(): Promise<{ deletedCount: number; ru
   return (await res.json()) as { deletedCount: number; rules: RetentionRule[]; catalog?: unknown };
 }
 
-// 11. Artist Pages Hub
+// 11. Artist & Actor Pages Hub
 export async function fetchArtistProfile(artistName: string): Promise<ArtistProfileSummary> {
   const res = await fetch(`/api/server/artists/profile?name=${encodeURIComponent(artistName)}`);
   const data = (await res.json()) as { profile?: ArtistProfileSummary; error?: string };
   if (!res.ok || !data.profile) throw new Error(data.error || 'Artist unavailable');
+  return data.profile;
+}
+
+export async function fetchActorProfile(actorName: string): Promise<ActorProfileSummary> {
+  const res = await fetch(`/api/server/actors/profile?name=${encodeURIComponent(actorName)}`);
+  const data = (await res.json()) as { profile?: ActorProfileSummary; error?: string };
+  if (!res.ok || !data.profile) throw new Error(data.error || 'Actor unavailable');
   return data.profile;
 }
 

@@ -631,7 +631,7 @@ export interface AutoWatchConfig {
   lastSummary: string;
 }
 
-// 4. Live TV DVR / Scheduled Recording
+// 4. Live TV DVR / Scheduled Recording & Series Passes
 export interface DvrRecording {
   id: string;
   channelId: string;
@@ -640,11 +640,29 @@ export interface DvrRecording {
   title: string;
   startMs: number;
   endMs: number;
+  padBeforeMin?: number;
+  padAfterMin?: number;
+  seriesPassId?: string;
+  programKey?: string;
   status: 'scheduled' | 'recording' | 'completed' | 'failed' | 'cancelled';
   outputPath?: string;
   fileSizeBytes?: number;
   error?: string;
   createdAt: number;
+}
+
+export interface DvrSeriesPass {
+  id: string;
+  seriesTitle: string;
+  channelId: string; // 'any' or channel id
+  channelName?: string;
+  matchMode: 'all' | 'new-window';
+  padBeforeMin: number;
+  padAfterMin: number;
+  keepMaxEpisodes: number;
+  enabled: boolean;
+  createdAt: number;
+  queuedProgramKeys?: string[];
 }
 
 // 5. Offline PWA Media Caching
@@ -675,6 +693,7 @@ export interface WatchPartyRoom {
   playbackRate: number;
   updatedAt: number;
   participants: WatchPartyParticipant[];
+  transport?: 'websocket' | 'sse';
 }
 
 // 7. Smart Collections & Custom Playlists
@@ -693,6 +712,19 @@ export interface SmartCollectionRule {
   value: string;
 }
 
+export interface MusicSmartRule {
+  genres?: string[];
+  decades?: number[];
+  yearFrom?: number;
+  yearTo?: number;
+  releaseTypes?: MusicReleaseType[];
+  favoritesOnly?: boolean;
+  minDurationSec?: number;
+  maxDurationSec?: number;
+  sortBy: 'recent' | 'title' | 'year' | 'random';
+  limit?: number;
+}
+
 export interface MediaCollection {
   id: string;
   name: string;
@@ -700,6 +732,7 @@ export interface MediaCollection {
   kind: 'manual' | 'smart';
   itemIds: string[];
   rules?: SmartCollectionRule[];
+  musicRules?: MusicSmartRule;
   artworkUrl?: string;
   createdAt: number;
   updatedAt: number;
@@ -1114,6 +1147,31 @@ export interface ArtistProfileSummary {
   appearsOnIds: string[];
   relatedVideoIds: string[];
   similarArtists: Array<{ name: string; artworkUrl?: string; trackCount: number }>;
+}
+
+export interface ActorProfileSummary {
+  actorName: string;
+  bio: string;
+  imageUrl?: string;
+  genres: string[];
+  totalTitles: number;
+  movieCount: number;
+  tvCount: number;
+  movies: Array<{
+    id: string;
+    title: string;
+    year?: string;
+    artworkUrl?: string;
+    kind: 'movie' | 'tv';
+  }>;
+  seriesGroups: Array<{
+    seriesName: string;
+    episodeCount: number;
+    year?: string;
+    artworkUrl?: string;
+    episodeIds: string[];
+  }>;
+  coStars: Array<{ name: string; count: number; artworkUrl?: string }>;
 }
 
 export interface RadioIcyNowPlaying {

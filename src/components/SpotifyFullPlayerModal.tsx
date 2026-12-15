@@ -41,6 +41,7 @@ import {
   fetchMediaChapters,
 } from '../services/bridge-pro';
 import { formatDuration, getParentFolder, parseLrc } from '../utils/format';
+import { AudioVisualizerCanvas, AudioVisualizerMode } from './AudioVisualizerCanvas';
 import { MediaArtwork } from './MediaArtwork';
 
 interface SpotifyFullPlayerModalProps {
@@ -76,6 +77,7 @@ interface SpotifyFullPlayerModalProps {
   onOpenArtist?: (artistName: string) => void;
   onFetchLyrics?: (track: MediaItem) => Promise<void>;
   eqActive?: boolean;
+  crossfadeSec?: number;
   vocalReducer?: boolean;
   onToggleVocalReducer?: () => void;
   biasLighting?: boolean;
@@ -118,6 +120,7 @@ export const SpotifyFullPlayerModal: React.FC<SpotifyFullPlayerModalProps> = ({
   onOpenArtist,
   onFetchLyrics,
   eqActive = false,
+  crossfadeSec = 0,
   vocalReducer = false,
   onToggleVocalReducer,
   biasLighting = true,
@@ -130,9 +133,9 @@ export const SpotifyFullPlayerModal: React.FC<SpotifyFullPlayerModalProps> = ({
   const [queueFilter, setQueueFilter] = useState('');
   const [commuteMode, setCommuteMode] = useState(false);
   const [stageMode, setStageMode] = useState(false);
+  const [visualStageMode, setVisualStageMode] = useState<'artwork' | AudioVisualizerMode>('artwork');
   const [chapters, setChapters] = useState<MediaChapter[]>([]);
   const [bookmarks, setBookmarks] = useState<MediaBookmark[]>([]);
-  const canvasRef = useRef<HTMLCanvasElement | null>(null);
 
   const trackId = session?.item?.id;
   const trackIsLocal = session?.item?.isLocal;
@@ -146,45 +149,6 @@ export const SpotifyFullPlayerModal: React.FC<SpotifyFullPlayerModalProps> = ({
     fetchMediaChapters(trackId).then(setChapters);
     fetchBookmarks(trackId, activeProfileId).then(setBookmarks);
   }, [isOpen, trackId, trackIsLocal, activeProfileId]);
-
-  // Live FFT Frequency Visualizer Canvas Loop
-  useEffect(() => {
-    if (!isOpen) return;
-    let rafId = 0;
-    const draw = () => {
-      const canvas = canvasRef.current;
-      if (canvas) {
-        const ctx = canvas.getContext('2d');
-        if (ctx) {
-          const w = canvas.width;
-          const h = canvas.height;
-          ctx.clearRect(0, 0, w, h);
-          const analyser = analyserRef?.current;
-          const barCount = 32;
-          const barW = (w - (barCount - 1) * 3) / barCount;
-          if (analyser && isPlaying) {
-            const bins = new Uint8Array(analyser.frequencyBinCount);
-            analyser.getByteFrequencyData(bins);
-            for (let i = 0; i < barCount; i++) {
-              const v = bins[i % bins.length] / 255;
-              const barH = Math.max(3, v * h);
-              ctx.fillStyle = session?.mode === 'audiobook' ? '#8B5CF6' : '#06B6D4';
-              ctx.fillRect(i * (barW + 3), h - barH, barW, barH);
-            }
-          } else {
-            for (let i = 0; i < barCount; i++) {
-              const barH = isPlaying ? 4 + ((i * 7 + Math.floor(currentTime * 4)) % 14) : 3;
-              ctx.fillStyle = 'rgba(148, 163, 184, 0.35)';
-              ctx.fillRect(i * (barW + 3), h - barH, barW, barH);
-            }
-          }
-        }
-      }
-      rafId = requestAnimationFrame(draw);
-    };
-    rafId = requestAnimationFrame(draw);
-    return () => cancelAnimationFrame(rafId);
-  }, [isOpen, isPlaying, analyserRef, session?.mode, currentTime]);
 
   const parsedLyrics = useMemo<LrcLine[]>(() => {
     if (!lyricsText) return [];
@@ -401,26 +365,94 @@ export const SpotifyFullPlayerModal: React.FC<SpotifyFullPlayerModalProps> = ({
 
       {/* Main Split Stage */}
       <div className="relative z-10 mx-auto grid min-h-0 w-full max-w-7xl flex-1 grid-cols-1 gap-8 overflow-y-auto px-6 py-6 lg:grid-cols-12 lg:items-center lg:px-10">
-        {/* Left/Center: Cover Art & Spotify Transport Controls */}
-        <div className="flex flex-col items-center justify-center space-y-6 lg:col-span-7">
-          <button
-            type="button"
-            onClick={() => onGoToAlbum(track)}
-            title="View Album Page"
-            className={`group relative w-full max-w-[340px] sm:max-w-[380px] text-left rounded-2xl ${
-              biasLighting && isPlaying ? 'shadow-[0_0_70px_rgba(6,182,212,0.35)]' : ''
-            }`}
-          >
-            <MediaArtwork
-              src={track.artworkUrl}
-              fallbackSrc={fallbackArtworkUrl}
-              alt={track.title}
-              kind={isAudiobook ? 'audiobook' : 'music'}
-              aspectClass="aspect-square"
-              className="w-full rounded-2xl border border-white/15 shadow-2xl transition-transform duration-300 group-hover:scale-[1.02]"
-              iconSize={64}
-            />
-          </button>
+        {/* Left/Center: Cover Art / Live Visualizer Stage & Transport Controls */}
+        <div className="flex flex-col items-center justify-center space-y-5 lg:col-span-7">
+          {visualStageMode === 'artwork' ? (
+            <button
+              type="button"
+              onClick={() => onGoToAlbum(track)}
+              title="View Album Page"
+              className={`group relative w-full max-w-[340px] sm:max-w-[380px] text-left rounded-2xl ${
+                biasLighting && isPlaying ? 'shadow-[0_0_70px_rgba(6,182,212,0.35)]' : ''
+              }`}
+            >
+              <MediaArtwork
+                src={track.artworkUrl}
+                fallbackSrc={fallbackArtworkUrl}
+                alt={track.title}
+                kind={isAudiobook ? 'audiobook' : 'music'}
+                aspectClass="aspect-square"
+                className="w-full rounded-2xl border border-white/15 shadow-2xl transition-transform duration-300 group-hover:scale-[1.02]"
+                iconSize={64}
+              />
+            </button>
+          ) : (
+            <div className="relative flex aspect-square w-full max-w-[340px] sm:max-w-[380px] flex-col items-center justify-center overflow-hidden rounded-2xl border border-white/15 bg-[#090E18]/90 p-5 shadow-2xl">
+              {(track.artworkUrl || fallbackArtworkUrl) && (
+                <img
+                  src={track.artworkUrl || fallbackArtworkUrl}
+                  alt=""
+                  aria-hidden="true"
+                  referrerPolicy="no-referrer"
+                  className="pointer-events-none absolute inset-0 h-full w-full object-cover opacity-15 blur-xl"
+                />
+              )}
+              <div className="relative z-10 w-full">
+                <AudioVisualizerCanvas
+                  analyserRef={analyserRef}
+                  isPlaying={isPlaying}
+                  mode={visualStageMode}
+                  height={280}
+                  accentColor={accentColor}
+                  secondaryColor={isAudiobook ? '#38BDF8' : '#3B82F6'}
+                />
+              </div>
+              <p className="relative z-10 mt-2 font-mono-data text-[11px] text-[#94A3B8]">
+                {visualStageMode === 'bars'
+                  ? 'Live Frequency Spectrum'
+                  : visualStageMode === 'wave'
+                  ? 'Live Waveform Oscilloscope'
+                  : 'Live Radial Visualizer'}
+              </p>
+            </div>
+          )}
+
+          {/* Stage Mode & Crossfade Bar */}
+          <div className="flex flex-wrap items-center justify-center gap-2">
+            <div className="flex items-center gap-1 rounded-lg border border-white/15 bg-black/40 p-1 backdrop-blur-md">
+              {(
+                [
+                  { id: 'artwork', label: 'Artwork' },
+                  { id: 'bars', label: 'Spectrum' },
+                  { id: 'wave', label: 'Waveform' },
+                  { id: 'radial', label: 'Radial' },
+                ] as const
+              ).map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => setVisualStageMode(opt.id)}
+                  className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                    visualStageMode === opt.id
+                      ? 'bg-white text-[#07090F]'
+                      : 'text-[#CBD5E1] hover:text-white'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+
+            {onOpenAudioControls && !isAudiobook && (
+              <button
+                type="button"
+                onClick={onOpenAudioControls}
+                className="rounded-lg border border-white/15 bg-black/40 px-2.5 py-1.5 font-mono-data text-[11px] text-[#CBD5E1] hover:border-[#06B6D4] hover:text-white whitespace-nowrap shrink-0"
+              >
+                {crossfadeSec > 0 ? `Crossfade ${crossfadeSec}s` : 'Crossfade Off'}
+              </button>
+            )}
+          </div>
 
           <div className="w-full max-w-[460px] space-y-5">
             {/* Track Info & Album Jump */}
@@ -519,13 +551,19 @@ export const SpotifyFullPlayerModal: React.FC<SpotifyFullPlayerModalProps> = ({
               </div>
             </div>
 
-            {/* Live Frequency Spectrum Visualizer */}
-            <canvas
-              ref={canvasRef}
-              width={460}
-              height={32}
-              className="h-8 w-full rounded-lg bg-black/25 px-1"
-            />
+            {/* Compact Live Frequency Spectrum Strip (shown when Artwork stage is active) */}
+            {visualStageMode === 'artwork' && (
+              <div className="rounded-lg bg-black/25 px-2 py-1">
+                <AudioVisualizerCanvas
+                  analyserRef={analyserRef}
+                  isPlaying={isPlaying}
+                  mode="bars"
+                  height={32}
+                  accentColor={accentColor}
+                  secondaryColor={isAudiobook ? '#38BDF8' : '#3B82F6'}
+                />
+              </div>
+            )}
 
             {/* Scrubber */}
             <div className="space-y-1.5">

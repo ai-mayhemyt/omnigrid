@@ -123,6 +123,7 @@ interface VideoTheaterModalProps {
   activeProfileId?: string;
   biasLighting?: boolean;
   watchPartyRoom?: WatchPartyRoom | null;
+  watchPartyTransport?: 'websocket' | 'sse';
   watchPartyChat?: WatchPartyChatMessage[];
   watchPartyReactions?: WatchPartyReaction[];
   watchPartyError?: string | null;
@@ -130,6 +131,7 @@ interface VideoTheaterModalProps {
   onStartWatchParty?: (item: MediaItem, posSec: number, paused: boolean) => Promise<WatchPartyRoom | null>;
   onJoinWatchParty?: (code: string) => Promise<WatchPartyRoom | null>;
   onLeaveWatchParty?: () => void;
+  onResyncWatchParty?: () => Promise<void>;
   onSyncWatchParty?: (patch: { positionSec?: number; paused?: boolean; playbackRate?: number; mediaId?: string; mediaTitle?: string }) => void;
   onSendWatchPartyChat?: (text: string) => Promise<void>;
   onSendWatchPartyReaction?: (emoji: string) => Promise<void>;
@@ -196,6 +198,7 @@ export const VideoTheaterModal: React.FC<VideoTheaterModalProps> = ({
   activeProfileId = 'default',
   biasLighting = false,
   watchPartyRoom,
+  watchPartyTransport = 'websocket',
   watchPartyChat = [],
   watchPartyReactions = [],
   watchPartyError,
@@ -203,6 +206,7 @@ export const VideoTheaterModal: React.FC<VideoTheaterModalProps> = ({
   onStartWatchParty,
   onJoinWatchParty,
   onLeaveWatchParty,
+  onResyncWatchParty,
   onSyncWatchParty,
   onSendWatchPartyChat,
   onSendWatchPartyReaction,
@@ -664,6 +668,12 @@ export const VideoTheaterModal: React.FC<VideoTheaterModalProps> = ({
     const timer = window.setTimeout(() => setUpNextCountdown((c) => (c !== null ? c - 1 : null)), 1000);
     return () => window.clearTimeout(timer);
   }, [upNextCountdown, nextEpisode, onSelectVideo]);
+
+  useEffect(() => {
+    if (watchPartyRoom) {
+      setShowPartyPanel(true);
+    }
+  }, [watchPartyRoom?.roomId]);
 
   // Apply remote Watch Party play/pause/seek events
   useEffect(() => {
@@ -2035,11 +2045,21 @@ export const VideoTheaterModal: React.FC<VideoTheaterModalProps> = ({
           {watchPartyRoom ? (
             <>
               <div className="flex flex-wrap items-center gap-3 text-xs">
-                <span className="font-mono-data rounded-lg border border-emerald-500/40 bg-emerald-950/30 px-2.5 py-1 font-bold text-emerald-300">
-                  Room Code: {watchPartyRoom.roomId}
+                <span className="inline-flex items-center gap-1.5 font-mono-data rounded-lg border border-emerald-500/40 bg-emerald-950/30 px-2.5 py-1 font-bold text-emerald-300 tabular-nums">
+                  <span
+                    className={`h-2 w-2 rounded-full ${
+                      watchPartyError ? 'bg-amber-400' : 'bg-emerald-400'
+                    }`}
+                  />
+                  Room {watchPartyRoom.roomId} · {watchPartyTransport === 'websocket' ? 'Live WS' : 'Live SSE'}
                 </span>
                 <span className="text-[#CBD5E1]">
-                  Synced with {watchPartyRoom.participants.map((p) => p.name).join(', ') || watchPartyRoom.hostName}
+                  Host: {watchPartyRoom.hostName}
+                  {watchPartyRoom.participants.length > 0
+                    ? ` · ${watchPartyRoom.participants.length} watching (${watchPartyRoom.participants
+                        .map((p) => p.name)
+                        .join(', ')})`
+                    : ''}
                 </span>
                 {onSendWatchPartyReaction && (
                   <div className="flex items-center gap-1">
@@ -2058,10 +2078,21 @@ export const VideoTheaterModal: React.FC<VideoTheaterModalProps> = ({
                 {watchPartyError && <span className="text-amber-300">{watchPartyError}</span>}
               </div>
               <div className="flex items-center gap-2">
+                {onResyncWatchParty && (
+                  <button
+                    type="button"
+                    onClick={() => void onResyncWatchParty()}
+                    title="Snap playback to room timestamp"
+                    className="inline-flex items-center gap-1 rounded-lg border border-[#1E293B] bg-[#111622] px-2.5 py-1 text-xs font-medium text-[#CBD5E1] hover:border-[#38BDF8] hover:text-white whitespace-nowrap shrink-0"
+                  >
+                    <RefreshCw size={12} />
+                    Resync
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => setShowPartyChat((v) => !v)}
-                  className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1 text-xs font-medium ${
+                  className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1 text-xs font-medium whitespace-nowrap shrink-0 ${
                     showPartyChat
                       ? 'border-[#38BDF8] bg-[#38BDF8]/15 text-[#38BDF8]'
                       : 'border-[#1E293B] bg-[#111622] text-[#CBD5E1]'
@@ -2073,7 +2104,7 @@ export const VideoTheaterModal: React.FC<VideoTheaterModalProps> = ({
                 <button
                   type="button"
                   onClick={onLeaveWatchParty}
-                  className="rounded-lg border border-red-500/30 bg-red-950/30 px-3 py-1 text-xs text-red-200 hover:bg-red-950/50"
+                  className="rounded-lg border border-red-500/30 bg-red-950/30 px-3 py-1 text-xs text-red-200 hover:bg-red-950/50 whitespace-nowrap shrink-0"
                 >
                   Leave Watch Party
                 </button>

@@ -8797,7 +8797,7 @@ async function startServer() {
     }
   });
 
-  registerOmniGridFeatureRoutes({
+  const featureRoutes = registerOmniGridFeatureRoutes({
     app,
     DATA_DIR,
     writeJsonAtomic,
@@ -8837,6 +8837,7 @@ async function startServer() {
   });
 
   const httpServer = http.createServer(app);
+  featureRoutes.attachWatchPartyWebSocket(httpServer);
 
   if (!IS_PROD) {
     const { createServer: createViteServer } = await import('vite');
