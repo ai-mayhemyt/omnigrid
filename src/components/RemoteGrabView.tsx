@@ -9,6 +9,7 @@ import {
   Plus,
   RefreshCw,
   RotateCcw,
+  Search,
   Send,
   Settings,
   Sparkles,
@@ -95,6 +96,9 @@ export const RemoteGrabView: React.FC<RemoteGrabViewProps> = ({
 
   const [serverStatus, setServerStatus] = useState<ServerGrabStatusResponse | null>(null);
   const [bridgeHistory, setBridgeHistory] = useState<BridgeHistoryItem[]>([]);
+  const [jobFilter, setJobFilter] = useState<'all' | 'active' | 'completed' | 'failed'>('all');
+  const [jobSearch, setJobSearch] = useState('');
+  const [bulkJobBusy, setBulkJobBusy] = useState(false);
   const completedJobIdsRef = useRef<Set<string>>(new Set());
 
   // Scheduled Channel / Playlist Auto-Sync
@@ -167,6 +171,49 @@ export const RemoteGrabView: React.FC<RemoteGrabViewProps> = ({
     () => parsedUrls.filter((u) => isShortOrSocialVideoUrl(u)),
     [parsedUrls]
   );
+
+  const jobCounts = useMemo(() => {
+    const jobs = serverStatus?.jobs || [];
+    let active = 0;
+    let completed = 0;
+    let failed = 0;
+    for (const j of jobs) {
+      if (j.status === 'queued' || j.status === 'downloading' || j.status === 'processing') {
+        active += 1;
+      } else if (j.status === 'completed') {
+        completed += 1;
+      } else if (j.status === 'failed' || j.status === 'cancelled') {
+        failed += 1;
+      }
+    }
+    return { all: jobs.length, active, completed, failed };
+  }, [serverStatus?.jobs]);
+
+  const filteredServerJobs = useMemo(() => {
+    const jobs = serverStatus?.jobs || [];
+    const q = jobSearch.trim().toLowerCase();
+    return jobs.filter((job) => {
+      if (
+        jobFilter === 'active' &&
+        job.status !== 'queued' &&
+        job.status !== 'downloading' &&
+        job.status !== 'processing'
+      ) {
+        return false;
+      }
+      if (jobFilter === 'completed' && job.status !== 'completed') return false;
+      if (jobFilter === 'failed' && job.status !== 'failed' && job.status !== 'cancelled') {
+        return false;
+      }
+      if (!q) return true;
+      return (
+        (job.filename || '').toLowerCase().includes(q) ||
+        job.title.toLowerCase().includes(q) ||
+        job.url.toLowerCase().includes(q) ||
+        job.targetLibrary.toLowerCase().includes(q)
+      );
+    });
+  }, [serverStatus?.jobs, jobFilter, jobSearch]);
 
   const sendBatch = async (
     urls: string[],
@@ -576,8 +623,8 @@ export const RemoteGrabView: React.FC<RemoteGrabViewProps> = ({
       </form>
 
       {/* Live Server Grab Queue */}
-      <div className="space-y-3 rounded-xl border border-[#1E293B] bg-[#111622] p-6">
-        <div className="flex items-center justify-between gap-3">
+      <div className="space-y-4 rounded-xl border border-[#1E293B] bg-[#111622] p-6">
+        <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2">
             <DownloadCloud size={18} className="text-[#38BDF8]" />
             <div>
@@ -589,18 +636,127 @@ export const RemoteGrabView: React.FC<RemoteGrabViewProps> = ({
               </p>
             </div>
           </div>
-          <span className="font-mono-data tabular-nums text-xs text-[#94A3B8]">
-            {(serverStatus?.jobs || []).length} jobs
-          </span>
+
+          <div className="flex flex-wrap items-center gap-2">
+            {jobCounts.failed > 0 && (
+              <button
+                type="button"
+                disabled={bulkJobBusy}
+                onClick={async () => {
+                  const failedJobs = (serverStatus?.jobs || []).filter((j) => j.status === 'failed');
+                  if (failedJobs.length === 0) return;
+                  setBulkJobBusy(true);
+                  try {
+                    for (const fj of failedJobs) {
+                      await sendBatch([fj.url], fj.targetLibrary, 'server');
+                    }
+                  } finally {
+                    setBulkJobBusy(false);
+                  }
+                }}
+                className="inline-flex h-8 items-center gap-1 rounded-lg border border-[#38BDF8]/40 bg-[#0A0D14] px-2.5 text-xs font-medium text-[#38BDF8] hover:border-[#38BDF8] disabled:opacity-50 whitespace-nowrap shrink-0"
+              >
+                <RotateCcw size={12} />
+                Retry Failed ({jobCounts.failed})
+              </button>
+            )}
+            {(jobCounts.completed > 0 || jobCounts.failed > 0) && (
+              <button
+                type="button"
+                disabled={bulkJobBusy}
+                onClick={async () => {
+                  const finished = (serverStatus?.jobs || []).filter(
+                    (j) =>
+                      j.status === 'completed' ||
+                      j.status === 'cancelled' ||
+                      j.status === 'failed'
+                  );
+                  if (finished.length === 0) return;
+                  setBulkJobBusy(true);
+                  try {
+                    for (const job of finished) {
+                      await deleteServerGrabJob(job.id);
+                    }
+                    await loadServerQueue();
+                  } finally {
+                    setBulkJobBusy(false);
+                  }
+                }}
+                className="inline-flex h-8 items-center gap-1 rounded-lg border border-[#1E293B] bg-[#0A0D14] px-2.5 text-xs font-medium text-[#94A3B8] hover:text-white disabled:opacity-50 whitespace-nowrap shrink-0"
+              >
+                <Trash2 size={12} />
+                Clear Finished
+              </button>
+            )}
+            <span className="font-mono-data tabular-nums text-xs text-[#94A3B8]">
+              {jobCounts.all} jobs
+            </span>
+          </div>
         </div>
+
+        {(serverStatus?.jobs.length || 0) > 0 && (
+          <div className="flex flex-col gap-2.5 sm:flex-row sm:items-center sm:justify-between">
+            <div className="flex flex-wrap items-center gap-1 rounded-lg border border-[#1E293B] bg-[#0A0D14] p-1 self-start">
+              {(
+                [
+                  { id: 'all', label: `All (${jobCounts.all})` },
+                  { id: 'active', label: `Active (${jobCounts.active})` },
+                  { id: 'completed', label: `Done (${jobCounts.completed})` },
+                  { id: 'failed', label: `Failed (${jobCounts.failed})` },
+                ] as const
+              ).map((t) => (
+                <button
+                  key={t.id}
+                  type="button"
+                  onClick={() => setJobFilter(t.id)}
+                  className={`rounded-md px-2.5 py-1 font-mono-data tabular-nums text-[11px] font-medium transition-colors whitespace-nowrap shrink-0 ${
+                    jobFilter === t.id
+                      ? 'bg-[#2563EB] text-white'
+                      : 'text-[#94A3B8] hover:text-[#F1F5F9]'
+                  }`}
+                >
+                  {t.label}
+                </button>
+              ))}
+            </div>
+
+            <div className="relative min-w-[200px] sm:w-64">
+              <Search
+                size={13}
+                className="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 text-[#94A3B8]"
+              />
+              <input
+                type="text"
+                value={jobSearch}
+                onChange={(e) => setJobSearch(e.target.value)}
+                placeholder="Filter queue by title or URL..."
+                className="h-8 w-full rounded-lg border border-[#1E293B] bg-[#0A0D14] pr-7 pl-8 text-xs text-[#F1F5F9] placeholder:text-[#94A3B8]/60"
+              />
+              {jobSearch && (
+                <button
+                  type="button"
+                  onClick={() => setJobSearch('')}
+                  aria-label="Clear job search"
+                  className="absolute top-1/2 right-2 -translate-y-1/2 text-[#94A3B8] hover:text-white"
+                >
+                  <X size={12} />
+                </button>
+              )}
+            </div>
+          </div>
+        )}
 
         {!serverStatus || serverStatus.jobs.length === 0 ? (
           <p className="rounded-lg border border-[#1E293B] bg-[#0A0D14] px-4 py-6 text-center text-xs text-[#94A3B8]">
             No server grab jobs yet. Paste any direct media link or channel URL above to begin.
           </p>
+        ) : filteredServerJobs.length === 0 ? (
+          <p className="rounded-lg border border-[#1E293B] bg-[#0A0D14] px-4 py-6 text-center text-xs text-[#94A3B8]">
+            No grab jobs match the selected filter.
+          </p>
         ) : (
           <div className="space-y-2.5">
-            {serverStatus.jobs.map((job) => {
+            {filteredServerJobs.map((job) => {
               const isRunning =
                 job.status === 'queued' ||
                 job.status === 'downloading' ||

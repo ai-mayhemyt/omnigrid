@@ -3,6 +3,7 @@ import Hls from 'hls.js';
 import {
   AlertCircle,
   Bookmark,
+  Camera,
   Captions,
   Cast,
   Check,
@@ -255,8 +256,10 @@ export const VideoTheaterModal: React.FC<VideoTheaterModalProps> = ({
   // Theater Sleep Timer & Keyboard Shortcuts Modal
   const [sleepTimerMode, setSleepTimerMode] = useState<'off' | '15' | '30' | '45' | '60' | 'end'>('off');
   const [sleepRemainingSec, setSleepRemainingSec] = useState<number | null>(null);
+  const [autoSkipCredits, setAutoSkipCredits] = useState(false);
   const [showShortcutsHelp, setShowShortcutsHelp] = useState(false);
   const [hotkeyToast, setHotkeyToast] = useState<string | null>(null);
+  const autoCreditsTriggeredForIdRef = useRef<string | null>(null);
 
   // Mega-Suite: Bias Lighting, Clip/GIF/PNG Exporter & Watch Party Chat
   const [localBiasGlow, setLocalBiasGlow] = useState(biasLighting);
@@ -975,6 +978,21 @@ export const VideoTheaterModal: React.FC<VideoTheaterModalProps> = ({
         : 0;
     if (totalDur <= 0) return;
 
+    // Auto-skip credits straight into next episode if enabled
+    if (
+      autoSkipCredits &&
+      nextEpisode &&
+      !upNextCancelled &&
+      probeInfo?.creditsChapter &&
+      absPos >= probeInfo.creditsChapter.startSec &&
+      autoCreditsTriggeredForIdRef.current !== activeVideo.id
+    ) {
+      autoCreditsTriggeredForIdRef.current = activeVideo.id;
+      setHotkeyToast(`Auto-Next: ${getCleanMediaTitle(nextEpisode)}`);
+      onSelectVideo(nextEpisode);
+      return;
+    }
+
     // Trigger 10s Up Next countdown near end of TV episode
     if (
       nextEpisode &&
@@ -1526,6 +1544,65 @@ export const VideoTheaterModal: React.FC<VideoTheaterModalProps> = ({
               <Minimize2 size={15} />
             </button>
           )}
+
+          {isTv && nextEpisode && (
+            <button
+              type="button"
+              onClick={() => {
+                setAutoSkipCredits((v) => {
+                  const next = !v;
+                  setHotkeyToast(next ? 'Auto-Skip Credits On' : 'Auto-Skip Credits Off');
+                  return next;
+                });
+              }}
+              title="Automatically jump to next episode when end credits begin"
+              className={`inline-flex h-8 items-center gap-1 rounded-lg border px-2.5 text-xs font-medium whitespace-nowrap shrink-0 ${
+                autoSkipCredits
+                  ? 'border-emerald-500/60 bg-emerald-500/20 text-emerald-200'
+                  : 'border-[#1E293B] bg-[#111622] text-[#94A3B8] hover:text-[#F1F5F9]'
+              }`}
+            >
+              <FastForward size={13} />
+              <span className="hidden md:inline">Auto-Next</span>
+            </button>
+          )}
+
+          <button
+            type="button"
+            onClick={() => {
+              const video = videoRef.current;
+              if (!video || video.videoWidth === 0 || video.videoHeight === 0) {
+                setHotkeyToast('Frame not ready');
+                return;
+              }
+              try {
+                const canvas = document.createElement('canvas');
+                canvas.width = video.videoWidth;
+                canvas.height = video.videoHeight;
+                const ctx = canvas.getContext('2d');
+                if (!ctx) throw new Error('Canvas unavailable');
+                ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+                const dataUrl = canvas.toDataURL('image/png');
+                const a = document.createElement('a');
+                const base = getCleanMediaTitle(activeVideo)
+                  .replace(/[^\w.-]+/g, '_')
+                  .slice(0, 48);
+                a.href = dataUrl;
+                a.download = `${base}_${Math.floor(currentTimeSec)}s.png`;
+                document.body.appendChild(a);
+                a.click();
+                a.remove();
+                setHotkeyToast('Saved Frame PNG');
+              } catch {
+                setHotkeyToast('Use Clip/GIF → PNG for cross-origin streams');
+              }
+            }}
+            aria-label="Capture Video Frame PNG"
+            title="Capture Instant Frame PNG"
+            className="flex h-8 w-8 items-center justify-center rounded-lg border border-[#1E293B] bg-[#111622] text-[#94A3B8] hover:text-[#F1F5F9]"
+          >
+            <Camera size={15} />
+          </button>
 
           <button
             type="button"

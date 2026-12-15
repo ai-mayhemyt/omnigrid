@@ -15,6 +15,7 @@ import {
   Play,
   Radio,
   Server,
+  Shuffle,
   Smartphone,
   Sparkles,
   Tv,
@@ -336,6 +337,36 @@ export const HomeHub: React.FC<HomeHubProps> = React.memo(({
     openMediaItem(item);
   };
 
+  const surprisePool = useMemo(() => {
+    const completedIds = new Set(progressList.filter((p) => p.completed).map((p) => p.itemId));
+    const candidates: Array<{ item: MediaItem; albumGroup?: AlbumGroup }> = [
+      ...movies.map((item) => ({ item })),
+      ...tvSeriesGroups
+        .map((s) => s.episodes[0])
+        .filter((ep): ep is MediaItem => Boolean(ep))
+        .map((item) => ({ item })),
+      ...musicAlbums
+        .filter((a) => a.tracks.length > 0)
+        .map((albumGroup) => ({ item: albumGroup.tracks[0], albumGroup })),
+      ...comics.map((item) => ({ item })),
+      ...ebooks.map((item) => ({ item })),
+      ...audiobookItems.map((item) => ({ item })),
+      ...youtubeVideos.slice(0, 30).map((item) => ({ item })),
+    ];
+    const uncompleted = candidates.filter((c) => !completedIds.has(c.item.id));
+    return uncompleted.length > 0 ? uncompleted : candidates;
+  }, [movies, tvSeriesGroups, musicAlbums, comics, ebooks, audiobookItems, youtubeVideos, progressList]);
+
+  const handleSurpriseMe = () => {
+    if (surprisePool.length === 0) return;
+    const pick = surprisePool[Math.floor(Math.random() * surprisePool.length)];
+    if (pick.albumGroup && onOpenMusicAlbum) {
+      onOpenMusicAlbum(pick.albumGroup.album, pick.albumGroup.artist);
+      return;
+    }
+    openMediaItem(pick.item);
+  };
+
   const heroImage =
     currentSpotlight?.item.backdropUrl ||
     currentSpotlight?.item.artworkUrl ||
@@ -641,6 +672,17 @@ export const HomeHub: React.FC<HomeHubProps> = React.memo(({
                 >
                   <Server size={16} />
                   Set Server Folders & Bridge
+                </button>
+              )}
+
+              {surprisePool.length > 0 && (
+                <button
+                  type="button"
+                  onClick={handleSurpriseMe}
+                  className="inline-flex items-center gap-2 rounded-lg border border-white/15 bg-black/50 px-4 py-2.5 text-sm font-medium text-[#38BDF8] backdrop-blur-md transition-colors hover:border-[#38BDF8]/60 hover:bg-white/10 whitespace-nowrap shrink-0"
+                >
+                  <Shuffle size={15} />
+                  Surprise Me
                 </button>
               )}
 

@@ -14,6 +14,7 @@ import {
   HardDriveDownload,
   Headphones,
   Image as ImageIcon,
+  LayoutGrid,
   List,
   Minus,
   Pause,
@@ -145,6 +146,9 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
   const [cbzWebtoonMode, setCbzWebtoonMode] = useState(false);
   const [cbzAutoTrim, setCbzAutoTrim] = useState(false);
   const [cbzAutoFlipSec, setCbzAutoFlipSec] = useState<0 | 5 | 10>(0);
+  const [cbzZoomPct, setCbzZoomPct] = useState(100);
+  const [showCbzPageGrid, setShowCbzPageGrid] = useState(false);
+  const [cbzPageJumpInput, setCbzPageJumpInput] = useState('');
   const [showAniListDrawer, setShowAniListDrawer] = useState(false);
   const [anilistQuery, setAnilistQuery] = useState('');
   const [anilistMatches, setAnilistMatches] = useState<AniListMediaMatch[]>([]);
@@ -198,6 +202,9 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
       setCbzLoading(true);
       setCbzError(null);
       setCbzPages([]);
+      setCbzZoomPct(100);
+      setShowCbzPageGrid(false);
+      setCbzPageJumpInput('');
       const saved = readingProgressMap[item.id];
       setCbzPageIdx(saved?.pageIndex || 0);
       try {
@@ -1417,6 +1424,48 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                 Fit: {cbzFitMode === 'height' ? 'Height' : 'Width'}
               </button>
 
+              <div className="flex items-center gap-1 rounded-lg border border-[#1E293B] bg-[#111622] px-1.5 py-1">
+                <button
+                  type="button"
+                  onClick={() => setCbzZoomPct((z) => Math.max(50, z - 25))}
+                  aria-label="Zoom out comic page"
+                  className="p-0.5 text-[#94A3B8] hover:text-white"
+                >
+                  <Minus size={13} />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setCbzZoomPct(100)}
+                  title="Reset Zoom to 100%"
+                  className="font-mono-data tabular-nums px-1 text-xs text-[#F1F5F9] hover:text-[#8B5CF6]"
+                >
+                  {cbzZoomPct}%
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setCbzZoomPct((z) => Math.min(200, z + 25))}
+                  aria-label="Zoom in comic page"
+                  className="p-0.5 text-[#94A3B8] hover:text-white"
+                >
+                  <Plus size={13} />
+                </button>
+              </div>
+
+              {cbzPages.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setShowCbzPageGrid((v) => !v)}
+                  className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs font-medium whitespace-nowrap shrink-0 ${
+                    showCbzPageGrid
+                      ? 'border-[#8B5CF6] bg-[#8B5CF6]/20 text-white'
+                      : 'border-[#1E293B] bg-[#111622] text-[#CBD5E1]'
+                  }`}
+                >
+                  <LayoutGrid size={13} />
+                  Pages
+                </button>
+              )}
+
               {!cbzWebtoonMode && (
                 <button
                   type="button"
@@ -1457,6 +1506,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                 onClick={() => {
                   setActiveCbz(null);
                   setShowAniListDrawer(false);
+                  setShowCbzPageGrid(false);
                 }}
                 aria-label="Close Comic Viewer"
                 className="flex h-8 w-8 items-center justify-center rounded-lg border border-[#1E293B] bg-[#111622] text-[#94A3B8] hover:text-white"
@@ -1467,9 +1517,62 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
           </div>
 
           <div className="relative flex min-h-0 flex-1 overflow-hidden">
+            {showCbzPageGrid && cbzPages.length > 0 && (
+              <aside className="w-64 shrink-0 overflow-y-auto border-r border-[#1E293B] bg-[#0A0D14] p-3 space-y-2.5">
+                <div className="flex items-center justify-between">
+                  <span className="font-display text-xs font-semibold tracking-wide text-[#94A3B8] uppercase">
+                    All Pages ({cbzPages.length})
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setShowCbzPageGrid(false)}
+                    aria-label="Close Page Thumbnails"
+                    className="text-[#94A3B8] hover:text-white"
+                  >
+                    <X size={13} />
+                  </button>
+                </div>
+                <div className="grid grid-cols-2 gap-2">
+                  {cbzPages.map((pg, idx) => {
+                    const thumbSrc = pg.objectUrl || buildCbzPageImageUrl(bridgeSettings, activeCbz, idx);
+                    const isActivePg = idx === cbzPageIdx || (nextCbzSrc && idx === cbzPageIdx + 1);
+                    return (
+                      <button
+                        key={`pg_thumb_${idx}`}
+                        type="button"
+                        onClick={() => {
+                          setCbzPageIdx(idx);
+                        }}
+                        className={`group overflow-hidden rounded-lg border p-1 text-left transition-colors ${
+                          isActivePg
+                            ? 'border-[#8B5CF6] bg-[#8B5CF6]/20'
+                            : 'border-[#1E293B] bg-[#111622] hover:border-[#334155]'
+                        }`}
+                      >
+                        <img
+                          src={thumbSrc}
+                          alt={`Page ${idx + 1}`}
+                          referrerPolicy="no-referrer"
+                          loading="lazy"
+                          className="aspect-[3/4] w-full rounded object-cover"
+                        />
+                        <p className="font-mono-data tabular-nums mt-1 text-center text-[10px] text-[#CBD5E1]">
+                          {idx + 1}
+                        </p>
+                      </button>
+                    );
+                  })}
+                </div>
+              </aside>
+            )}
+
             <div
               className={`relative flex min-h-0 flex-1 overflow-auto bg-[#05070B] p-4 ${
-                cbzWebtoonMode ? 'flex-col items-center justify-start' : 'items-center justify-center'
+                cbzWebtoonMode
+                  ? 'flex-col items-center justify-start'
+                  : cbzZoomPct > 100
+                  ? 'items-start justify-center'
+                  : 'items-center justify-center'
               }`}
             >
               {cbzLoading ? (
@@ -1479,7 +1582,10 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                   {cbzError}
                 </div>
               ) : cbzWebtoonMode && cbzPages.length > 0 ? (
-                <div className="mx-auto flex w-full max-w-3xl flex-col items-center gap-1">
+                <div
+                  className="mx-auto flex w-full flex-col items-center gap-1"
+                  style={{ maxWidth: `${Math.round(768 * (cbzZoomPct / 100))}px` }}
+                >
                   {cbzPages.map((pg, idx) => {
                     const src = pg.objectUrl || buildCbzPageImageUrl(bridgeSettings, activeCbz, idx);
                     return (
@@ -1507,12 +1613,30 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                       src={currentCbzSrc}
                       alt={`Page ${cbzPageIdx + 1}`}
                       referrerPolicy="no-referrer"
+                      style={
+                        cbzZoomPct !== 100
+                          ? cbzFitMode === 'height'
+                            ? {
+                                height: `${Math.round(86 * (cbzZoomPct / 100))}vh`,
+                                maxHeight: 'none',
+                                maxWidth: 'none',
+                                width: 'auto',
+                              }
+                            : {
+                                width: `${Math.round(896 * (cbzZoomPct / 100))}px`,
+                                maxWidth: 'none',
+                                height: 'auto',
+                              }
+                          : undefined
+                      }
                       className={`${
-                        cbzFitMode === 'height'
-                          ? nextCbzSrc
-                            ? 'max-h-[84vh] max-w-[48vw] w-auto rounded shadow-2xl'
-                            : 'max-h-[86vh] w-auto rounded shadow-2xl'
-                          : 'h-auto w-full max-w-4xl rounded shadow-2xl'
+                        cbzZoomPct === 100
+                          ? cbzFitMode === 'height'
+                            ? nextCbzSrc
+                              ? 'max-h-[84vh] max-w-[48vw] w-auto rounded shadow-2xl'
+                              : 'max-h-[86vh] w-auto rounded shadow-2xl'
+                            : 'h-auto w-full max-w-4xl rounded shadow-2xl'
+                          : 'rounded shadow-2xl'
                       } ${cbzAutoTrim ? 'scale-[1.06] transition-transform' : ''}`}
                     />
                   </div>
@@ -1522,10 +1646,28 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                         src={nextCbzSrc}
                         alt={`Page ${cbzPageIdx + 2}`}
                         referrerPolicy="no-referrer"
+                        style={
+                          cbzZoomPct !== 100
+                            ? cbzFitMode === 'height'
+                              ? {
+                                  height: `${Math.round(84 * (cbzZoomPct / 100))}vh`,
+                                  maxHeight: 'none',
+                                  maxWidth: 'none',
+                                  width: 'auto',
+                                }
+                              : {
+                                  width: `${Math.round(640 * (cbzZoomPct / 100))}px`,
+                                  maxWidth: 'none',
+                                  height: 'auto',
+                                }
+                            : undefined
+                        }
                         className={`${
-                          cbzFitMode === 'height'
-                            ? 'max-h-[84vh] max-w-[48vw] w-auto rounded shadow-2xl'
-                            : 'h-auto w-full max-w-4xl rounded shadow-2xl'
+                          cbzZoomPct === 100
+                            ? cbzFitMode === 'height'
+                              ? 'max-h-[84vh] max-w-[48vw] w-auto rounded shadow-2xl'
+                              : 'h-auto w-full max-w-4xl rounded shadow-2xl'
+                            : 'rounded shadow-2xl'
                         } ${cbzAutoTrim ? 'scale-[1.06] transition-transform' : ''}`}
                       />
                     </div>
@@ -1644,7 +1786,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                 type="button"
                 disabled={cbzRtl ? cbzPageIdx >= cbzPages.length - 1 : cbzPageIdx <= 0}
                 onClick={() => advanceCbz(cbzRtl ? 1 : -1)}
-                className="inline-flex items-center gap-1 rounded-lg border border-[#1E293B] bg-[#111622] px-3 py-1.5 text-xs font-medium text-[#F1F5F9] disabled:opacity-40"
+                className="inline-flex items-center gap-1 rounded-lg border border-[#1E293B] bg-[#111622] px-3 py-1.5 text-xs font-medium text-[#F1F5F9] disabled:opacity-40 whitespace-nowrap shrink-0"
               >
                 <ChevronLeft size={14} />
                 {cbzRtl ? 'Next' : 'Prev'}
@@ -1660,11 +1802,38 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                 className="h-1.5 flex-1 accent-[#8B5CF6]"
               />
 
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  const parsed = Number(cbzPageJumpInput.trim());
+                  if (Number.isFinite(parsed) && parsed >= 1) {
+                    const clamped = Math.min(cbzPages.length - 1, Math.max(0, Math.floor(parsed) - 1));
+                    setCbzPageIdx(clamped);
+                    setCbzPageJumpInput('');
+                  }
+                }}
+                className="hidden sm:flex items-center gap-1.5 shrink-0"
+              >
+                <input
+                  type="number"
+                  min={1}
+                  max={cbzPages.length}
+                  value={cbzPageJumpInput}
+                  onChange={(e) => setCbzPageJumpInput(e.target.value)}
+                  placeholder={String(cbzPageIdx + 1)}
+                  aria-label="Jump to comic page number"
+                  className="h-7 w-14 rounded-md border border-[#1E293B] bg-[#111622] px-2 text-center font-mono-data tabular-nums text-xs text-white placeholder:text-[#94A3B8]"
+                />
+                <span className="font-mono-data tabular-nums text-xs text-[#94A3B8]">
+                  / {cbzPages.length}
+                </span>
+              </form>
+
               <button
                 type="button"
                 disabled={cbzRtl ? cbzPageIdx <= 0 : cbzPageIdx >= cbzPages.length - 1}
                 onClick={() => advanceCbz(cbzRtl ? -1 : 1)}
-                className="inline-flex items-center gap-1 rounded-lg border border-[#1E293B] bg-[#111622] px-3 py-1.5 text-xs font-medium text-[#F1F5F9] disabled:opacity-40"
+                className="inline-flex items-center gap-1 rounded-lg border border-[#1E293B] bg-[#111622] px-3 py-1.5 text-xs font-medium text-[#F1F5F9] disabled:opacity-40 whitespace-nowrap shrink-0"
               >
                 {cbzRtl ? 'Prev' : 'Next'}
                 <ChevronRight size={14} />
