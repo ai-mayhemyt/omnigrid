@@ -11,6 +11,8 @@ import {
   RadioRecordingEntry,
   RenamePreviewItem,
   ServerCatalogResponse,
+  ServerGrabJob,
+  ServerGrabStatusResponse,
   ServerNetworkInfo,
   StreamHealthResult,
   VirtualChannel,
@@ -557,3 +559,68 @@ export async function castToLanDevice(
   };
 }
 
+// 18. Built-in Server Grab Queue
+export async function fetchServerGrabQueue(): Promise<ServerGrabStatusResponse> {
+  const res = await fetch('/api/server/grab');
+  if (!res.ok) {
+    throw new Error(`Failed to load server grab queue (${res.status})`);
+  }
+  return (await res.json()) as ServerGrabStatusResponse;
+}
+
+export async function submitServerGrab(payload: {
+  url?: string;
+  urls?: string[];
+  mode?: 'video' | 'audio' | 'direct';
+  target_library?: 'youtube' | 'gallery' | 'music' | 'movies' | 'books';
+  format_preset?: 'best-mp4' | '1080p-mp4' | '720p-mp4' | 'audio-mp3' | 'shorts-vertical' | 'direct-file';
+  options?: {
+    embed_subtitles?: boolean;
+    sponsorblock?: boolean;
+    playlist_mode?: 'single' | 'playlist';
+    target_library?: 'youtube' | 'gallery' | 'music' | 'movies' | 'books';
+    destination?: 'youtube' | 'gallery' | 'music' | 'movies' | 'books';
+    is_short?: boolean;
+    title?: string;
+  };
+}): Promise<{ ok: boolean; jobs: ServerGrabJob[]; queue: ServerGrabJob[]; message: string }> {
+  const res = await fetch('/api/server/grab', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  const data = (await res.json().catch(() => ({}))) as {
+    ok?: boolean;
+    jobs?: ServerGrabJob[];
+    queue?: ServerGrabJob[];
+    message?: string;
+    error?: string;
+  };
+  if (!res.ok || !data.ok) {
+    throw new Error(data.error || `Server grab request failed (${res.status})`);
+  }
+  return {
+    ok: true,
+    jobs: data.jobs || [],
+    queue: data.queue || [],
+    message: data.message || 'Queued on OmniGrid server',
+  };
+}
+
+export async function cancelServerGrabJob(id: string): Promise<ServerGrabJob[]> {
+  const res = await fetch(`/api/server/grab/${encodeURIComponent(id)}/cancel`, {
+    method: 'POST',
+  });
+  const data = (await res.json().catch(() => ({}))) as { jobs?: ServerGrabJob[]; error?: string };
+  if (!res.ok) throw new Error(data.error || 'Failed to cancel grab job');
+  return data.jobs || [];
+}
+
+export async function deleteServerGrabJob(id: string): Promise<ServerGrabJob[]> {
+  const res = await fetch(`/api/server/grab/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+  });
+  const data = (await res.json().catch(() => ({}))) as { jobs?: ServerGrabJob[]; error?: string };
+  if (!res.ok) throw new Error(data.error || 'Failed to remove grab job');
+  return data.jobs || [];
+}

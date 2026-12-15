@@ -11,6 +11,7 @@ import {
   RefreshCw,
   Search,
   Settings,
+  Shuffle,
   Sparkles,
   Tv,
 } from 'lucide-react';
@@ -68,6 +69,7 @@ export const CinemaView: React.FC<CinemaViewProps> = ({
   const [search, setSearch] = useState('');
   const [watchFilter, setWatchFilter] = useState<'all' | 'unwatched' | 'in_progress' | 'watched'>('all');
   const [selectedGenre, setSelectedGenre] = useState<string>('all');
+  const [selectedEra, setSelectedEra] = useState<'all' | '2020s' | '2010s' | '2000s' | 'classic'>('all');
   const [sortBy, setSortBy] = useState<'default' | 'title' | 'year-desc' | 'rating' | 'recent' | 'size'>('default');
   const [activeTab, setActiveTab] = useState<'library' | 'suggestions'>('library');
   const [viewMode, setViewMode] = useState<'rails' | 'grid'>(mode === 'movies' ? 'grid' : 'rails');
@@ -95,6 +97,13 @@ export const CinemaView: React.FC<CinemaViewProps> = ({
     const matched = items.filter((i) => {
       if (selectedGenre !== 'all' && !(i.genres || []).some((g) => g.trim() === selectedGenre)) {
         return false;
+      }
+      if (selectedEra !== 'all') {
+        const y = Number(i.year) || 0;
+        if (selectedEra === '2020s' && y < 2020) return false;
+        if (selectedEra === '2010s' && (y < 2010 || y >= 2020)) return false;
+        if (selectedEra === '2000s' && (y < 2000 || y >= 2010)) return false;
+        if (selectedEra === 'classic' && (y === 0 || y >= 2000)) return false;
       }
       if (watchFilter !== 'all') {
         const prog = progressMap[i.id];
@@ -136,7 +145,33 @@ export const CinemaView: React.FC<CinemaViewProps> = ({
       }
       return 0;
     });
-  }, [items, search, mode, watchFilter, selectedGenre, sortBy, progressMap]);
+  }, [items, search, mode, watchFilter, selectedGenre, selectedEra, sortBy, progressMap]);
+
+  const libraryStats = useMemo(() => {
+    let totalBytes = 0;
+    let watchedCount = 0;
+    for (const item of filteredItems) {
+      totalBytes += item.sizeBytes || 0;
+      if (isMediaWatched(progressMap[item.id])) watchedCount += 1;
+    }
+    const watchedPct =
+      filteredItems.length > 0 ? Math.round((watchedCount / filteredItems.length) * 100) : 0;
+    return {
+      count: filteredItems.length,
+      totalBytes,
+      watchedCount,
+      watchedPct,
+    };
+  }, [filteredItems, progressMap]);
+
+  const nextMarathonItem = useMemo(() => {
+    const inProg = filteredItems.find((i) => {
+      const p = progressMap[i.id];
+      return p && !isMediaWatched(p) && (p.positionSec || 0) > 5;
+    });
+    if (inProg) return inProg;
+    return filteredItems.find((i) => !isMediaWatched(progressMap[i.id])) || filteredItems[0] || null;
+  }, [filteredItems, progressMap]);
 
   const movieBoxsets = useMemo<MovieBoxsetGroup[]>(
     () => (mode === 'movies' || mode === 'all' ? groupMoviesByBoxset(filteredItems) : []),
@@ -986,6 +1021,21 @@ export const CinemaView: React.FC<CinemaViewProps> = ({
               )}
 
               <select
+                aria-label="Filter by decade"
+                value={selectedEra}
+                onChange={(e) =>
+                  setSelectedEra(e.target.value as 'all' | '2020s' | '2010s' | '2000s' | 'classic')
+                }
+                className="h-9 rounded-lg border border-[#1E293B] bg-[#111622] px-2.5 text-xs font-medium text-[#F1F5F9]"
+              >
+                <option value="all">All Eras</option>
+                <option value="2020s">2020s</option>
+                <option value="2010s">2010s</option>
+                <option value="2000s">2000s</option>
+                <option value="classic">90s &amp; Classic</option>
+              </select>
+
+              <select
                 aria-label="Sort library"
                 value={sortBy}
                 onChange={(e) =>
@@ -1000,6 +1050,31 @@ export const CinemaView: React.FC<CinemaViewProps> = ({
                 <option value="recent">Sort: Recently Added</option>
                 {mode !== 'tv' && <option value="size">Sort: File Size</option>}
               </select>
+
+              {onQuickPlay && nextMarathonItem && (
+                <button
+                  type="button"
+                  onClick={() => onQuickPlay(nextMarathonItem)}
+                  className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-[#2563EB] px-3 text-xs font-semibold text-white hover:bg-[#1D4ED8] whitespace-nowrap shrink-0"
+                >
+                  <Play size={13} fill="currentColor" />
+                  Play Unwatched
+                </button>
+              )}
+
+              {onQuickPlay && filteredItems.length > 1 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const pick = filteredItems[Math.floor(Math.random() * filteredItems.length)];
+                    if (pick) onQuickPlay(pick);
+                  }}
+                  className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-[#1E293B] bg-[#111622] px-3 text-xs font-medium text-[#F1F5F9] hover:border-[#38BDF8] whitespace-nowrap shrink-0"
+                >
+                  <Shuffle size={13} />
+                  Shuffle
+                </button>
+              )}
 
               <div className="flex items-center gap-1 rounded-lg border border-[#1E293B] bg-[#111622] p-1">
                 <button
@@ -1054,6 +1129,31 @@ export const CinemaView: React.FC<CinemaViewProps> = ({
           )}
         </div>
       </div>
+
+      {/* Unboxed Library Telemetry Summary */}
+      {items.length > 0 && activeTab === 'library' && (
+        <div className="flex flex-wrap items-center justify-between gap-2 border-y border-[#1E293B] py-2 font-mono-data tabular-nums text-xs text-[#94A3B8]">
+          <span>
+            {libraryStats.count} {mode === 'tv' ? 'episodes' : 'titles'} matching ·{' '}
+            {libraryStats.watchedCount} watched ({libraryStats.watchedPct}%)
+            {libraryStats.totalBytes > 0 ? ` · ${formatBytes(libraryStats.totalBytes)}` : ''}
+          </span>
+          {(search || selectedGenre !== 'all' || selectedEra !== 'all' || watchFilter !== 'all') && (
+            <button
+              type="button"
+              onClick={() => {
+                setSearch('');
+                setSelectedGenre('all');
+                setSelectedEra('all');
+                setWatchFilter('all');
+              }}
+              className="font-sans text-xs font-medium text-[#38BDF8] hover:text-white"
+            >
+              Reset Filters
+            </button>
+          )}
+        </div>
+      )}
 
       {/* Empty State */}
       {items.length === 0 ? (

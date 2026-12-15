@@ -61,6 +61,7 @@ export interface FeatureRoutesContext {
   DATA_DIR: string;
   writeJsonAtomic: (filePath: string, payload: unknown, backupPath?: string) => void;
   loadServerConfig: () => any;
+  saveServerConfig?: (next: Record<string, unknown>) => any;
   resolveBinaryPath: (
     configured: string,
     binaryName: 'ffmpeg' | 'ffprobe'

@@ -81,6 +81,26 @@ interface ProStateFile {
     createdAt: number;
     expiresAt: number;
   }>;
+  grabJobs?: Array<{
+    id: string;
+    url: string;
+    title: string;
+    mode: 'video' | 'audio' | 'direct';
+    formatPreset: 'best-mp4' | '1080p-mp4' | '720p-mp4' | 'audio-mp3' | 'shorts-vertical' | 'direct-file';
+    targetLibrary: 'youtube' | 'gallery' | 'music' | 'movies' | 'books';
+    engine: 'direct' | 'yt-dlp' | 'bridge';
+    status: 'queued' | 'downloading' | 'processing' | 'completed' | 'failed' | 'cancelled';
+    progressPct: number;
+    downloadedBytes: number;
+    totalBytes?: number;
+    speedText?: string;
+    etaText?: string;
+    filename?: string;
+    targetDir?: string;
+    error?: string;
+    createdAt: number;
+    updatedAt: number;
+  }>;
 }
 
 const DEFAULT_PRO_STATE: ProStateFile = {
@@ -97,6 +117,7 @@ const DEFAULT_PRO_STATE: ProStateFile = {
   virtualChannels: [],
   watchlist: [],
   shares: [],
+  grabJobs: [],
 };
 
 function isPrivateOrBlockedHost(hostname: string, allowLanStreams = false): boolean {
@@ -302,6 +323,7 @@ export function registerOmniGridProRoutes(ctx: FeatureRoutesContext) {
     DATA_DIR,
     writeJsonAtomic,
     loadServerConfig,
+    saveServerConfig,
     resolveBinaryPath,
     scanAllServerLibraries,
     ensureServerIndexPopulated,
@@ -317,6 +339,17 @@ export function registerOmniGridProRoutes(ctx: FeatureRoutesContext) {
     try {
       if (fs.existsSync(PRO_STATE_FILE)) {
         const parsed = JSON.parse(fs.readFileSync(PRO_STATE_FILE, 'utf8')) as Partial<ProStateFile>;
+        const rawJobs = Array.isArray(parsed.grabJobs) ? parsed.grabJobs : [];
+        const normalizedJobs = rawJobs.slice(0, 60).map((job) =>
+          job.status === 'queued' || job.status === 'downloading' || job.status === 'processing'
+            ? {
+                ...job,
+                status: 'failed' as const,
+                error: job.error || 'Interrupted by server restart.',
+                updatedAt: Date.now(),
+              }
+            : job
+        );
         return {
           bookmarks: Array.isArray(parsed.bookmarks) ? parsed.bookmarks : [],
           liveTvPrefs: parsed.liveTvPrefs || DEFAULT_PRO_STATE.liveTvPrefs,
@@ -326,21 +359,499 @@ export function registerOmniGridProRoutes(ctx: FeatureRoutesContext) {
           virtualChannels: Array.isArray(parsed.virtualChannels) ? parsed.virtualChannels : [],
           watchlist: Array.isArray(parsed.watchlist) ? parsed.watchlist : [],
           shares: Array.isArray(parsed.shares) ? parsed.shares : [],
+          grabJobs: normalizedJobs,
         };
       }
     } catch {
       // fallback
     }
-    return { ...DEFAULT_PRO_STATE };
+    return { ...DEFAULT_PRO_STATE, grabJobs: [] };
   };
 
   let proState = loadProState();
+  if (!Array.isArray(proState.grabJobs)) proState.grabJobs = [];
   const persistProState = () => {
+    if (proState.grabJobs && proState.grabJobs.length > 60) {
+      proState.grabJobs = proState.grabJobs.slice(0, 60);
+    }
     writeJsonAtomic(PRO_STATE_FILE, proState);
   };
 
   const chapterCache = new Map<string, Array<{ index: number; title: string; startSec: number; endSec: number; kind?: string }>>();
   const activeRadioRecProcesses = new Map<string, ReturnType<typeof spawn>>();
+  const activeGrabControllers = new Map<string, { abort: () => void }>();
+  let cachedYtDlp: { checkedAt: number; bin: string | null; prefixArgs: string[]; command: string | null } | null = null;
+
+  const resolveYtDlpCommand = async (): Promise<{ bin: string | null; prefixArgs: string[]; command: string | null }> => {
+    if (cachedYtDlp && Date.now() - cachedYtDlp.checkedAt < 60_000) {
+      return cachedYtDlp;
+    }
+    const candidates: Array<{ bin: string; prefixArgs: string[]; label: string }> = [
+      { bin: 'yt-dlp', prefixArgs: [], label: 'yt-dlp' },
+      { bin: '/usr/local/bin/yt-dlp', prefixArgs: [], label: '/usr/local/bin/yt-dlp' },
+      { bin: '/usr/bin/yt-dlp', prefixArgs: [], label: '/usr/bin/yt-dlp' },
+      { bin: path.join(os.homedir(), '.local/bin/yt-dlp'), prefixArgs: [], label: '~/.local/bin/yt-dlp' },
+      { bin: 'python3', prefixArgs: ['-m', 'yt_dlp'], label: 'python3 -m yt_dlp' },
+    ];
+    for (const c of candidates) {
+      if (c.bin.startsWith('/') && !fs.existsSync(c.bin)) continue;
+      const res = await runProcessCapture(c.bin, [...c.prefixArgs, '--version'], 4000);
+      if (res.code === 0 && res.stdout.trim()) {
+        cachedYtDlp = { checkedAt: Date.now(), bin: c.bin, prefixArgs: c.prefixArgs, command: c.label };
+        return cachedYtDlp;
+      }
+    }
+    cachedYtDlp = { checkedAt: Date.now(), bin: null, prefixArgs: [], command: null };
+    return cachedYtDlp;
+  };
+
+  type GrabLib = 'youtube' | 'gallery' | 'music' | 'movies' | 'books';
+  type GrabPreset = 'best-mp4' | '1080p-mp4' | '720p-mp4' | 'audio-mp3' | 'shorts-vertical' | 'direct-file';
+
+  const LIBRARY_CONFIG_KEY_MAP: Record<GrabLib, { arrKey: string; singleKey: string }> = {
+    youtube: { arrKey: 'youtubeDirs', singleKey: 'youtubeDir' },
+    gallery: { arrKey: 'galleryDirs', singleKey: 'galleryDir' },
+    music: { arrKey: 'musicDirs', singleKey: 'musicDir' },
+    movies: { arrKey: 'moviesDirs', singleKey: 'moviesDir' },
+    books: { arrKey: 'booksDirs', singleKey: 'booksDir' },
+  };
+
+  const resolveGrabTargetDir = (targetLibrary: GrabLib): string => {
+    const cfg = loadServerConfig();
+    const roots = getAllLibraryRootEntries(cfg);
+    const existing = roots.find((r) => r.library === targetLibrary);
+    if (existing) {
+      if (!fs.existsSync(existing.path)) {
+        fs.mkdirSync(existing.path, { recursive: true });
+      }
+      return existing.path;
+    }
+    const managedDir = path.resolve(path.join(DATA_DIR, 'downloads', targetLibrary));
+    if (!fs.existsSync(managedDir)) {
+      fs.mkdirSync(managedDir, { recursive: true });
+    }
+    const keyMeta = LIBRARY_CONFIG_KEY_MAP[targetLibrary];
+    if (saveServerConfig && keyMeta) {
+      try {
+        saveServerConfig({
+          [keyMeta.singleKey]: managedDir,
+          [keyMeta.arrKey]: [managedDir],
+        });
+      } catch {
+        // non-fatal
+      }
+    }
+    return managedDir;
+  };
+
+  const isDirectMediaUrl = (rawUrl: string, mode?: string, preset?: string): boolean => {
+    if (mode === 'direct' || preset === 'direct-file') return true;
+    try {
+      const u = new URL(rawUrl);
+      const p = u.pathname.toLowerCase();
+      return /\.(mp4|m4v|mkv|webm|mov|avi|mp3|m4a|m4b|flac|ogg|opus|wav|aac|epub|pdf|cbz|cbr|jpg|jpeg|png|webp)$/i.test(
+        p
+      );
+    } catch {
+      return false;
+    }
+  };
+
+  const inferExtensionFromContentType = (ct: string | null, fallbackMode: 'video' | 'audio' | 'direct'): string => {
+    const lower = String(ct || '').toLowerCase();
+    if (lower.includes('audio/mpeg')) return '.mp3';
+    if (lower.includes('audio/mp4') || lower.includes('audio/aac')) return '.m4a';
+    if (lower.includes('audio/flac')) return '.flac';
+    if (lower.includes('audio/ogg')) return '.ogg';
+    if (lower.includes('audio/wav')) return '.wav';
+    if (lower.includes('video/mp4')) return '.mp4';
+    if (lower.includes('video/webm')) return '.webm';
+    if (lower.includes('video/x-matroska')) return '.mkv';
+    if (lower.includes('video/quicktime')) return '.mov';
+    if (lower.includes('application/epub+zip')) return '.epub';
+    if (lower.includes('application/pdf')) return '.pdf';
+    if (lower.includes('image/jpeg')) return '.jpg';
+    if (lower.includes('image/png')) return '.png';
+    if (lower.includes('image/webp')) return '.webp';
+    return fallbackMode === 'audio' ? '.mp3' : '.mp4';
+  };
+
+  const executeDirectGrabJob = async (
+    job: NonNullable<ProStateFile['grabJobs']>[number],
+    targetDir: string,
+    signal: AbortSignal
+  ) => {
+    let currentUrl = assertSafeExternalUrl(job.url, false).toString();
+    let response: globalThis.Response | null = null;
+    for (let hop = 0; hop < 6; hop += 1) {
+      const res = await fetch(currentUrl, {
+        method: 'GET',
+        redirect: 'manual',
+        signal,
+        headers: {
+          'User-Agent': 'OmniGrid-MediaServer/1.0',
+        },
+      });
+      if (res.status >= 300 && res.status < 400) {
+        const loc = res.headers.get('location');
+        if (!loc) throw new Error(`Redirect (${res.status}) missing Location header.`);
+        const nextResolved = new URL(loc, currentUrl).toString();
+        currentUrl = assertSafeExternalUrl(nextResolved, false).toString();
+        continue;
+      }
+      response = res;
+      break;
+    }
+    if (!response) throw new Error('Too many redirects while downloading media.');
+    if (!response.ok || !response.body) {
+      throw new Error(`Remote server returned HTTP ${response.status}`);
+    }
+
+    const totalBytes = Number(response.headers.get('content-length') || 0) || undefined;
+    const contentDisposition = response.headers.get('content-disposition') || '';
+    const cdMatch = contentDisposition.match(/filename\*?=(?:UTF-8'')?["']?([^"';\n]+)["']?/i);
+    const urlPathName = path.basename(new URL(currentUrl).pathname || '');
+    const rawName = cdMatch?.[1]
+      ? decodeURIComponent(cdMatch[1])
+      : urlPathName || job.title || `grab_${job.id}`;
+    let safeName = sanitizeFilenameSegment(rawName);
+    if (!path.extname(safeName)) {
+      safeName += inferExtensionFromContentType(response.headers.get('content-type'), job.mode);
+    }
+
+    let finalPath = path.resolve(targetDir, safeName);
+    if (!isRealPathInsideRoots(finalPath, [targetDir])) {
+      throw new Error('Blocked unsafe download path outside library root.');
+    }
+    if (fs.existsSync(finalPath)) {
+      const ext = path.extname(safeName);
+      const base = path.basename(safeName, ext);
+      finalPath = path.resolve(targetDir, `${base}_${Date.now().toString().slice(-5)}${ext}`);
+      if (!isRealPathInsideRoots(finalPath, [targetDir])) {
+        throw new Error('Blocked unsafe download path outside library root.');
+      }
+    }
+
+    const partPath = `${finalPath}.part`;
+    job.filename = path.basename(finalPath);
+    job.totalBytes = totalBytes;
+    job.status = 'downloading';
+    job.updatedAt = Date.now();
+    persistProState();
+
+    const writeStream = fs.createWriteStream(partPath);
+    const reader = response.body.getReader();
+    let downloaded = 0;
+    let lastPersistAt = Date.now();
+
+    try {
+      while (true) {
+        if (signal.aborted) {
+          throw new Error('Cancelled by user.');
+        }
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value && value.byteLength > 0) {
+          await new Promise<void>((resolve, reject) => {
+            writeStream.write(Buffer.from(value), (err) => (err ? reject(err) : resolve()));
+          });
+          downloaded += value.byteLength;
+          job.downloadedBytes = downloaded;
+          if (totalBytes && totalBytes > 0) {
+            job.progressPct = Math.min(99, Math.round((downloaded / totalBytes) * 100));
+          } else {
+            job.progressPct = Math.min(95, Math.max(5, Math.round(Math.log10(downloaded + 10) * 12)));
+          }
+          if (Date.now() - lastPersistAt > 900) {
+            job.updatedAt = Date.now();
+            persistProState();
+            lastPersistAt = Date.now();
+          }
+        }
+      }
+      await new Promise<void>((resolve, reject) => {
+        writeStream.end((err?: Error | null) => (err ? reject(err) : resolve()));
+      });
+      fs.renameSync(partPath, finalPath);
+    } catch (err) {
+      try {
+        writeStream.destroy();
+      } catch {
+        // ignore
+      }
+      try {
+        if (fs.existsSync(partPath)) fs.unlinkSync(partPath);
+      } catch {
+        // ignore
+      }
+      throw err;
+    }
+  };
+
+  const enqueueServerGrab = async (params: {
+    url: string;
+    title?: string;
+    mode?: 'video' | 'audio' | 'direct';
+    formatPreset?: GrabPreset;
+    targetLibrary?: GrabLib;
+    embedSubtitles?: boolean;
+    sponsorblock?: boolean;
+    playlistMode?: 'single' | 'playlist';
+  }) => {
+    const safeUrl = assertSafeExternalUrl(params.url, false).toString();
+    const targetLibrary: GrabLib = params.targetLibrary || 'youtube';
+    const mode: 'video' | 'audio' | 'direct' =
+      params.mode || (params.formatPreset === 'audio-mp3' ? 'audio' : 'video');
+    const formatPreset: GrabPreset =
+      params.formatPreset || (mode === 'audio' ? 'audio-mp3' : mode === 'direct' ? 'direct-file' : 'best-mp4');
+
+    const targetDir = resolveGrabTargetDir(targetLibrary);
+    const directCandidate = isDirectMediaUrl(safeUrl, mode, formatPreset);
+    const ytDlpCmd = directCandidate ? null : await resolveYtDlpCommand();
+
+    let engine: 'direct' | 'yt-dlp' | 'bridge' = directCandidate
+      ? 'direct'
+      : ytDlpCmd?.bin
+      ? 'yt-dlp'
+      : 'direct';
+
+    const cfg = loadServerConfig();
+    const bridgeUrl = String(cfg.bridgeUrl || '').trim().replace(/\/+$/, '');
+    if (!directCandidate && !ytDlpCmd?.bin && bridgeUrl) {
+      engine = 'bridge';
+    }
+
+    const jobTitle =
+      String(params.title || '').trim().slice(0, 120) ||
+      (() => {
+        try {
+          const u = new URL(safeUrl);
+          const base = path.basename(u.pathname);
+          return base && base !== '/' ? decodeURIComponent(base).slice(0, 90) : u.hostname;
+        } catch {
+          return 'Grab Job';
+        }
+      })();
+
+    const job: NonNullable<ProStateFile['grabJobs']>[number] = {
+      id: `grab_${crypto.randomBytes(5).toString('hex')}`,
+      url: safeUrl,
+      title: jobTitle,
+      mode,
+      formatPreset,
+      targetLibrary,
+      engine,
+      status: 'queued',
+      progressPct: 0,
+      downloadedBytes: 0,
+      targetDir,
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    };
+
+    proState.grabJobs = [job, ...(proState.grabJobs || [])].slice(0, 60);
+    persistProState();
+
+    // Launch background worker
+    void (async () => {
+      const controller = new AbortController();
+      let activeChild: ReturnType<typeof spawn> | null = null;
+      activeGrabControllers.set(job.id, {
+        abort: () => {
+          controller.abort();
+          if (activeChild && !activeChild.killed) {
+            activeChild.kill('SIGTERM');
+          }
+        },
+      });
+
+      try {
+        if (engine === 'direct') {
+          if (!directCandidate && !ytDlpCmd?.bin) {
+            throw new Error(
+              'Install yt-dlp on the host server or connect MediaGrabber Bridge in Settings to grab video pages (direct .mp4/.mp3/.epub/.pdf URLs work natively).'
+            );
+          }
+          await executeDirectGrabJob(job, targetDir, controller.signal);
+          job.status = 'completed';
+          job.progressPct = 100;
+          job.updatedAt = Date.now();
+          persistProState();
+          await scanAllServerLibraries(loadServerConfig()).catch(() => {});
+          if (proState.webhooks.events.grabComplete) {
+            void fireWebhook('Server Grab Complete', `${job.filename || job.title} → ${job.targetLibrary}`);
+          }
+        } else if (engine === 'bridge') {
+          job.status = 'processing';
+          job.updatedAt = Date.now();
+          persistProState();
+          const targetBridge = assertSafeExternalUrl(`${bridgeUrl}/api/omnigrid/grab`, true);
+          const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+          if (cfg.bridgeToken) headers.Authorization = `Bearer ${cfg.bridgeToken}`;
+          const apiRes = await fetch(targetBridge.toString(), {
+            method: 'POST',
+            signal: controller.signal,
+            headers,
+            body: JSON.stringify({
+              url: job.url,
+              mode: job.mode === 'audio' ? 'audio' : 'video',
+              target_library: job.targetLibrary,
+              options: {
+                embed_subtitles: params.embedSubtitles !== false,
+                sponsorblock: Boolean(params.sponsorblock),
+                playlist_mode: params.playlistMode || 'single',
+                target_library: job.targetLibrary,
+                destination: job.targetLibrary,
+                is_short: job.targetLibrary === 'gallery' || job.formatPreset === 'shorts-vertical',
+              },
+            }),
+          });
+          if (!apiRes.ok) {
+            throw new Error(`MediaGrabber Bridge returned HTTP ${apiRes.status}`);
+          }
+          job.status = 'completed';
+          job.progressPct = 100;
+          job.updatedAt = Date.now();
+          persistProState();
+        } else if (ytDlpCmd?.bin) {
+          job.status = 'downloading';
+          job.updatedAt = Date.now();
+          persistProState();
+
+          const ffmpegResolved = await resolveBinaryPath(cfg.transcoding?.ffmpegPath || 'ffmpeg', 'ffmpeg');
+          const outTemplate = path.join(targetDir, '%(title).100B [%(id)s].%(ext)s');
+          const ytArgs: string[] = [
+            ...ytDlpCmd.prefixArgs,
+            '--newline',
+            '--progress',
+            '--no-mtime',
+            '--restrict-filenames',
+            params.playlistMode === 'playlist' ? '--yes-playlist' : '--no-playlist',
+            '-o',
+            outTemplate,
+          ];
+          if (ffmpegResolved.path) {
+            ytArgs.push('--ffmpeg-location', path.dirname(ffmpegResolved.path));
+          }
+          if (job.formatPreset === 'audio-mp3' || job.mode === 'audio') {
+            ytArgs.push('-x', '--audio-format', 'mp3', '--audio-quality', '0');
+          } else if (job.formatPreset === '1080p-mp4') {
+            ytArgs.push(
+              '-f',
+              'bestvideo[height<=1080]+bestaudio/best[height<=1080]/best',
+              '--merge-output-format',
+              'mp4'
+            );
+          } else if (job.formatPreset === '720p-mp4') {
+            ytArgs.push(
+              '-f',
+              'bestvideo[height<=720]+bestaudio/best[height<=720]/best',
+              '--merge-output-format',
+              'mp4'
+            );
+          } else {
+            ytArgs.push(
+              '-f',
+              'bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best',
+              '--merge-output-format',
+              'mp4'
+            );
+            if (params.embedSubtitles) {
+              ytArgs.push('--embed-subs');
+            }
+          }
+          if (params.sponsorblock) {
+            ytArgs.push('--sponsorblock-remove', 'sponsor');
+          }
+          ytArgs.push(job.url);
+
+          await new Promise<void>((resolve, reject) => {
+            const child = spawn(ytDlpCmd.bin!, ytArgs, {
+              shell: false,
+              stdio: ['ignore', 'pipe', 'pipe'],
+            });
+            activeChild = child;
+            let stderrBuf = '';
+            let lastUpdate = Date.now();
+
+            const parseOutputLine = (line: string) => {
+              const progMatch = line.match(/\[download\]\s+(\d+(?:\.\d+)?)%(?:\s+of\s+~?\s*([^\s]+))?(?:\s+at\s+([^\s]+))?(?:\s+ETA\s+([^\s]+))?/);
+              if (progMatch) {
+                job.progressPct = Math.min(99, Math.round(Number(progMatch[1]) || 0));
+                if (progMatch[3]) job.speedText = progMatch[3];
+                if (progMatch[4]) job.etaText = progMatch[4];
+              }
+              const destMatch = line.match(/\[(?:download|Merger|ExtractAudio)\]\s+Destination:\s+(.+)/);
+              if (destMatch && destMatch[1]) {
+                const candidate = path.basename(destMatch[1].trim());
+                if (candidate) job.filename = candidate;
+              }
+              const mergeMatch = line.match(/\[Merger\]\s+Merging formats into\s+"([^"]+)"/);
+              if (mergeMatch && mergeMatch[1]) {
+                job.filename = path.basename(mergeMatch[1].trim());
+                job.status = 'processing';
+              }
+              if (Date.now() - lastUpdate > 900) {
+                job.updatedAt = Date.now();
+                persistProState();
+                lastUpdate = Date.now();
+              }
+            };
+
+            child.stdout?.on('data', (chunk) => {
+              const lines = chunk.toString().split(/\r?\n/);
+              for (const l of lines) if (l.trim()) parseOutputLine(l);
+            });
+            child.stderr?.on('data', (chunk) => {
+              const text = chunk.toString();
+              if (stderrBuf.length < 16384) stderrBuf += text;
+              for (const l of text.split(/\r?\n/)) if (l.trim()) parseOutputLine(l);
+            });
+            child.on('error', (err) => reject(err));
+            child.on('close', (code) => {
+              if (controller.signal.aborted) {
+                reject(new Error('Cancelled by user.'));
+              } else if (code === 0) {
+                resolve();
+              } else {
+                const lastLine =
+                  stderrBuf
+                    .split(/\r?\n/)
+                    .map((s) => s.trim())
+                    .filter(Boolean)
+                    .slice(-1)[0] || `yt-dlp exited with code ${code}`;
+                reject(new Error(lastLine));
+              }
+            });
+          });
+
+          job.status = 'completed';
+          job.progressPct = 100;
+          job.etaText = undefined;
+          job.updatedAt = Date.now();
+          persistProState();
+          await scanAllServerLibraries(loadServerConfig()).catch(() => {});
+          if (proState.webhooks.events.grabComplete) {
+            void fireWebhook('Server Grab Complete', `${job.filename || job.title} → ${job.targetLibrary}`);
+          }
+        }
+      } catch (err) {
+        if (controller.signal.aborted || job.status === 'cancelled') {
+          job.status = 'cancelled';
+          job.error = undefined;
+        } else {
+          job.status = 'failed';
+          job.error = err instanceof Error ? err.message : 'Grab failed.';
+        }
+        job.updatedAt = Date.now();
+        persistProState();
+      } finally {
+        activeGrabControllers.delete(job.id);
+      }
+    })();
+
+    return job;
+  };
 
   const fireWebhook = async (eventTitle: string, message: string) => {
     if (!proState.webhooks.enabled || !proState.webhooks.url.trim()) return;
@@ -648,6 +1159,123 @@ export function registerOmniGridProRoutes(ctx: FeatureRoutesContext) {
   });
 
   // ==========================================================================
+  // 5B. BUILT-IN SERVER GRAB ENGINE (Direct Media + yt-dlp + Optional Bridge)
+  // ==========================================================================
+  app.get('/api/server/grab', async (_req: Request, res: Response) => {
+    const cfg = loadServerConfig();
+    const ytDlp = await resolveYtDlpCommand();
+    const ffmpegResolved = await resolveBinaryPath(cfg.transcoding?.ffmpegPath || 'ffmpeg', 'ffmpeg');
+    const roots = getAllLibraryRootEntries(cfg);
+    const targetDirs: Partial<Record<GrabLib, string>> = {};
+    for (const lib of ['youtube', 'gallery', 'music', 'movies', 'books'] as const) {
+      targetDirs[lib] =
+        roots.find((r) => r.library === lib)?.path ||
+        path.resolve(path.join(DATA_DIR, 'downloads', lib));
+    }
+    res.json({
+      jobs: proState.grabJobs || [],
+      ytDlp: {
+        available: Boolean(ytDlp.bin),
+        command: ytDlp.command,
+      },
+      ffmpegAvailable: Boolean(ffmpegResolved.path),
+      targetDirs,
+      bridgeConfigured: Boolean(String(cfg.bridgeUrl || '').trim()),
+    });
+  });
+
+  app.post('/api/server/grab', async (req: Request, res: Response) => {
+    const body = (req.body || {}) as {
+      url?: string;
+      urls?: string[];
+      mode?: 'video' | 'audio' | 'direct';
+      target_library?: GrabLib;
+      format_preset?: GrabPreset;
+      options?: {
+        embed_subtitles?: boolean;
+        sponsorblock?: boolean;
+        playlist_mode?: 'single' | 'playlist';
+        target_library?: GrabLib;
+        destination?: GrabLib;
+        is_short?: boolean;
+        title?: string;
+      };
+    };
+
+    const rawUrls = Array.isArray(body.urls)
+      ? body.urls
+      : body.url
+      ? [body.url]
+      : [];
+    const cleanedUrls = rawUrls.map((u) => String(u || '').trim()).filter(Boolean);
+    if (cleanedUrls.length === 0) {
+      res.status(400).json({ error: 'At least one valid http(s) URL is required.' });
+      return;
+    }
+
+    const allowedLibs = new Set<GrabLib>(['youtube', 'gallery', 'music', 'movies', 'books']);
+    const requestedLib = (body.target_library || body.options?.target_library || body.options?.destination || 'youtube') as GrabLib;
+    const targetLibrary: GrabLib = allowedLibs.has(requestedLib) ? requestedLib : 'youtube';
+
+    const createdJobs: NonNullable<ProStateFile['grabJobs']> = [];
+    for (const rawUrl of cleanedUrls.slice(0, 20)) {
+      try {
+        assertSafeExternalUrl(rawUrl, false);
+      } catch (err) {
+        res.status(400).json({
+          error: err instanceof Error ? err.message : `Invalid or blocked URL: ${rawUrl}`,
+        });
+        return;
+      }
+    }
+
+    for (const rawUrl of cleanedUrls.slice(0, 20)) {
+      const job = await enqueueServerGrab({
+        url: rawUrl,
+        title: body.options?.title,
+        mode: body.mode,
+        formatPreset: body.format_preset,
+        targetLibrary,
+        embedSubtitles: body.options?.embed_subtitles,
+        sponsorblock: body.options?.sponsorblock,
+        playlistMode: body.options?.playlist_mode,
+      });
+      createdJobs.push(job);
+    }
+
+    res.json({
+      ok: true,
+      jobs: createdJobs,
+      queue: proState.grabJobs || [],
+      message: `Queued ${createdJobs.length} grab job${createdJobs.length > 1 ? 's' : ''} → ${targetLibrary}`,
+    });
+  });
+
+  app.post('/api/server/grab/:id/cancel', (req: Request, res: Response) => {
+    const job = (proState.grabJobs || []).find((j) => j.id === req.params.id);
+    if (!job) {
+      res.status(404).json({ error: 'Grab job not found' });
+      return;
+    }
+    const ctrl = activeGrabControllers.get(job.id);
+    if (ctrl) {
+      ctrl.abort();
+    }
+    job.status = 'cancelled';
+    job.updatedAt = Date.now();
+    persistProState();
+    res.json({ ok: true, jobs: proState.grabJobs || [] });
+  });
+
+  app.delete('/api/server/grab/:id', (req: Request, res: Response) => {
+    const ctrl = activeGrabControllers.get(req.params.id);
+    if (ctrl) ctrl.abort();
+    proState.grabJobs = (proState.grabJobs || []).filter((j) => j.id !== req.params.id);
+    persistProState();
+    res.json({ ok: true, jobs: proState.grabJobs || [] });
+  });
+
+  // ==========================================================================
   // 6. GRABBER SCHEDULES (Recurring Playlist / Channel Auto-Sync)
   // ==========================================================================
   app.get('/api/server/grabber-schedules', (_req: Request, res: Response) => {
@@ -694,14 +1322,29 @@ export function registerOmniGridProRoutes(ctx: FeatureRoutesContext) {
     const cfg = loadServerConfig();
     const bridgeUrl = String(cfg.bridgeUrl || '').trim().replace(/\/+$/, '');
     if (!bridgeUrl) {
-      sched.lastRunAt = Date.now();
-      sched.lastStatus = 'Configure MediaGrabber Bridge URL in Settings to execute remote grabs.';
-      persistProState();
-      res.status(400).json({ error: sched.lastStatus, schedules: proState.grabberSchedules });
+      try {
+        const job = await enqueueServerGrab({
+          url: sched.url,
+          title: sched.label,
+          mode: sched.preset === 'audio-mp3' ? 'audio' : 'video',
+          formatPreset: sched.preset,
+          targetLibrary: sched.targetLibrary,
+          playlistMode: 'playlist',
+        });
+        sched.lastRunAt = Date.now();
+        sched.lastStatus = `Queued on OmniGrid Server (${job.engine})`;
+        persistProState();
+        res.json({ ok: true, job, schedules: proState.grabberSchedules });
+      } catch (err) {
+        sched.lastRunAt = Date.now();
+        sched.lastStatus = err instanceof Error ? err.message : 'Local server grab failed';
+        persistProState();
+        res.status(400).json({ error: sched.lastStatus, schedules: proState.grabberSchedules });
+      }
       return;
     }
     try {
-      const targetUrl = assertSafeExternalUrl(`${bridgeUrl}/api/grab`, true);
+      const targetUrl = assertSafeExternalUrl(`${bridgeUrl}/api/omnigrid/grab`, true);
       const headers: Record<string, string> = { 'Content-Type': 'application/json' };
       if (cfg.bridgeToken) headers.Authorization = `Bearer ${cfg.bridgeToken}`;
       const apiRes = await fetch(targetUrl.toString(), {
@@ -714,12 +1357,13 @@ export function registerOmniGridProRoutes(ctx: FeatureRoutesContext) {
           options: {
             playlist_mode: 'playlist',
             target_library: sched.targetLibrary,
+            destination: sched.targetLibrary,
             is_short: sched.preset === 'shorts-vertical',
           },
         }),
       });
       sched.lastRunAt = Date.now();
-      sched.lastStatus = apiRes.ok ? 'Queued on MediaGrabber' : `Bridge HTTP ${apiRes.status}`;
+      sched.lastStatus = apiRes.ok ? 'Queued on MediaGrabber Bridge' : `Bridge HTTP ${apiRes.status}`;
       persistProState();
       if (apiRes.ok && proState.webhooks.events.grabComplete) {
         void fireWebhook('Scheduled Grab Queued', `${sched.label} (${sched.preset})`);

@@ -191,10 +191,20 @@ export const PodcastsView: React.FC<PodcastsViewProps> = ({
   const handleDownloadEpisode = async (ep: PodcastEpisode) => {
     setGrabStatus(null);
     try {
-      await grabMedia(bridgeSettings, { url: ep.audioUrl, mode: 'audio' });
-      setGrabStatus(`Queued "${ep.title}" to MediaGrabber.`);
+      await grabMedia(bridgeSettings, {
+        url: ep.audioUrl,
+        mode: 'audio',
+        target_library: 'music',
+        format_preset: 'audio-mp3',
+        options: {
+          title: ep.title,
+          target_library: 'music',
+          destination: 'music',
+        },
+      });
+      setGrabStatus(`Queued "${ep.title}" for server download → Music library.`);
     } catch (err) {
-      setGrabStatus(err instanceof Error ? err.message : 'Download requires MediaGrabber connection.');
+      setGrabStatus(err instanceof Error ? err.message : 'Unable to queue podcast episode download.');
     }
   };
 

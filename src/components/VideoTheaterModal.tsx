@@ -276,8 +276,13 @@ export const VideoTheaterModal: React.FC<VideoTheaterModalProps> = ({
   const [contrast, setContrast] = useState(1);
   const [saturate, setSaturate] = useState(1);
   const [warmNight, setWarmNight] = useState(0);
+  const [audioBoost, setAudioBoost] = useState<1 | 1.5 | 2 | 2.5>(1);
+  const [aspectFit, setAspectFit] = useState<'fit' | 'fill' | 'cinema'>('fit');
   const [touchSeekFlash, setTouchSeekFlash] = useState<'back' | 'fwd' | null>(null);
   const lastTapRef = useRef<{ ts: number; side: 'back' | 'fwd' }>({ ts: 0, side: 'back' });
+  const videoGainNodesRef = useRef<WeakMap<HTMLVideoElement, { ctx: AudioContext; gain: GainNode }>>(
+    new WeakMap()
+  );
 
   // Watch Party popover & live chat state
   const [showPartyPanel, setShowPartyPanel] = useState(false);
@@ -1905,6 +1910,79 @@ export const VideoTheaterModal: React.FC<VideoTheaterModalProps> = ({
                 Reset
               </button>
             </div>
+
+            {/* Dialogue Audio Boost Preamp */}
+            <div className="flex items-center gap-1.5 rounded-lg border border-[#1E293B] bg-[#111622] px-2.5 py-1.5">
+              <Volume2 size={13} className="text-emerald-400" />
+              <span className="text-[#94A3B8]">Audio Boost:</span>
+              {([1, 1.5, 2, 2.5] as const).map((gainVal) => (
+                <button
+                  key={gainVal}
+                  type="button"
+                  onClick={() => {
+                    setAudioBoost(gainVal);
+                    const el = videoRef.current;
+                    if (!el) return;
+                    const existing = videoGainNodesRef.current.get(el);
+                    if (existing) {
+                      if (existing.ctx.state === 'suspended') {
+                        existing.ctx.resume().catch(() => {});
+                      }
+                      existing.gain.gain.value = gainVal;
+                      return;
+                    }
+                    if (gainVal <= 1) return;
+                    try {
+                      const AudioCtx =
+                        window.AudioContext ||
+                        (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+                      const ctx = new AudioCtx();
+                      const src = ctx.createMediaElementSource(el);
+                      const gainNode = ctx.createGain();
+                      gainNode.gain.value = gainVal;
+                      src.connect(gainNode);
+                      gainNode.connect(ctx.destination);
+                      videoGainNodesRef.current.set(el, { ctx, gain: gainNode });
+                    } catch {
+                      // fallback gracefully if element is cross-origin without CORS
+                    }
+                  }}
+                  className={`rounded px-2 py-0.5 font-mono-data tabular-nums transition-colors ${
+                    audioBoost === gainVal
+                      ? 'bg-emerald-500 font-semibold text-[#07090F]'
+                      : 'bg-[#1E293B] text-[#CBD5E1] hover:text-white'
+                  }`}
+                >
+                  {Math.round(gainVal * 100)}%
+                </button>
+              ))}
+            </div>
+
+            {/* Video Aspect Fit / Crop Modes */}
+            <div className="flex items-center gap-1.5 rounded-lg border border-[#1E293B] bg-[#111622] px-2.5 py-1.5">
+              <Maximize2 size={12} className="text-[#38BDF8]" />
+              <span className="text-[#94A3B8]">Aspect:</span>
+              {(
+                [
+                  ['fit', 'Fit'],
+                  ['fill', 'Fill Crop'],
+                  ['cinema', '21:9 Cinema'],
+                ] as const
+              ).map(([modeKey, label]) => (
+                <button
+                  key={modeKey}
+                  type="button"
+                  onClick={() => setAspectFit(modeKey)}
+                  className={`rounded px-2 py-0.5 transition-colors whitespace-nowrap ${
+                    aspectFit === modeKey
+                      ? 'bg-[#2563EB] font-semibold text-white'
+                      : 'bg-[#1E293B] text-[#CBD5E1] hover:text-white'
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
           </div>
 
           {/* Saved Bookmarks & Chapters Pills */}
@@ -2356,7 +2434,13 @@ export const VideoTheaterModal: React.FC<VideoTheaterModalProps> = ({
               }}
               onTimeUpdate={handleTimeUpdate}
               onError={handleVideoError}
-              className="max-h-[75vh] w-full rounded-lg bg-black shadow-2xl"
+              className={`max-h-[75vh] w-full rounded-lg bg-black shadow-2xl ${
+                aspectFit === 'fill'
+                  ? 'h-[75vh] object-cover'
+                  : aspectFit === 'cinema'
+                  ? 'aspect-[21/9] object-cover'
+                  : 'object-contain'
+              }`}
             >
               {activeTrackUrl && subtitlesEnabled && !customSubtitleOverlayActive && (
                 <track kind="subtitles" src={activeTrackUrl} default label="Subtitles" />

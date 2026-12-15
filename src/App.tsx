@@ -376,6 +376,7 @@ export default function App() {
   const [shuffle, setShuffle] = useState(false);
   const [repeatMode, setRepeatMode] = useState<'off' | 'all' | 'one'>('off');
   const [audiobookRate, setAudiobookRate] = useState(1);
+  const [musicPlaybackRate, setMusicPlaybackRate] = useState(1);
 
   const [lyricsCache, setLyricsCache] = useState<Record<string, string>>({});
   const [isFetchingLyrics, setIsFetchingLyrics] = useState(false);
@@ -1838,7 +1839,12 @@ export default function App() {
         if (needsAudioTranscode) {
           audioTranscodedRef.current = track.id;
         }
-        el.playbackRate = track.kind === 'audiobook' ? audiobookRate : 1;
+        el.playbackRate =
+          track.kind === 'audiobook'
+            ? audiobookRate
+            : track.kind === 'music'
+            ? musicPlaybackRate
+            : 1;
         el.muted = audioMuted;
         if (track.kind !== 'music' || audioDsp.eqSettings.crossfadeSec <= 0) {
           el.volume = audioVolume;
@@ -1882,6 +1888,7 @@ export default function App() {
     },
     [
       audiobookRate,
+      musicPlaybackRate,
       audioDsp,
       audioMuted,
       audioSession?.item?.id,
@@ -2191,9 +2198,13 @@ export default function App() {
 
   useEffect(() => {
     const el = audioRef.current;
-    if (!el || audioSession?.mode !== 'audiobook') return;
-    el.playbackRate = audiobookRate;
-  }, [audiobookRate, audioSession?.mode]);
+    if (!el || !audioSession) return;
+    if (audioSession.mode === 'audiobook') {
+      el.playbackRate = audiobookRate;
+    } else if (audioSession.mode === 'music') {
+      el.playbackRate = musicPlaybackRate;
+    }
+  }, [audiobookRate, musicPlaybackRate, audioSession?.mode]);
 
   // Phone-to-TV Remote Control heartbeat & incoming SSE command handler
   useEffect(() => {
@@ -3510,6 +3521,8 @@ export default function App() {
               analyserRef={audioDsp.analyserRef}
               crossfadeSec={audioDsp.eqSettings.crossfadeSec}
               onChangeCrossfadeSec={audioDsp.setCrossfadeSec}
+              musicPlaybackRate={musicPlaybackRate}
+              onChangeMusicPlaybackRate={setMusicPlaybackRate}
               onToggleFavorite={handleToggleFavoriteMedia}
               onSavePlaylist={handleSaveMusicPlaylist}
               onDeletePlaylist={handleDeleteMusicPlaylist}
@@ -3685,6 +3698,8 @@ export default function App() {
                   analyserRef={audioDsp.analyserRef}
                   crossfadeSec={audioDsp.eqSettings.crossfadeSec}
                   onChangeCrossfadeSec={audioDsp.setCrossfadeSec}
+                  musicPlaybackRate={musicPlaybackRate}
+                  onChangeMusicPlaybackRate={setMusicPlaybackRate}
                   onToggleFavorite={handleToggleFavoriteMedia}
                   onSavePlaylist={handleSaveMusicPlaylist}
                   onDeletePlaylist={handleDeleteMusicPlaylist}
@@ -4137,6 +4152,8 @@ export default function App() {
         activeProfileId={activeProfile.id}
         audiobookRate={audiobookRate}
         onChangeAudiobookRate={setAudiobookRate}
+        musicPlaybackRate={musicPlaybackRate}
+        onChangeMusicPlaybackRate={setMusicPlaybackRate}
         eqActive={audioDsp.eqSettings.enabled}
         crossfadeSec={audioDsp.eqSettings.crossfadeSec}
         vocalReducer={audioDsp.eqSettings.vocalReducer}

@@ -61,6 +61,8 @@ interface SpotifyFullPlayerModalProps {
   activeProfileId?: string;
   audiobookRate?: number;
   onChangeAudiobookRate?: (rate: number) => void;
+  musicPlaybackRate?: number;
+  onChangeMusicPlaybackRate?: (rate: number) => void;
   onClose: () => void;
   onTogglePlay: () => void;
   onNext: () => void;
@@ -104,6 +106,8 @@ export const SpotifyFullPlayerModal: React.FC<SpotifyFullPlayerModalProps> = ({
   activeProfileId = 'default',
   audiobookRate = 1,
   onChangeAudiobookRate,
+  musicPlaybackRate = 1,
+  onChangeMusicPlaybackRate,
   onClose,
   onTogglePlay,
   onNext,
@@ -136,6 +140,8 @@ export const SpotifyFullPlayerModal: React.FC<SpotifyFullPlayerModalProps> = ({
   const [visualStageMode, setVisualStageMode] = useState<'artwork' | AudioVisualizerMode>('artwork');
   const [chapters, setChapters] = useState<MediaChapter[]>([]);
   const [bookmarks, setBookmarks] = useState<MediaBookmark[]>([]);
+  const [lyricsAutoScroll, setLyricsAutoScroll] = useState(true);
+  const lyricRowRefs = useRef<Map<number, HTMLButtonElement>>(new Map());
 
   const trackId = session?.item?.id;
   const trackIsLocal = session?.item?.isLocal;
@@ -164,6 +170,12 @@ export const SpotifyFullPlayerModal: React.FC<SpotifyFullPlayerModalProps> = ({
     }
     return idx;
   }, [parsedLyrics, currentTime]);
+
+  useEffect(() => {
+    if (!isOpen || rightPanel !== 'lyrics' || !lyricsAutoScroll || activeLyricIdx < 0) return;
+    const rowEl = lyricRowRefs.current.get(activeLyricIdx);
+    rowEl?.scrollIntoView({ block: 'center', behavior: 'smooth' });
+  }, [isOpen, rightPanel, lyricsAutoScroll, activeLyricIdx]);
 
   if (!isOpen || !session || !session.item || session.mode === 'radio') {
     return null;
@@ -700,6 +712,21 @@ export const SpotifyFullPlayerModal: React.FC<SpotifyFullPlayerModalProps> = ({
                   <option value={2} className="bg-[#0A0D14]">2.0x</option>
                 </select>
               )}
+              {!isAudiobook && onChangeMusicPlaybackRate && (
+                <select
+                  aria-label="Music Tempo Speed"
+                  value={musicPlaybackRate}
+                  onChange={(e) => onChangeMusicPlaybackRate(Number(e.target.value))}
+                  className="h-7 rounded-lg border border-white/15 bg-black/45 px-2 font-mono-data text-xs text-[#E2E8F0]"
+                >
+                  <option value={0.8} className="bg-[#0A0D14]">0.8x</option>
+                  <option value={0.9} className="bg-[#0A0D14]">0.9x</option>
+                  <option value={1} className="bg-[#0A0D14]">1.0x</option>
+                  <option value={1.1} className="bg-[#0A0D14]">1.1x</option>
+                  <option value={1.25} className="bg-[#0A0D14]">1.25x</option>
+                  <option value={1.5} className="bg-[#0A0D14]">1.5x</option>
+                </select>
+              )}
             </div>
           </div>
         </div>
@@ -745,6 +772,19 @@ export const SpotifyFullPlayerModal: React.FC<SpotifyFullPlayerModalProps> = ({
                 >
                   <Sparkles size={11} />
                   Similar Mix
+                </button>
+              )}
+              {rightPanel === 'lyrics' && parsedLyrics.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setLyricsAutoScroll((v) => !v)}
+                  className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] font-medium ${
+                    lyricsAutoScroll
+                      ? 'border-[#06B6D4]/50 bg-[#06B6D4]/15 text-[#67E8F9]'
+                      : 'border-white/15 bg-white/5 text-[#94A3B8] hover:text-white'
+                  }`}
+                >
+                  {lyricsAutoScroll ? 'Follow On' : 'Follow Off'}
                 </button>
               )}
               {rightPanel === 'lyrics' && onFetchLyrics && !isAudiobook && (
@@ -953,6 +993,10 @@ export const SpotifyFullPlayerModal: React.FC<SpotifyFullPlayerModalProps> = ({
                   return (
                     <button
                       key={`${line.timeSec}_${idx}`}
+                      ref={(node) => {
+                        if (node) lyricRowRefs.current.set(idx, node);
+                        else lyricRowRefs.current.delete(idx);
+                      }}
                       type="button"
                       onClick={() => onSeek(line.timeSec)}
                       className={`flex w-full items-baseline gap-3 rounded-xl px-3 py-2 text-left transition-colors ${

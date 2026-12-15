@@ -83,6 +83,8 @@ interface MusicViewProps {
   analyserRef?: React.RefObject<AnalyserNode | null>;
   crossfadeSec?: number;
   onChangeCrossfadeSec?: (sec: number) => void;
+  musicPlaybackRate?: number;
+  onChangeMusicPlaybackRate?: (rate: number) => void;
   onToggleFavorite?: (track: MediaItem) => void;
   onSavePlaylist?: (payload: Partial<MediaCollection> & { name: string }) => Promise<void>;
   onDeletePlaylist?: (id: string) => Promise<void>;
@@ -169,6 +171,8 @@ export const MusicView: React.FC<MusicViewProps> = React.memo(({
   analyserRef,
   crossfadeSec = 2,
   onChangeCrossfadeSec,
+  musicPlaybackRate = 1,
+  onChangeMusicPlaybackRate,
   onToggleFavorite,
   onSavePlaylist,
   onDeletePlaylist,
@@ -227,6 +231,8 @@ export const MusicView: React.FC<MusicViewProps> = React.memo(({
   const [newPlaylistName, setNewPlaylistName] = useState('');
   const [playlistStatus, setPlaylistStatus] = useState<string | null>(null);
   const [albumQueueNotice, setAlbumQueueNotice] = useState<string | null>(null);
+  const [lyricsAutoScroll, setLyricsAutoScroll] = useState(true);
+  const lyricRowRefs = useRef<Map<number, HTMLButtonElement>>(new Map());
   const lrcInputRef = useRef<HTMLInputElement | null>(null);
   const m3uInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -606,6 +612,12 @@ export const MusicView: React.FC<MusicViewProps> = React.memo(({
     }
     return idx;
   }, [parsedLyrics, liveAudioTime]);
+
+  useEffect(() => {
+    if (tab !== 'lyrics' || !lyricsAutoScroll || activeLyricIdx < 0) return;
+    const rowEl = lyricRowRefs.current.get(activeLyricIdx);
+    rowEl?.scrollIntoView({ block: 'center', behavior: 'smooth' });
+  }, [tab, lyricsAutoScroll, activeLyricIdx]);
 
   const favoriteSet = useMemo(() => new Set(favoriteIds), [favoriteIds]);
   const favoriteTracks = useMemo(
@@ -2625,18 +2637,54 @@ export const MusicView: React.FC<MusicViewProps> = React.memo(({
                       </div>
                     </div>
                   )}
+                  {onChangeMusicPlaybackRate && (
+                    <div className="flex items-center justify-between gap-2 pt-1 text-[11px] text-[#94A3B8]">
+                      <span>Tempo</span>
+                      <div className="flex flex-wrap items-center gap-1">
+                        {[0.8, 0.9, 1, 1.1, 1.25, 1.5].map((rate) => (
+                          <button
+                            key={rate}
+                            type="button"
+                            onClick={() => onChangeMusicPlaybackRate(rate)}
+                            className={`font-mono-data rounded px-1.5 py-0.5 transition-colors ${
+                              (musicPlaybackRate ?? 1) === rate
+                                ? 'bg-[#06B6D4] font-semibold text-[#07090F]'
+                                : 'bg-white/5 text-[#CBD5E1] hover:bg-white/10'
+                            }`}
+                          >
+                            {rate === 1 ? '1.0x' : `${rate}x`}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
                 </div>
               )}
             </div>
 
             <div className="lg:col-span-8">
-              <div className="mb-4 flex items-center justify-between border-b border-white/10 pb-3">
+              <div className="mb-4 flex flex-wrap items-center justify-between gap-2 border-b border-white/10 pb-3">
                 <h3 className="font-display text-base font-semibold text-white">
                   Synchronized Lyrics
                 </h3>
-                <span className="font-mono-data text-xs text-[#94A3B8]">
-                  LRCLIB + Embedded + .lrc · Click line to seek
-                </span>
+                <div className="flex items-center gap-3">
+                  <span className="font-mono-data text-xs text-[#94A3B8]">
+                    LRCLIB + Embedded + .lrc · Click line to seek
+                  </span>
+                  {parsedLyrics.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setLyricsAutoScroll((v) => !v)}
+                      className={`rounded-md border px-2.5 py-1 text-[11px] font-medium whitespace-nowrap shrink-0 ${
+                        lyricsAutoScroll
+                          ? 'border-[#06B6D4]/50 bg-[#06B6D4]/15 text-[#67E8F9]'
+                          : 'border-white/15 bg-white/5 text-[#94A3B8] hover:text-white'
+                      }`}
+                    >
+                      {lyricsAutoScroll ? 'Auto-Follow On' : 'Auto-Follow Off'}
+                    </button>
+                  )}
+                </div>
               </div>
 
               {!activeTrack ? (
@@ -2651,6 +2699,10 @@ export const MusicView: React.FC<MusicViewProps> = React.memo(({
                     return (
                       <button
                         key={`${line.timeSec}_${i}`}
+                        ref={(node) => {
+                          if (node) lyricRowRefs.current.set(i, node);
+                          else lyricRowRefs.current.delete(i);
+                        }}
                         type="button"
                         onClick={() => onSeekTo(line.timeSec)}
                         className={`flex w-full items-baseline gap-4 rounded-xl px-4 py-2.5 text-left transition-all ${

@@ -453,6 +453,27 @@ async function startServer() {
       return;
     }
 
+    let parsedTarget: URL;
+    try {
+      parsedTarget = new URL(targetUrl);
+      const h = parsedTarget.hostname.trim().toLowerCase().replace(/^\[|\]$/g, '');
+      if (
+        !h ||
+        h === 'metadata.google.internal' ||
+        h === 'metadata.goog' ||
+        h === '0.0.0.0' ||
+        h.endsWith('.internal') ||
+        h.startsWith('169.254.') ||
+        h.startsWith('fe80:')
+      ) {
+        res.status(403).json({ error: 'Blocked internal or metadata relay host.' });
+        return;
+      }
+    } catch {
+      res.status(400).json({ error: 'Invalid relay URL.' });
+      return;
+    }
+
     try {
       const headers: Record<string, string> = {};
       if (req.headers.authorization) {
@@ -462,9 +483,10 @@ async function startServer() {
         headers['Content-Type'] = String(req.headers['content-type']);
       }
 
-      const upstreamRes = await fetch(targetUrl, {
+      const upstreamRes = await fetch(parsedTarget.toString(), {
         method: req.method,
         headers,
+        redirect: 'manual',
         body:
           req.method !== 'GET' && req.method !== 'HEAD' && req.body
             ? JSON.stringify(req.body)
@@ -8802,6 +8824,7 @@ async function startServer() {
     DATA_DIR,
     writeJsonAtomic,
     loadServerConfig,
+    saveServerConfig,
     resolveBinaryPath,
     scanAllServerLibraries,
     organizeShortsIntoGallery: runOrganizeShorts,
@@ -8815,6 +8838,7 @@ async function startServer() {
     DATA_DIR,
     writeJsonAtomic,
     loadServerConfig,
+    saveServerConfig,
     resolveBinaryPath,
     scanAllServerLibraries,
     organizeShortsIntoGallery: runOrganizeShorts,
@@ -8828,6 +8852,7 @@ async function startServer() {
     DATA_DIR,
     writeJsonAtomic,
     loadServerConfig,
+    saveServerConfig,
     resolveBinaryPath,
     scanAllServerLibraries,
     organizeShortsIntoGallery: runOrganizeShorts,

@@ -449,18 +449,31 @@ export interface RadioNowPlaying {
   updatedAt: string;
 }
 
+export type GrabTargetLibrary = 'youtube' | 'gallery' | 'music' | 'movies' | 'books';
+
+export type GrabFormatPreset =
+  | 'best-mp4'
+  | '1080p-mp4'
+  | '720p-mp4'
+  | 'audio-mp3'
+  | 'shorts-vertical'
+  | 'direct-file';
+
 export interface GrabRequest {
   url?: string;
   urls?: string[];
-  mode: 'video' | 'audio';
-  target_library?: 'youtube' | 'gallery';
+  mode: 'video' | 'audio' | 'direct';
+  target_library?: GrabTargetLibrary;
+  format_preset?: GrabFormatPreset;
+  destination_engine?: 'auto' | 'server' | 'bridge';
   options?: {
     embed_subtitles?: boolean;
     sponsorblock?: boolean;
     playlist_mode?: 'single' | 'playlist';
-    target_library?: 'youtube' | 'gallery';
-    destination?: 'youtube' | 'gallery';
+    target_library?: GrabTargetLibrary;
+    destination?: GrabTargetLibrary;
     is_short?: boolean;
+    title?: string;
   };
 }
 
@@ -1285,3 +1298,34 @@ export interface CastDeviceInfo {
   host?: string;
 }
 
+export interface ServerGrabJob {
+  id: string;
+  url: string;
+  title: string;
+  mode: 'video' | 'audio' | 'direct';
+  formatPreset: GrabFormatPreset;
+  targetLibrary: GrabTargetLibrary;
+  engine: 'direct' | 'yt-dlp' | 'bridge';
+  status: 'queued' | 'downloading' | 'processing' | 'completed' | 'failed' | 'cancelled';
+  progressPct: number;
+  downloadedBytes: number;
+  totalBytes?: number;
+  speedText?: string;
+  etaText?: string;
+  filename?: string;
+  targetDir?: string;
+  error?: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface ServerGrabStatusResponse {
+  jobs: ServerGrabJob[];
+  ytDlp: {
+    available: boolean;
+    command: string | null;
+  };
+  ffmpegAvailable: boolean;
+  targetDirs: Partial<Record<GrabTargetLibrary, string>>;
+  bridgeConfigured: boolean;
+}

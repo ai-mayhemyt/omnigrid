@@ -850,13 +850,47 @@ export async function grabMedia(
   settings: BridgeSettings,
   payload: GrabRequest
 ): Promise<Record<string, unknown>> {
-  return bridgeFetch<Record<string, unknown>>(settings, '/api/omnigrid/grab', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify(payload),
-  });
+  const engine = payload.destination_engine || 'auto';
+  const hasBridge = Boolean(settings.serverUrl?.trim());
+
+  const runBuiltInServerGrab = async () => {
+    const res = await fetch('/api/server/grab', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const data = (await res.json().catch(() => ({}))) as Record<string, unknown> & { error?: string };
+    if (!res.ok) {
+      throw new Error(data.error || `Server grab failed (${res.status})`);
+    }
+    return data;
+  };
+
+  if (engine === 'server' || !hasBridge) {
+    return runBuiltInServerGrab();
+  }
+
+  if (engine === 'bridge') {
+    return bridgeFetch<Record<string, unknown>>(settings, '/api/omnigrid/grab', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(payload),
+    });
+  }
+
+  try {
+    return await bridgeFetch<Record<string, unknown>>(settings, '/api/omnigrid/grab', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(payload),
+    });
+  } catch {
+    return runBuiltInServerGrab();
+  }
 }
 
 export interface OrganizeShortsResponse {

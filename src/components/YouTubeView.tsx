@@ -135,6 +135,7 @@ export const YouTubeView: React.FC<YouTubeViewProps> = ({
   const [recentSort, setRecentSort] = useState<'recent' | 'title' | 'size'>('recent');
   const [activeEmbed, setActiveEmbed] = useState<ActiveEmbed | null>(null);
   const [grabStatusMap, setGrabStatusMap] = useState<Record<string, 'queued' | 'error'>>({});
+  const [grabNotice, setGrabNotice] = useState<string | null>(null);
 
   const attemptedFolderSyncRef = useRef<Set<string>>(new Set());
 
@@ -375,32 +376,45 @@ export const YouTubeView: React.FC<YouTubeViewProps> = ({
     }
   };
 
-  const handleGrabToMediaGrabber = async (videoUrl: string, key: string, title?: string) => {
-    if (!connectedServer) {
-      setAddError('Connect your MediaGrabber server in Settings to send downloads remotely.');
-      return;
-    }
+  const handleGrabToMediaGrabber = async (
+    videoUrl: string,
+    key: string,
+    title?: string,
+    mode: 'video' | 'audio' = 'video'
+  ) => {
+    setAddError(null);
+    setGrabNotice(null);
     const isShort =
-      isShortOrSocialVideoUrl(videoUrl) || (title ? /#shorts?\b/i.test(title) : false);
-    const targetLibrary: 'gallery' | 'youtube' = isShort ? 'gallery' : 'youtube';
+      mode === 'video' &&
+      (isShortOrSocialVideoUrl(videoUrl) || (title ? /#shorts?\b/i.test(title) : false));
+    const targetLibrary: 'gallery' | 'youtube' | 'music' =
+      mode === 'audio' ? 'music' : isShort ? 'gallery' : 'youtube';
     try {
       await grabMedia(bridgeSettings, {
         url: videoUrl,
-        mode: 'video',
+        mode,
         target_library: targetLibrary,
+        format_preset: mode === 'audio' ? 'audio-mp3' : isShort ? 'shorts-vertical' : 'best-mp4',
         options: {
-          embed_subtitles: true,
-          sponsorblock: true,
+          embed_subtitles: mode === 'video',
+          sponsorblock: mode === 'video',
           playlist_mode: 'single',
           target_library: targetLibrary,
           destination: targetLibrary,
           is_short: isShort,
+          title,
         },
       });
       setGrabStatusMap((prev) => ({ ...prev, [key]: 'queued' }));
+      setGrabNotice(
+        `Queued ${title ? `"${title}"` : 'video'} to ${
+          connectedServer?.can_download ? 'MediaGrabber Bridge' : 'OmniGrid Server'
+        } (${targetLibrary}).`
+      );
       setTimeout(() => onRefreshCatalog(), 3000);
-    } catch {
+    } catch (err) {
       setGrabStatusMap((prev) => ({ ...prev, [key]: 'error' }));
+      setAddError(err instanceof Error ? err.message : 'Grab to Server failed.');
     }
   };
 
@@ -592,6 +606,19 @@ export const YouTubeView: React.FC<YouTubeViewProps> = ({
             <div className="flex items-center gap-2 rounded-xl border border-red-500/30 bg-red-950/25 px-4 py-3 text-xs text-red-200">
               <AlertCircle size={15} className="shrink-0 text-red-400" />
               <span>{addError}</span>
+            </div>
+          )}
+
+          {grabNotice && (
+            <div className="flex items-center justify-between gap-2 rounded-xl border border-emerald-500/30 bg-emerald-950/20 px-4 py-3 text-xs text-emerald-200">
+              <span>{grabNotice}</span>
+              <button
+                type="button"
+                onClick={() => setGrabNotice(null)}
+                className="text-emerald-300 hover:text-white"
+              >
+                Dismiss
+              </button>
             </div>
           )}
 
@@ -1767,7 +1794,8 @@ export const YouTubeView: React.FC<YouTubeViewProps> = ({
                   handleGrabToMediaGrabber(
                     activeEmbed.url,
                     activeEmbed.videoId,
-                    activeEmbed.title
+                    activeEmbed.title,
+                    'video'
                   )
                 }
                 className="inline-flex items-center gap-1.5 rounded-lg bg-[#2563EB] px-3.5 py-1.5 text-xs font-medium text-white hover:bg-[#1D4ED8] whitespace-nowrap shrink-0"
@@ -1775,12 +1803,37 @@ export const YouTubeView: React.FC<YouTubeViewProps> = ({
                 {grabStatusMap[activeEmbed.videoId] === 'queued' ? (
                   <>
                     <Check size={14} />
-                    Queued in MediaGrabber
+                    Queued on Server
                   </>
                 ) : (
                   <>
                     <DownloadCloud size={14} />
-                    Grab to Server
+                    Grab MP4
+                  </>
+                )}
+              </button>
+
+              <button
+                type="button"
+                onClick={() =>
+                  handleGrabToMediaGrabber(
+                    activeEmbed.url,
+                    `${activeEmbed.videoId}_mp3`,
+                    activeEmbed.title,
+                    'audio'
+                  )
+                }
+                className="inline-flex items-center gap-1.5 rounded-lg border border-[#1E293B] bg-[#111622] px-3 py-1.5 text-xs font-medium text-[#F1F5F9] hover:border-[#06B6D4] whitespace-nowrap shrink-0"
+              >
+                {grabStatusMap[`${activeEmbed.videoId}_mp3`] === 'queued' ? (
+                  <>
+                    <Check size={14} className="text-emerald-400" />
+                    MP3 Queued
+                  </>
+                ) : (
+                  <>
+                    <DownloadCloud size={14} />
+                    Grab MP3
                   </>
                 )}
               </button>
@@ -2035,7 +2088,7 @@ const VideoFeedCard: React.FC<VideoFeedCardProps> = ({
         <button
           type="button"
           onClick={onGrab}
-          className={`inline-flex items-center gap-1 text-xs font-medium ${
+          className={`inline-flex items-center gap-1 text-xs font-medium whitespace-nowrap shrink-0 ${
             grabStatus === 'queued'
               ? 'text-emerald-400'
               : grabStatus === 'error'
@@ -2047,6 +2100,11 @@ const VideoFeedCard: React.FC<VideoFeedCardProps> = ({
             <>
               <Check size={12} />
               Queued
+            </>
+          ) : grabStatus === 'error' ? (
+            <>
+              <DownloadCloud size={12} />
+              Retry Grab
             </>
           ) : (
             <>
