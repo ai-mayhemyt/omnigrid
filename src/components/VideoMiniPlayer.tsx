@@ -62,7 +62,7 @@ export const VideoMiniPlayer: React.FC<VideoMiniPlayerProps> = ({
 
   return (
     <div
-      className="fixed right-4 bottom-24 z-40 w-80 overflow-hidden rounded-2xl border border-[#334155] bg-[#07090F] shadow-2xl lg:bottom-20"
+      className="fixed right-3 bottom-[calc(4.5rem+env(safe-area-inset-bottom,0px))] z-40 w-64 sm:w-80 max-w-[calc(100vw-1.5rem)] overflow-hidden rounded-2xl border border-[#334155] bg-[#07090F] shadow-2xl lg:right-4 lg:bottom-20"
       style={{ transform: `translate3d(${offset.x}px, ${offset.y}px, 0)` }}
     >
       <div
@@ -74,7 +74,7 @@ export const VideoMiniPlayer: React.FC<VideoMiniPlayerProps> = ({
             origY: offset.y,
           };
         }}
-        className="flex cursor-grab items-center justify-between gap-2 border-b border-[#1E293B] bg-[#0B0F18] px-3 py-2 active:cursor-grabbing"
+        className="flex touch-none cursor-grab items-center justify-between gap-2 border-b border-[#1E293B] bg-[#0B0F18] px-3 py-2 active:cursor-grabbing"
       >
         <div className="flex min-w-0 items-center gap-1.5">
           <Move size={13} className="shrink-0 text-[#94A3B8]" />
@@ -85,7 +85,7 @@ export const VideoMiniPlayer: React.FC<VideoMiniPlayerProps> = ({
             type="button"
             onClick={() => onExpand(videoRef.current?.currentTime || resumeTimeSec)}
             aria-label="Expand Mini-Player"
-            className="flex h-6 w-6 items-center justify-center rounded-md text-[#94A3B8] hover:bg-[#1E293B] hover:text-white"
+            className="flex h-8 w-8 sm:h-6 sm:w-6 items-center justify-center rounded-md text-[#94A3B8] hover:bg-[#1E293B] hover:text-white"
           >
             <Maximize2 size={13} />
           </button>
@@ -93,7 +93,7 @@ export const VideoMiniPlayer: React.FC<VideoMiniPlayerProps> = ({
             type="button"
             onClick={onClose}
             aria-label="Close Mini-Player"
-            className="flex h-6 w-6 items-center justify-center rounded-md text-[#94A3B8] hover:bg-[#1E293B] hover:text-white"
+            className="flex h-8 w-8 sm:h-6 sm:w-6 items-center justify-center rounded-md text-[#94A3B8] hover:bg-[#1E293B] hover:text-white"
           >
             <X size={13} />
           </button>

@@ -2186,7 +2186,7 @@ export const LiveTvView: React.FC<LiveTvViewProps> = ({
                 value={customLogo}
                 onChange={(e) => setCustomLogo(e.target.value)}
                 placeholder="Optional Channel Logo URL"
-                className="h-9 min-w-[260px] flex-1 rounded-lg border border-[#1E293B] bg-[#0A0D14] px-3 font-mono-data text-xs text-[#F1F5F9]"
+                className="h-9 min-w-0 w-full flex-1 rounded-lg border border-[#1E293B] bg-[#0A0D14] px-3 font-mono-data text-xs text-[#F1F5F9] sm:min-w-[260px]"
               />
               <button
                 type="submit"
@@ -2244,14 +2244,14 @@ export const LiveTvView: React.FC<LiveTvViewProps> = ({
           aria-modal="true"
           aria-label={activeChannel.name}
         >
-          <div className="flex items-center justify-between gap-4 border-b border-[#1E293B] px-5 py-3">
+          <div className="flex flex-wrap items-center justify-between gap-2.5 border-b border-[#1E293B] px-3 pt-[max(0.75rem,env(safe-area-inset-top))] pb-3 sm:px-5">
             <div className="flex min-w-0 items-center gap-3">
               <span className="inline-flex items-center gap-1 rounded bg-[#2563EB] px-2 py-0.5 text-[10px] font-bold tracking-wide text-white">
                 <Radio size={11} />
                 LIVE TV
               </span>
               <div className="min-w-0">
-                <p className="truncate font-display text-base font-semibold text-white">
+                <p className="truncate font-display text-sm font-semibold text-white sm:text-base">
                   {activeChannel.number ? `${activeChannel.number} · ` : ''}
                   {activeChannel.name}
                 </p>
@@ -2263,7 +2263,7 @@ export const LiveTvView: React.FC<LiveTvViewProps> = ({
               </div>
             </div>
 
-            <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <div className="flex max-w-full items-center gap-2 overflow-x-auto no-scrollbar shrink-0 sm:flex-wrap">
               {surfChannels.length > 1 && (
                 <div className="flex items-center gap-1 rounded-lg border border-[#1E293B] bg-[#111622] p-0.5 text-xs">
                   <button

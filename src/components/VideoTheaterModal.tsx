@@ -1454,10 +1454,10 @@ export const VideoTheaterModal: React.FC<VideoTheaterModalProps> = ({
       aria-label={`Playing ${getCleanMediaTitle(activeVideo)}`}
     >
       {/* Top Player Bar */}
-      <div className="flex flex-wrap items-center justify-between gap-4 border-b border-[#1E293B] px-5 pt-[max(0.75rem,env(safe-area-inset-top))] pb-3">
+      <div className="flex flex-wrap items-center justify-between gap-2.5 border-b border-[#1E293B] px-3 pt-[max(0.75rem,env(safe-area-inset-top))] pb-2.5 sm:px-5 sm:pb-3">
         <div className="min-w-0 flex-1">
           <div className="flex items-center gap-2.5">
-            <p className="truncate font-display text-base font-semibold text-[#F1F5F9]">
+            <p className="truncate font-display text-sm font-semibold text-[#F1F5F9] sm:text-base">
               {getCleanMediaTitle(activeVideo)}
             </p>
             {activeVideo.year && (
@@ -1480,7 +1480,7 @@ export const VideoTheaterModal: React.FC<VideoTheaterModalProps> = ({
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2 shrink-0">
+        <div className="flex max-w-full items-center gap-2 overflow-x-auto no-scrollbar shrink-0 sm:flex-wrap">
           {canTranscode && (
             <div className="flex items-center gap-1.5">
               <Cpu size={14} className={isTranscoding ? 'text-[#38BDF8]' : 'text-[#94A3B8]'} />
@@ -2612,7 +2612,7 @@ export const VideoTheaterModal: React.FC<VideoTheaterModalProps> = ({
       {showIdentify && (
         <form
           onSubmit={handleIdentifySubmit}
-          className="flex flex-wrap items-center gap-3 border-b border-[#1E293B] bg-[#0B0F18] px-5 py-2.5"
+          className="flex flex-wrap items-center gap-2.5 border-b border-[#1E293B] bg-[#0B0F18] px-3 py-2.5 sm:px-5"
         >
           <span className="text-xs font-medium text-[#94A3B8]">Identify Title:</span>
           <input
@@ -2620,7 +2620,7 @@ export const VideoTheaterModal: React.FC<VideoTheaterModalProps> = ({
             value={identifyQuery}
             onChange={(e) => setIdentifyQuery(e.target.value)}
             placeholder="Exact movie or show name..."
-            className="h-8 min-w-[200px] flex-1 rounded-lg border border-[#1E293B] bg-[#111622] px-3 text-xs text-[#F1F5F9]"
+            className="h-8 min-w-0 w-full flex-1 rounded-lg border border-[#1E293B] bg-[#111622] px-3 text-xs text-[#F1F5F9] sm:min-w-[200px]"
           />
           <input
             type="text"
@@ -2642,8 +2642,8 @@ export const VideoTheaterModal: React.FC<VideoTheaterModalProps> = ({
       )}
 
       {/* Video & Episode Queue */}
-      <div className="flex min-h-0 flex-1 flex-col lg:flex-row">
-        <div className="flex flex-1 flex-col items-center justify-center bg-black p-4">
+      <div className="flex min-h-0 flex-1 flex-col lg:flex-row overflow-y-auto lg:overflow-hidden">
+        <div className="flex flex-1 flex-col items-center justify-center bg-black p-2 sm:p-4">
           {playbackError && (
             <div className="mb-3 flex max-w-2xl flex-wrap items-center justify-between gap-2.5 rounded-lg border border-red-500/30 bg-red-950/30 px-4 py-2.5 text-xs text-red-200">
               <div className="flex items-center gap-2">
@@ -2793,9 +2793,9 @@ export const VideoTheaterModal: React.FC<VideoTheaterModalProps> = ({
               }}
               onTimeUpdate={handleTimeUpdate}
               onError={handleVideoError}
-              className={`max-h-[75vh] w-full rounded-lg bg-black shadow-2xl ${
+              className={`max-h-[48dvh] sm:max-h-[75vh] w-full rounded-lg bg-black shadow-2xl ${
                 aspectFit === 'fill'
-                  ? 'h-[75vh] object-cover'
+                  ? 'h-[48dvh] sm:h-[75vh] object-cover'
                   : aspectFit === 'cinema'
                   ? 'aspect-[21/9] object-cover'
                   : 'object-contain'
@@ -3340,12 +3340,29 @@ export const VideoTheaterModal: React.FC<VideoTheaterModalProps> = ({
                   {thumbCues.length > 0 ? 'Timeline & Storyboard' : 'Chapter Timeline'}
                 </span>
                 <div
-                  className="relative h-2.5 flex-1 cursor-pointer rounded-full bg-[#1E293B]"
+                  className="relative h-3 sm:h-2.5 flex-1 cursor-pointer touch-none rounded-full bg-[#1E293B]"
                   onMouseMove={(e) => {
                     const rect = e.currentTarget.getBoundingClientRect();
                     const pct = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
                     setHoverScrubSec(pct * totalKnownDuration);
                     setHoverScrubX(e.clientX - rect.left);
+                  }}
+                  onTouchMove={(e) => {
+                    const touch = e.touches[0];
+                    if (!touch) return;
+                    const rect = e.currentTarget.getBoundingClientRect();
+                    const pct = Math.max(0, Math.min(1, (touch.clientX - rect.left) / rect.width));
+                    setHoverScrubSec(pct * totalKnownDuration);
+                    setHoverScrubX(touch.clientX - rect.left);
+                  }}
+                  onTouchEnd={(e) => {
+                    const touch = e.changedTouches[0];
+                    if (touch) {
+                      const rect = e.currentTarget.getBoundingClientRect();
+                      const pct = Math.max(0, Math.min(1, (touch.clientX - rect.left) / rect.width));
+                      jumpToSeconds(pct * totalKnownDuration);
+                    }
+                    setHoverScrubSec(null);
                   }}
                   onClick={(e) => {
                     const rect = e.currentTarget.getBoundingClientRect();

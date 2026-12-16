@@ -13,11 +13,12 @@ import {
   ExternalLink,
   FastForward,
   Film,
-  Folder,
   FolderOpen,
   Grid,
+  Heart,
   Image as ImageIcon,
   Info,
+  Link2,
   Maximize2,
   Pause,
   Play,
@@ -38,16 +39,19 @@ import {
   ZoomOut,
 } from 'lucide-react';
 import {
+  BridgeSettings,
+  BridgeVerifyResponse,
   MediaGallerySpecs,
   MediaItem,
   ShortsCreatorFeed,
   ShortsFeedVideo,
   YouTubeChannel,
 } from '../types/omnigrid';
-import { fetchShortsCreatorFeed } from '../services/bridge';
+import { fetchShortsCreatorFeed, grabMedia } from '../services/bridge';
 import { fetchGallerySpecs } from '../services/bridge-mega';
 import {
   extractShortsCreatorInfo,
+  extractYouTubeVideoId,
   formatBytes,
   getCleanMediaTitle,
   ShortsCreatorInfo,
@@ -59,12 +63,16 @@ interface ShortsViewProps {
   youtubeShortsCount?: number;
   creatorFeeds: ShortsCreatorFeed[];
   youtubeChannels?: YouTubeChannel[];
+  bridgeSettings?: BridgeSettings;
+  connectedServer?: BridgeVerifyResponse | null;
   isRefreshing?: boolean;
   isOrganizing?: boolean;
   organizeNotice?: string | null;
   onAddCreatorFeed: (feed: ShortsCreatorFeed) => void;
   onRemoveCreatorFeed: (id: string) => void;
   onRefreshCreatorFeed: (feed: ShortsCreatorFeed) => Promise<void>;
+  onAddYouTubeChannel?: (channel: YouTubeChannel) => void;
+  onRefreshYouTubeChannel?: (channel: YouTubeChannel) => Promise<void>;
   onOpenYouTubeChannel?: (query: string) => void;
   onQueueRemoteGrab?: (url: string, title?: string) => void;
   onOpenDetail: (item: MediaItem) => void;
@@ -77,6 +85,9 @@ interface ShortsViewProps {
 }
 
 type ShortsSectionTab = 'shorts' | 'channels' | 'photos';
+type ShortsSourceFilter = 'all' | 'online' | 'local' | 'liked';
+
+const LIKED_SHORTS_KEY = 'omnigrid_liked_shorts_v1';
 
 function normCreatorKey(val: string): string {
   return val.toLowerCase().replace(/^@/, '').replace(/[^a-z0-9]/g, '');
@@ -88,10 +99,39 @@ interface MergedCreatorEntry {
   handle: string;
   platform: ShortsCreatorInfo['platform'];
   feed: ShortsCreatorFeed | null;
+  youtubeChannel?: YouTubeChannel | null;
   localVideos: MediaItem[];
+  onlineShorts: ShortsFeedVideo[];
+  avatarUrl?: string;
+  bannerUrl?: string;
+  subscriberText?: string;
+  description?: string;
   youtubeQuery?: string;
   channelUrl?: string;
 }
+
+type UnifiedShortEntry =
+  | {
+      uid: string;
+      kind: 'local';
+      item: MediaItem;
+      creator: ShortsCreatorInfo;
+      creatorKey: string;
+      avatarUrl?: string;
+      title: string;
+      platform: ShortsCreatorInfo['platform'];
+    }
+  | {
+      uid: string;
+      kind: 'online';
+      short: ShortsFeedVideo;
+      ytId: string | null;
+      creator: ShortsCreatorInfo;
+      creatorKey: string;
+      avatarUrl?: string;
+      title: string;
+      platform: ShortsCreatorInfo['platform'];
+    };
 
 export const ShortsView: React.FC<ShortsViewProps> = ({
   items,
@@ -99,12 +139,16 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
   youtubeShortsCount = 0,
   creatorFeeds,
   youtubeChannels = [],
+  bridgeSettings,
+  connectedServer,
   isRefreshing = false,
   isOrganizing = false,
   organizeNotice = null,
   onAddCreatorFeed,
   onRemoveCreatorFeed,
   onRefreshCreatorFeed,
+  onAddYouTubeChannel,
+  onRefreshYouTubeChannel,
   onOpenYouTubeChannel,
   onQueueRemoteGrab,
   onOpenDetail,
@@ -122,9 +166,23 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
   const [activeTab, setActiveTab] = useState<ShortsSectionTab>('shorts');
   const [shortsLayout, setShortsLayout] = useState<'feed' | 'grid'>('feed');
   const [aspectFilter, setAspectFilter] = useState<'all' | 'portrait' | 'landscape'>('all');
+  const [sourceFilter, setSourceFilter] = useState<ShortsSourceFilter>('all');
   const [shortsSearch, setShortsSearch] = useState('');
   const [platformFilter, setPlatformFilter] = useState<'all' | 'youtube' | 'tiktok' | 'instagram' | 'local'>('all');
   const [creatorFilterKey, setCreatorFilterKey] = useState<string | null>(null);
+  const [likedIds, setLikedIds] = useState<string[]>(() => {
+    try {
+      const raw = localStorage.getItem(LIKED_SHORTS_KEY);
+      return raw ? (JSON.parse(raw) as string[]) : [];
+    } catch {
+      return [];
+    }
+  });
+
+  const [directUrlInput, setDirectUrlInput] = useState('');
+  const [directUrlError, setDirectUrlError] = useState<string | null>(null);
+  const [grabNotice, setGrabNotice] = useState<string | null>(null);
+  const [grabbingIdMap, setGrabbingIdMap] = useState<Record<string, boolean>>({});
 
   const [specsMap, setSpecsMap] = useState<Record<string, MediaGallerySpecs>>({});
   const [inspectSpecsItem, setInspectSpecsItem] = useState<MediaItem | null>(null);
@@ -163,6 +221,23 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
   const feedContainerRef = useRef<HTMLDivElement | null>(null);
   const slideRefs = useRef<Array<HTMLDivElement | null>>([]);
   const videoRefs = useRef<Array<HTMLVideoElement | null>>([]);
+  const touchStartYRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(LIKED_SHORTS_KEY, JSON.stringify(likedIds));
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [likedIds]);
+
+  const likedSet = useMemo(() => new Set(likedIds), [likedIds]);
+
+  const toggleLikeShort = (uid: string) => {
+    setLikedIds((prev) =>
+      prev.includes(uid) ? prev.filter((id) => id !== uid) : [uid, ...prev]
+    );
+  };
 
   // Prefetch specs when aspect filter is active
   useEffect(() => {
@@ -200,9 +275,21 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
     }
   };
 
-  // Group local Shorts + subscribed creator feeds + YouTube channel avatars
+  // Group local Shorts + subscribed creator feeds + followed YouTube channels cleanly
   const mergedCreators = useMemo<MergedCreatorEntry[]>(() => {
     const map = new Map<string, MergedCreatorEntry>();
+
+    const dedupeShorts = (list: ShortsFeedVideo[]): ShortsFeedVideo[] => {
+      const seen = new Set<string>();
+      const out: ShortsFeedVideo[] = [];
+      for (const s of list) {
+        const key = s.videoId || s.url;
+        if (!key || seen.has(key)) continue;
+        seen.add(key);
+        out.push(s);
+      }
+      return out;
+    };
 
     for (const feed of creatorFeeds) {
       const k = normCreatorKey(feed.handle || feed.title) || feed.id.toLowerCase();
@@ -216,10 +303,55 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
         handle: feed.handle.startsWith('@') ? feed.handle : `@${feed.handle}`,
         platform: normPlatform,
         feed,
+        youtubeChannel: null,
         localVideos: [],
+        onlineShorts: dedupeShorts(feed.shorts || []),
+        avatarUrl: feed.avatarUrl,
+        bannerUrl: feed.bannerUrl,
+        subscriberText: feed.subscriberText,
+        description: feed.description,
         youtubeQuery: normPlatform === 'youtube' ? feed.channelId || feed.handle : undefined,
         channelUrl: feed.url,
       });
+    }
+
+    for (const ch of youtubeChannels) {
+      const handleKey = normCreatorKey(ch.handle || ch.title);
+      const titleKey = normCreatorKey(ch.title);
+      let entry =
+        map.get(handleKey) ||
+        map.get(titleKey) ||
+        Array.from(map.values()).find((e) => ch.channelId && e.feed?.channelId === ch.channelId);
+      const chHandle = ch.handle.startsWith('@') ? ch.handle : `@${ch.handle || ch.title}`;
+      const chShorts = ch.shorts || [];
+      if (!entry) {
+        entry = {
+          key: handleKey || ch.channelId.toLowerCase(),
+          name: ch.title,
+          handle: chHandle,
+          platform: 'youtube',
+          feed: null,
+          youtubeChannel: ch,
+          localVideos: [],
+          onlineShorts: dedupeShorts(chShorts),
+          avatarUrl: ch.avatarUrl,
+          bannerUrl: ch.bannerUrl,
+          subscriberText: ch.subscriberText,
+          description: ch.description,
+          youtubeQuery: ch.channelId || ch.handle,
+          channelUrl: ch.url,
+        };
+        map.set(entry.key, entry);
+      } else {
+        entry.youtubeChannel = ch;
+        entry.onlineShorts = dedupeShorts([...entry.onlineShorts, ...chShorts]);
+        if (!entry.avatarUrl) entry.avatarUrl = ch.avatarUrl;
+        if (!entry.bannerUrl) entry.bannerUrl = ch.bannerUrl;
+        if (!entry.subscriberText) entry.subscriberText = ch.subscriberText;
+        if (!entry.description) entry.description = ch.description;
+        if (!entry.youtubeQuery) entry.youtubeQuery = ch.channelId || ch.handle;
+        if (!entry.channelUrl) entry.channelUrl = ch.url;
+      }
     }
 
     for (const item of shortsVideos) {
@@ -233,7 +365,9 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
           handle: info.handle,
           platform: info.platform,
           feed: null,
+          youtubeChannel: null,
           localVideos: [],
+          onlineShorts: [],
           youtubeQuery: info.youtubeQuery,
           channelUrl: info.channelUrl,
         };
@@ -247,10 +381,10 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
     return Array.from(map.values()).sort(
       (a, b) =>
         b.localVideos.length +
-        (b.feed?.shorts.length || 0) -
-        (a.localVideos.length + (a.feed?.shorts.length || 0))
+        b.onlineShorts.length -
+        (a.localVideos.length + a.onlineShorts.length)
     );
-  }, [creatorFeeds, shortsVideos]);
+  }, [creatorFeeds, youtubeChannels, shortsVideos]);
 
   const resolveCreatorAvatar = (info: ShortsCreatorInfo): string | undefined => {
     const k = normCreatorKey(info.handle || info.name);
@@ -275,41 +409,106 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
     [mergedCreators, selectedCreatorKey]
   );
 
-  // Filter Shorts videos by search, platform, aspect ratio & optional creator filter
-  const filteredShorts = useMemo(() => {
-    let base = shortsVideos;
-    if (creatorFilterKey) {
-      base = base.filter((i) => {
-        const info = extractShortsCreatorInfo(i);
-        return normCreatorKey(info.handle || info.name) === creatorFilterKey;
+  // Unified Shorts pool: Local server/picked files + Online YouTube Shorts + Online Creator Feeds
+  const { unifiedShorts, onlineCount } = useMemo(() => {
+    const entries: UnifiedShortEntry[] = [];
+    const seenOnlineIds = new Set<string>();
+
+    for (const item of shortsVideos) {
+      const creator = extractShortsCreatorInfo(item);
+      const creatorKey = normCreatorKey(creator.handle || creator.name) || 'localcreator';
+      entries.push({
+        uid: `local_${item.id}`,
+        kind: 'local',
+        item,
+        creator,
+        creatorKey,
+        avatarUrl: resolveCreatorAvatar(creator),
+        title: getCleanMediaTitle(item),
+        platform: creator.platform,
       });
     }
+
+    for (const creatorEntry of mergedCreators) {
+      if (creatorEntry.youtubeChannel && creatorEntry.youtubeChannel.isFollowing === false) {
+        continue;
+      }
+      for (const s of creatorEntry.onlineShorts) {
+        const key = s.videoId || s.url;
+        if (!key || seenOnlineIds.has(key)) continue;
+        seenOnlineIds.add(key);
+
+        const inferredPlatform: ShortsCreatorInfo['platform'] =
+          s.platform === 'tiktok' || s.platform === 'instagram' || s.platform === 'youtube'
+            ? s.platform
+            : creatorEntry.platform === 'tiktok'
+              ? 'tiktok'
+              : 'youtube';
+
+        const ytId =
+          extractYouTubeVideoId(s.url) ||
+          (/^[A-Za-z0-9_-]{11}$/.test(s.videoId) && inferredPlatform === 'youtube' ? s.videoId : null);
+
+        entries.push({
+          uid: `online_${key}`,
+          kind: 'online',
+          short: s,
+          ytId,
+          creator: {
+            name: creatorEntry.name,
+            handle: creatorEntry.handle,
+            platform: inferredPlatform,
+            channelId: creatorEntry.youtubeChannel?.channelId || creatorEntry.feed?.channelId,
+            youtubeQuery: creatorEntry.youtubeQuery,
+            channelUrl: creatorEntry.channelUrl,
+          },
+          creatorKey: creatorEntry.key,
+          avatarUrl: creatorEntry.avatarUrl,
+          title: s.title,
+          platform: inferredPlatform,
+        });
+      }
+    }
+
+    return { unifiedShorts: entries, onlineCount: seenOnlineIds.size };
+  }, [shortsVideos, mergedCreators]);
+
+  // Filter unified Shorts by source, search, platform, aspect ratio & optional creator filter
+  const filteredShorts = useMemo(() => {
+    let base = unifiedShorts;
+    if (sourceFilter === 'local') {
+      base = base.filter((e) => e.kind === 'local');
+    } else if (sourceFilter === 'online') {
+      base = base.filter((e) => e.kind === 'online');
+    } else if (sourceFilter === 'liked') {
+      base = base.filter((e) => likedSet.has(e.uid));
+    }
+    if (creatorFilterKey) {
+      base = base.filter((e) => e.creatorKey === creatorFilterKey);
+    }
     if (platformFilter !== 'all') {
-      base = base.filter((i) => {
-        const info = extractShortsCreatorInfo(i);
-        return info.platform === platformFilter;
-      });
+      base = base.filter((e) => e.platform === platformFilter);
     }
     const q = shortsSearch.trim().toLowerCase();
     if (q) {
-      base = base.filter((i) => {
-        const info = extractShortsCreatorInfo(i);
-        return (
-          getCleanMediaTitle(i).toLowerCase().includes(q) ||
-          info.name.toLowerCase().includes(q) ||
-          info.handle.toLowerCase().includes(q) ||
-          i.filename.toLowerCase().includes(q)
-        );
-      });
+      base = base.filter(
+        (e) =>
+          e.title.toLowerCase().includes(q) ||
+          e.creator.name.toLowerCase().includes(q) ||
+          e.creator.handle.toLowerCase().includes(q) ||
+          (e.kind === 'local' && e.item.filename.toLowerCase().includes(q))
+      );
     }
     if (aspectFilter === 'portrait') {
-      base = base.filter((i) => {
-        const sp = specsMap[i.id];
+      base = base.filter((e) => {
+        if (e.kind === 'online') return true;
+        const sp = specsMap[e.item.id];
         return sp ? sp.aspectCategory === 'portrait' : true;
       });
     } else if (aspectFilter === 'landscape') {
-      base = base.filter((i) => {
-        const sp = specsMap[i.id];
+      base = base.filter((e) => {
+        if (e.kind === 'online') return false;
+        const sp = specsMap[e.item.id];
         return sp ? sp.aspectCategory === 'landscape' : false;
       });
     }
@@ -326,7 +525,17 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
       return shuffled;
     }
     return base;
-  }, [shortsVideos, creatorFilterKey, platformFilter, shortsSearch, aspectFilter, specsMap, shuffleSeed]);
+  }, [
+    unifiedShorts,
+    sourceFilter,
+    likedSet,
+    creatorFilterKey,
+    platformFilter,
+    shortsSearch,
+    aspectFilter,
+    specsMap,
+    shuffleSeed,
+  ]);
 
   // Filter Gallery Photos by search & aspect ratio
   const filteredPhotos = useMemo(() => {
@@ -470,12 +679,103 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
     return () => window.removeEventListener('keydown', onKeyDown);
   });
 
+  const handleGrabShortInPlace = async (videoUrl: string, key: string, title?: string) => {
+    setDirectUrlError(null);
+    if (!bridgeSettings) {
+      setGrabbedMap((prev) => ({ ...prev, [key]: true }));
+      onQueueRemoteGrab?.(videoUrl, title);
+      return;
+    }
+    setGrabbingIdMap((prev) => ({ ...prev, [key]: true }));
+    try {
+      await grabMedia(bridgeSettings, {
+        url: videoUrl,
+        mode: 'video',
+        target_library: 'gallery',
+        format_preset: 'shorts-vertical',
+        options: {
+          embed_subtitles: false,
+          sponsorblock: false,
+          playlist_mode: 'single',
+          target_library: 'gallery',
+          destination: 'gallery',
+          is_short: true,
+          title,
+        },
+      });
+      setGrabbedMap((prev) => ({ ...prev, [key]: true }));
+      setGrabNotice(
+        `Queued ${title ? `"${title}"` : 'Short'} to ${
+          connectedServer?.can_download ? 'MediaGrabber Bridge' : 'OmniGrid Server'
+        } (Gallery / Shorts).`
+      );
+      if (onRefresh) window.setTimeout(() => onRefresh(), 3000);
+    } catch {
+      if (onQueueRemoteGrab) {
+        onQueueRemoteGrab(videoUrl, title);
+      } else {
+        setDirectUrlError('Unable to queue Short on server.');
+      }
+    } finally {
+      setGrabbingIdMap((prev) => ({ ...prev, [key]: false }));
+    }
+  };
+
+  const handleWatchDirectShortUrl = (e: React.FormEvent) => {
+    e.preventDefault();
+    const raw = directUrlInput.trim();
+    if (!raw) return;
+    const vid = extractYouTubeVideoId(raw);
+    if (!vid) {
+      setDirectUrlError('Enter a valid YouTube Shorts, youtu.be, or watch URL.');
+      return;
+    }
+    setDirectUrlError(null);
+    setActiveOnlineShort({
+      video: {
+        videoId: vid,
+        title: 'Direct YouTube Short Stream',
+        thumbnailUrl: `https://i.ytimg.com/vi/${vid}/hqdefault.jpg`,
+        url: raw,
+        platform: 'youtube',
+      },
+      creatorName: 'YouTube Direct',
+      creatorHandle: '@youtube',
+    });
+    setDirectUrlInput('');
+  };
+
   const handleAddFeed = async (query: string, platformHint: 'auto' | 'youtube' | 'tiktok' = feedPlatform) => {
     const clean = query.trim();
     if (!clean) return;
     setAddingFeed(true);
     setFeedError(null);
     try {
+      // If YouTube or auto YouTube link/handle, also sync into main YouTube channels if handler exists
+      const looksYouTube =
+        platformHint === 'youtube' ||
+        (platformHint === 'auto' &&
+          !clean.toLowerCase().includes('tiktok.com') &&
+          !clean.toLowerCase().includes('instagram.com'));
+
+      if (looksYouTube && onAddYouTubeChannel) {
+        try {
+          const ytRes = await fetch(`/api/youtube/channel?q=${encodeURIComponent(clean)}`);
+          if (ytRes.ok) {
+            const ch = (await ytRes.json()) as YouTubeChannel;
+            onAddYouTubeChannel({ ...ch, isFollowing: true });
+            const k = normCreatorKey(ch.handle || ch.title) || ch.channelId.toLowerCase();
+            setFeedQuery('');
+            setSelectedCreatorKey(k);
+            setCreatorSubTab('online');
+            setActiveTab('channels');
+            return;
+          }
+        } catch {
+          // Fall back to /api/shorts/feed
+        }
+      }
+
       const feed = await fetchShortsCreatorFeed(clean, true, platformHint === 'auto' ? undefined : platformHint);
       onAddCreatorFeed(feed);
       setFeedQuery('');
@@ -491,11 +791,16 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
   };
 
   const handleSyncAllFeeds = async () => {
-    if (creatorFeeds.length === 0) return;
+    if (creatorFeeds.length === 0 && youtubeChannels.length === 0) return;
     setSyncingAllFeeds(true);
     try {
       for (const feed of creatorFeeds) {
         await onRefreshCreatorFeed(feed);
+      }
+      if (onRefreshYouTubeChannel) {
+        for (const ch of youtubeChannels.filter((c) => c.isFollowing !== false)) {
+          await onRefreshYouTubeChannel(ch);
+        }
       }
     } finally {
       setSyncingAllFeeds(false);
@@ -513,8 +818,8 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
     const existing = mergedCreators.find((c) => c.key === k);
     setActiveTab('channels');
     setSelectedCreatorKey(k);
-    setCreatorSubTab(existing?.feed?.shorts.length ? 'online' : 'local');
-    if (!existing?.feed && (info.platform === 'tiktok' || info.platform === 'youtube')) {
+    setCreatorSubTab(existing?.onlineShorts.length ? 'online' : 'local');
+    if (!existing?.feed && !existing?.youtubeChannel && (info.platform === 'tiktok' || info.platform === 'youtube')) {
       void handleAddFeed(info.channelUrl || info.handle || info.name, info.platform === 'tiktok' ? 'tiktok' : 'youtube');
     }
   };
@@ -545,26 +850,25 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
             Shorts &amp; Gallery
           </h1>
           <p className="text-xs text-[#94A3B8]">
-            Vertical Shorts &amp; TikTok clips ({shortsVideos.length}) separated from Gallery
-            Photos ({galleryPhotos.length}) · Follow creator feeds and jump straight to their
-            channel.
+            {shortsVideos.length} local clips · {onlineCount} online YouTube &amp; creator Shorts ·{' '}
+            {galleryPhotos.length} Gallery photos
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="flex w-full max-w-full flex-col gap-2 lg:w-auto lg:items-end">
           {/* Primary Section Tabs */}
-          <div className="flex items-center gap-1 rounded-lg border border-[#1E293B] bg-[#111622] p-1">
+          <div className="flex max-w-full items-center gap-1 overflow-x-auto rounded-lg border border-[#1E293B] bg-[#111622] p-1 no-scrollbar">
             <button
               type="button"
               onClick={() => setActiveTab('shorts')}
-              className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+              className={`inline-flex min-h-[36px] items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
                 activeTab === 'shorts'
                   ? 'bg-[#EC4899] text-white'
                   : 'text-[#94A3B8] hover:text-[#F1F5F9]'
               }`}
             >
               <Smartphone size={13} />
-              Shorts Feed ({shortsVideos.length})
+              Shorts Feed ({unifiedShorts.length})
             </button>
             <button
               type="button"
@@ -572,7 +876,7 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
                 setActiveTab('channels');
                 setSelectedCreatorKey(null);
               }}
-              className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+              className={`inline-flex min-h-[36px] items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
                 activeTab === 'channels'
                   ? 'bg-[#EC4899] text-white'
                   : 'text-[#94A3B8] hover:text-[#F1F5F9]'
@@ -584,7 +888,7 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
             <button
               type="button"
               onClick={() => setActiveTab('photos')}
-              className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+              className={`inline-flex min-h-[36px] items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
                 activeTab === 'photos'
                   ? 'bg-[#EC4899] text-white'
                   : 'text-[#94A3B8] hover:text-[#F1F5F9]'
@@ -595,154 +899,245 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
             </button>
           </div>
 
-          {activeTab === 'shorts' && (
-            <>
-              <div className="flex items-center gap-1 rounded-lg border border-[#1E293B] bg-[#111622] p-1">
-                <button
-                  type="button"
-                  onClick={() => setShortsLayout('feed')}
-                  className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-xs font-medium whitespace-nowrap ${
-                    shortsLayout === 'feed'
-                      ? 'bg-[#1E293B] text-white'
-                      : 'text-[#94A3B8] hover:text-white'
-                  }`}
-                >
-                  <Play size={12} />
-                  Swipe
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setShortsLayout('grid')}
-                  className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-xs font-medium whitespace-nowrap ${
-                    shortsLayout === 'grid'
-                      ? 'bg-[#1E293B] text-white'
-                      : 'text-[#94A3B8] hover:text-white'
-                  }`}
-                >
-                  <Grid size={12} />
-                  Grid
-                </button>
-              </div>
-              {shortsLayout === 'feed' && (
-                <>
+          {/* Secondary Filter & Playback Bar (horizontally scrollable on small phones) */}
+          <div className="flex max-w-full items-center gap-2 overflow-x-auto pb-0.5 no-scrollbar sm:flex-wrap">
+            {activeTab === 'shorts' && (
+              <>
+                <div className="flex shrink-0 items-center gap-1 rounded-lg border border-[#1E293B] bg-[#111622] p-1">
                   <button
                     type="button"
-                    onClick={() => setAutoAdvance((a) => !a)}
-                    title={autoAdvance ? 'Auto-Advance to next short' : 'Loop current short'}
+                    onClick={() => setShortsLayout('feed')}
+                    className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-xs font-medium whitespace-nowrap ${
+                      shortsLayout === 'feed'
+                        ? 'bg-[#1E293B] text-white'
+                        : 'text-[#94A3B8] hover:text-white'
+                    }`}
+                  >
+                    <Play size={12} />
+                    Swipe
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setShortsLayout('grid')}
+                    className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-xs font-medium whitespace-nowrap ${
+                      shortsLayout === 'grid'
+                        ? 'bg-[#1E293B] text-white'
+                        : 'text-[#94A3B8] hover:text-white'
+                    }`}
+                  >
+                    <Grid size={12} />
+                    Grid
+                  </button>
+                </div>
+
+                <select
+                  aria-label="Shorts Source Filter"
+                  value={sourceFilter}
+                  onChange={(e) => {
+                    setSourceFilter(e.target.value as ShortsSourceFilter);
+                    setActiveIndex(0);
+                  }}
+                  className="h-9 shrink-0 rounded-lg border border-[#1E293B] bg-[#111622] px-2.5 text-xs font-medium text-[#F1F5F9]"
+                >
+                  <option value="all">All ({unifiedShorts.length})</option>
+                  <option value="online">Online YT ({onlineCount})</option>
+                  <option value="local">Local Server ({shortsVideos.length})</option>
+                  <option value="liked">Liked ({likedIds.length})</option>
+                </select>
+
+                {shortsLayout === 'feed' && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => setAutoAdvance((a) => !a)}
+                      title={autoAdvance ? 'Auto-Advance to next short' : 'Loop current short'}
+                      className={`inline-flex h-9 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium whitespace-nowrap shrink-0 ${
+                        autoAdvance
+                          ? 'border-[#EC4899]/60 bg-[#EC4899]/15 text-pink-200'
+                          : 'border-[#1E293B] bg-[#111622] text-[#CBD5E1] hover:text-white'
+                      }`}
+                    >
+                      {autoAdvance ? <FastForward size={12} /> : <Repeat size={12} />}
+                      {autoAdvance ? 'Auto-Next' : 'Loop'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={cyclePlaybackRate}
+                      title="Cycle Shorts playback speed"
+                      className="inline-flex h-9 items-center rounded-lg border border-[#1E293B] bg-[#111622] px-2.5 font-mono-data text-xs font-semibold text-[#F1F5F9] hover:border-[#EC4899]/60 whitespace-nowrap shrink-0"
+                    >
+                      {playbackRate}x
+                    </button>
+                  </>
+                )}
+
+                {unifiedShorts.length > 1 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShuffleSeed((s) => (s > 0 ? 0 : Date.now() >>> 0));
+                      setActiveIndex(0);
+                      feedContainerRef.current?.scrollTo({ top: 0, behavior: 'smooth' });
+                    }}
+                    title={shuffleSeed > 0 ? 'Restore chronological order' : 'Shuffle Shorts order'}
                     className={`inline-flex h-9 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium whitespace-nowrap shrink-0 ${
-                      autoAdvance
+                      shuffleSeed > 0
                         ? 'border-[#EC4899]/60 bg-[#EC4899]/15 text-pink-200'
                         : 'border-[#1E293B] bg-[#111622] text-[#CBD5E1] hover:text-white'
                     }`}
                   >
-                    {autoAdvance ? <FastForward size={12} /> : <Repeat size={12} />}
-                    {autoAdvance ? 'Auto-Next' : 'Loop Clip'}
+                    <Shuffle size={12} />
+                    {shuffleSeed > 0 ? 'Shuffled' : 'Shuffle'}
                   </button>
-                  <button
-                    type="button"
-                    onClick={cyclePlaybackRate}
-                    title="Cycle Shorts playback speed"
-                    className="inline-flex h-9 items-center rounded-lg border border-[#1E293B] bg-[#111622] px-2.5 font-mono-data text-xs font-semibold text-[#F1F5F9] hover:border-[#EC4899]/60 whitespace-nowrap shrink-0"
-                  >
-                    {playbackRate}x
-                  </button>
-                </>
-              )}
-              {shortsVideos.length > 1 && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setShuffleSeed((s) => (s > 0 ? 0 : Date.now() >>> 0));
-                    setActiveIndex(0);
-                    feedContainerRef.current?.scrollTo({ top: 0, behavior: 'smooth' });
-                  }}
-                  title={shuffleSeed > 0 ? 'Restore chronological order' : 'Shuffle Shorts order'}
-                  className={`inline-flex h-9 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium whitespace-nowrap shrink-0 ${
-                    shuffleSeed > 0
-                      ? 'border-[#EC4899]/60 bg-[#EC4899]/15 text-pink-200'
-                      : 'border-[#1E293B] bg-[#111622] text-[#CBD5E1] hover:text-white'
-                  }`}
+                )}
+
+                <select
+                  aria-label="Platform Filter"
+                  value={platformFilter}
+                  onChange={(e) =>
+                    setPlatformFilter(
+                      e.target.value as 'all' | 'youtube' | 'tiktok' | 'instagram' | 'local'
+                    )
+                  }
+                  className="h-9 shrink-0 rounded-lg border border-[#1E293B] bg-[#111622] px-2.5 text-xs font-medium text-[#F1F5F9]"
                 >
-                  <Shuffle size={12} />
-                  {shuffleSeed > 0 ? 'Shuffled' : 'Shuffle'}
-                </button>
-              )}
-              <select
-                aria-label="Platform Filter"
-                value={platformFilter}
-                onChange={(e) =>
-                  setPlatformFilter(
-                    e.target.value as 'all' | 'youtube' | 'tiktok' | 'instagram' | 'local'
-                  )
-                }
-                className="h-9 rounded-lg border border-[#1E293B] bg-[#111622] px-2.5 text-xs font-medium text-[#F1F5F9]"
+                  <option value="all">All Platforms</option>
+                  <option value="youtube">YouTube Shorts</option>
+                  <option value="tiktok">TikTok</option>
+                  <option value="instagram">Reels</option>
+                  <option value="local">Local Clips</option>
+                </select>
+              </>
+            )}
+
+            {activeTab === 'photos' && filteredPhotos.length > 0 && (
+              <button
+                type="button"
+                onClick={() => {
+                  setLightboxImage(filteredPhotos[0]);
+                  setLightboxZoom(1);
+                  setSlideshowActive(true);
+                }}
+                className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-[#EC4899] px-3 text-xs font-semibold text-white hover:bg-[#DB2777] whitespace-nowrap shrink-0"
               >
-                <option value="all">All Platforms</option>
-                <option value="youtube">YouTube Shorts</option>
-                <option value="tiktok">TikTok</option>
-                <option value="instagram">Reels</option>
-                <option value="local">Local Clips</option>
-              </select>
-            </>
-          )}
+                <Play size={12} fill="currentColor" />
+                Start Slideshow
+              </button>
+            )}
 
-          {activeTab === 'photos' && filteredPhotos.length > 0 && (
-            <button
-              type="button"
-              onClick={() => {
-                setLightboxImage(filteredPhotos[0]);
-                setLightboxZoom(1);
-                setSlideshowActive(true);
-              }}
-              className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-[#EC4899] px-3 text-xs font-semibold text-white hover:bg-[#DB2777] whitespace-nowrap shrink-0"
-            >
-              <Play size={12} fill="currentColor" />
-              Start Slideshow
-            </button>
-          )}
+            {activeTab !== 'channels' && (
+              <>
+                <div className="relative shrink-0">
+                  <Search
+                    size={13}
+                    className="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 text-[#94A3B8]"
+                  />
+                  <input
+                    type="search"
+                    value={shortsSearch}
+                    onChange={(e) => setShortsSearch(e.target.value)}
+                    placeholder={activeTab === 'photos' ? 'Search photos...' : 'Search clips...'}
+                    aria-label={activeTab === 'photos' ? 'Search gallery photos' : 'Search shorts'}
+                    className="h-9 w-36 sm:w-44 rounded-lg border border-[#1E293B] bg-[#111622] pr-2.5 pl-8 text-xs text-[#F1F5F9] placeholder:text-[#94A3B8]/60"
+                  />
+                </div>
+                <select
+                  aria-label="Aspect Ratio Filter"
+                  value={aspectFilter}
+                  onChange={(e) => setAspectFilter(e.target.value as 'all' | 'portrait' | 'landscape')}
+                  className="h-9 shrink-0 rounded-lg border border-[#1E293B] bg-[#111622] px-2.5 text-xs font-medium text-[#F1F5F9]"
+                >
+                  <option value="all">All Aspects</option>
+                  <option value="portrait">Portrait (9:16)</option>
+                  <option value="landscape">Landscape (16:9)</option>
+                </select>
+              </>
+            )}
 
-          {activeTab !== 'channels' && (
-            <>
-              <div className="relative">
-                <Search
-                  size={13}
-                  className="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 text-[#94A3B8]"
-                />
-                <input
-                  type="search"
-                  value={shortsSearch}
-                  onChange={(e) => setShortsSearch(e.target.value)}
-                  placeholder={activeTab === 'photos' ? 'Search photos...' : 'Search clips or creator...'}
-                  aria-label={activeTab === 'photos' ? 'Search gallery photos' : 'Search shorts'}
-                  className="h-9 w-44 rounded-lg border border-[#1E293B] bg-[#111622] pr-2.5 pl-8 text-xs text-[#F1F5F9] placeholder:text-[#94A3B8]/60"
-                />
-              </div>
-              <select
-                aria-label="Aspect Ratio Filter"
-                value={aspectFilter}
-                onChange={(e) => setAspectFilter(e.target.value as 'all' | 'portrait' | 'landscape')}
-                className="h-9 rounded-lg border border-[#1E293B] bg-[#111622] px-2.5 text-xs font-medium text-[#F1F5F9]"
+            {onRefresh && (
+              <button
+                type="button"
+                disabled={isRefreshing}
+                onClick={onRefresh}
+                className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-[#1E293B] bg-[#111622] px-3 text-xs font-medium text-[#F1F5F9] hover:border-[#EC4899]/60 whitespace-nowrap shrink-0"
               >
-                <option value="all">All Aspects</option>
-                <option value="portrait">Portrait (9:16)</option>
-                <option value="landscape">Landscape (16:9)</option>
-              </select>
-            </>
-          )}
-
-          {onRefresh && (
-            <button
-              type="button"
-              disabled={isRefreshing}
-              onClick={onRefresh}
-              className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-[#1E293B] bg-[#111622] px-3 text-xs font-medium text-[#F1F5F9] hover:border-[#EC4899]/60 whitespace-nowrap shrink-0"
-            >
-              <RefreshCw size={13} className={isRefreshing ? 'animate-spin' : ''} />
-              Sync
-            </button>
-          )}
+                <RefreshCw size={13} className={isRefreshing ? 'animate-spin' : ''} />
+                Sync
+              </button>
+            )}
+          </div>
         </div>
       </div>
+
+      {/* Quick Online YouTube Short Streamer & Channel Sync Bar (inside Shorts Feed tab) */}
+      {activeTab === 'shorts' && (
+        <div className="grid grid-cols-1 gap-2.5 lg:grid-cols-2">
+          <form
+            onSubmit={handleWatchDirectShortUrl}
+            className="flex items-center gap-2 rounded-xl border border-[#1E293B] bg-[#111622] p-2.5"
+          >
+            <Link2 size={14} className="ml-1 shrink-0 text-[#EC4899]" />
+            <input
+              type="url"
+              value={directUrlInput}
+              onChange={(e) => setDirectUrlInput(e.target.value)}
+              placeholder="Watch any YouTube Short URL online..."
+              className="h-9 min-w-0 flex-1 rounded-lg border border-[#1E293B] bg-[#0A0D14] px-3 text-xs sm:text-sm text-[#F1F5F9] placeholder:text-[#94A3B8]/60"
+            />
+            <button
+              type="submit"
+              className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-[#EC4899] px-3.5 text-xs font-semibold text-white hover:bg-[#DB2777] whitespace-nowrap shrink-0"
+            >
+              <Play size={13} />
+              Watch Short
+            </button>
+          </form>
+
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              void handleAddFeed(feedQuery, 'youtube');
+            }}
+            className="flex items-center gap-2 rounded-xl border border-[#1E293B] bg-[#111622] p-2.5"
+          >
+            <Youtube size={15} className="ml-1 shrink-0 text-[#EF4444]" />
+            <input
+              type="text"
+              value={feedQuery}
+              onChange={(e) => setFeedQuery(e.target.value)}
+              placeholder="Sync YouTube channel Shorts (@handle or URL)..."
+              className="h-9 min-w-0 flex-1 rounded-lg border border-[#1E293B] bg-[#0A0D14] px-3 text-xs sm:text-sm text-[#F1F5F9] placeholder:text-[#94A3B8]/60"
+            />
+            <button
+              type="submit"
+              disabled={addingFeed || !feedQuery.trim()}
+              className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-[#1E293B] bg-[#0A0D14] px-3.5 text-xs font-semibold text-[#F1F5F9] hover:border-[#EF4444] disabled:opacity-50 whitespace-nowrap shrink-0"
+            >
+              <Plus size={13} />
+              {addingFeed ? 'Syncing...' : 'Sync YT'}
+            </button>
+          </form>
+        </div>
+      )}
+
+      {directUrlError && (
+        <div className="rounded-xl border border-red-500/30 bg-red-950/25 px-4 py-2.5 text-xs text-red-200">
+          {directUrlError}
+        </div>
+      )}
+
+      {grabNotice && (
+        <div className="flex items-center justify-between gap-2 rounded-xl border border-emerald-500/30 bg-emerald-950/20 px-4 py-2.5 text-xs text-emerald-200">
+          <span>{grabNotice}</span>
+          <button
+            type="button"
+            onClick={() => setGrabNotice(null)}
+            className="shrink-0 font-medium text-emerald-300 hover:text-white"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
 
       {/* Organize YouTube Shorts -> Gallery Folder Strip */}
       {(youtubeShortsCount > 0 || organizeNotice) && (
@@ -766,7 +1161,7 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
                   type="button"
                   disabled={isOrganizing}
                   onClick={onOrganizeToGallery}
-                  className="inline-flex items-center gap-1.5 rounded-lg bg-[#EC4899] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[#DB2777] disabled:opacity-50 whitespace-nowrap"
+                  className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg bg-[#EC4899] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[#DB2777] disabled:opacity-50 whitespace-nowrap"
                 >
                   <RefreshCw size={13} className={isOrganizing ? 'animate-spin' : ''} />
                   {isOrganizing
@@ -777,7 +1172,7 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
                 <button
                   type="button"
                   onClick={onGoToSettings}
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-[#EC4899]/50 bg-[#EC4899]/15 px-3.5 py-1.5 text-xs font-semibold text-pink-200 hover:bg-[#EC4899]/25 whitespace-nowrap"
+                  className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-[#EC4899]/50 bg-[#EC4899]/15 px-3.5 py-1.5 text-xs font-semibold text-pink-200 hover:bg-[#EC4899]/25 whitespace-nowrap"
                 >
                   <Settings size={13} />
                   Set Gallery Folder
@@ -789,12 +1184,12 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
       )}
 
       {/* ========================================================================
-          TAB 1: SHORTS FEED (VIDEOS ONLY — SEPARATED FROM GALLERY PHOTOS)
+          TAB 1: SHORTS FEED (UNIFIED LOCAL + ONLINE YOUTUBE SHORTS)
          ======================================================================== */}
       {activeTab === 'shorts' && (
         <div className="space-y-4">
           {activeFilterCreator && (
-            <div className="flex items-center justify-between rounded-xl border border-[#EC4899]/40 bg-[#111622] px-4 py-2.5 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#EC4899]/40 bg-[#111622] px-4 py-2.5 text-xs">
               <span className="text-[#F1F5F9]">
                 Filtering Shorts by creator{' '}
                 <strong className="text-[#EC4899]">{activeFilterCreator.handle}</strong> (
@@ -817,26 +1212,26 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
                 <Smartphone size={24} />
               </div>
               <h2 className="font-display mt-4 text-lg font-semibold text-[#F1F5F9]">
-                {shortsVideos.length > 0 ? 'No Shorts match this filter' : 'Shorts Feed Ready'}
+                {unifiedShorts.length > 0 ? 'No Shorts match this filter' : 'Shorts Feed Ready'}
               </h2>
               <p className="mt-2 max-w-lg text-sm text-[#94A3B8]">
                 {hasGalleryDir
-                  ? 'Grab TikToks or YouTube Shorts via Remote Grab, subscribe to a Creator Feed in Feeds & Channels, or drop vertical videos into your Gallery / Shorts folders.'
-                  : 'Set your Shorts & Gallery folder in Settings, or add Creator Feeds inside the Feeds & Channels tab.'}
+                  ? 'Watch online YouTube Shorts by syncing any @handle above, grab clips directly to Gallery, or drop vertical videos into your Gallery / Shorts folders.'
+                  : 'Sync any YouTube channel above to stream Shorts immediately online, or configure your local Gallery / Shorts folder in Settings.'}
               </p>
               <div className="mt-6 flex flex-wrap justify-center gap-3">
                 <button
                   type="button"
                   onClick={() => setActiveTab('channels')}
-                  className="inline-flex items-center gap-2 rounded-lg bg-[#EC4899] px-4 py-2 text-xs font-semibold text-white hover:bg-[#DB2777]"
+                  className="inline-flex min-h-[40px] items-center gap-2 rounded-lg bg-[#EC4899] px-4 py-2 text-xs font-semibold text-white hover:bg-[#DB2777]"
                 >
                   <Users size={15} />
-                  Add Creator Feeds
+                  Feeds &amp; Channels
                 </button>
                 <button
                   type="button"
                   onClick={onGoToSettings}
-                  className="inline-flex items-center gap-2 rounded-lg border border-[#1E293B] bg-[#0A0D14] px-4 py-2 text-xs font-medium text-[#F1F5F9] hover:bg-[#161D2D]"
+                  className="inline-flex min-h-[40px] items-center gap-2 rounded-lg border border-[#1E293B] bg-[#0A0D14] px-4 py-2 text-xs font-medium text-[#F1F5F9] hover:bg-[#161D2D]"
                 >
                   <Settings size={15} />
                   Set Gallery Folder
@@ -844,7 +1239,7 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
                 <button
                   type="button"
                   onClick={onOpenLocalFiles}
-                  className="inline-flex items-center gap-2 rounded-lg border border-[#1E293B] bg-[#0A0D14] px-4 py-2 text-xs font-medium text-[#F1F5F9] hover:bg-[#161D2D]"
+                  className="inline-flex min-h-[40px] items-center gap-2 rounded-lg border border-[#1E293B] bg-[#0A0D14] px-4 py-2 text-xs font-medium text-[#F1F5F9] hover:bg-[#161D2D]"
                 >
                   <FolderOpen size={15} />
                   Open Local Clips
@@ -852,27 +1247,227 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
               </div>
             </div>
           ) : shortsLayout === 'feed' ? (
-            /* Vertical 9:16 TikTok / Shorts Snap Player */
+            /* Vertical 9:16 TikTok / YouTube Shorts Snap Player */
             <div className="relative flex justify-center">
               <div
                 ref={feedContainerRef}
-                className="h-[calc(100vh-14.5rem)] min-h-[520px] w-full max-w-2xl snap-y snap-mandatory overflow-y-auto rounded-2xl border border-[#1E293B] bg-[#05070B] no-scrollbar"
+                onTouchStart={(e) => {
+                  touchStartYRef.current = e.touches[0]?.clientY ?? null;
+                }}
+                onTouchEnd={(e) => {
+                  if (touchStartYRef.current === null) return;
+                  const endY = e.changedTouches[0]?.clientY ?? touchStartYRef.current;
+                  const dy = touchStartYRef.current - endY;
+                  touchStartYRef.current = null;
+                  if (Math.abs(dy) > 54) {
+                    scrollToSlide(dy > 0 ? activeIndex + 1 : activeIndex - 1);
+                  }
+                }}
+                className="h-[calc(100dvh-13.5rem)] min-h-[420px] sm:h-[calc(100dvh-14.5rem)] sm:min-h-[520px] w-full max-w-2xl snap-y snap-mandatory overflow-y-auto rounded-2xl border border-[#1E293B] bg-[#05070B] no-scrollbar"
               >
-                {filteredShorts.map((item, idx) => {
+                {filteredShorts.map((entry, idx) => {
                   const isActive = idx === activeIndex;
-                  const creator = extractShortsCreatorInfo(item);
+                  const isLiked = likedSet.has(entry.uid);
+                  const creator = entry.creator;
                   const badge = getPlatformBadge(creator);
-                  const avatarUrl = resolveCreatorAvatar(creator);
-                  const cleanTitle = getCleanMediaTitle(item);
+                  const avatarUrl = entry.avatarUrl || resolveCreatorAvatar(creator);
+
+                  if (entry.kind === 'online') {
+                    const ytId = entry.ytId;
+                    const grabKey = entry.short.videoId || entry.short.url;
+                    const isGrabbing = Boolean(grabbingIdMap[grabKey]);
+                    const isGrabbed = Boolean(grabbedMap[grabKey]);
+
+                    return (
+                      <div
+                        key={entry.uid}
+                        data-index={idx}
+                        ref={(el) => {
+                          slideRefs.current[idx] = el;
+                        }}
+                        className="relative flex h-full w-full snap-start items-center justify-center p-1.5 sm:p-4"
+                      >
+                        <div className="relative flex aspect-[9/16] h-full max-h-full w-auto max-w-full items-center justify-center overflow-hidden rounded-2xl border border-[#1E293B] bg-black shadow-2xl">
+                          {isActive && ytId ? (
+                            <iframe
+                              key={`${ytId}_${muted ? 'm' : 'u'}`}
+                              src={`https://www.youtube-nocookie.com/embed/${ytId}?autoplay=1&loop=1&playlist=${ytId}&playsinline=1&rel=0&mute=${muted ? 1 : 0}`}
+                              title={entry.title}
+                              allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; fullscreen"
+                              allowFullScreen
+                              className="h-full w-full border-0"
+                            />
+                          ) : (
+                            <div className="relative h-full w-full">
+                              <img
+                                src={entry.short.thumbnailUrl}
+                                alt={entry.title}
+                                referrerPolicy="no-referrer"
+                                className="h-full w-full object-cover"
+                              />
+                              <button
+                                type="button"
+                                aria-label={`Watch ${entry.title} online`}
+                                onClick={() => {
+                                  if (ytId) {
+                                    scrollToSlide(idx);
+                                  } else {
+                                    setActiveOnlineShort({
+                                      video: entry.short,
+                                      creatorName: creator.name,
+                                      creatorHandle: creator.handle,
+                                    });
+                                  }
+                                }}
+                                className="absolute inset-0 flex items-center justify-center bg-black/25 text-white"
+                              >
+                                <div className="flex h-14 w-14 items-center justify-center rounded-full bg-[#EC4899]/90 shadow-xl backdrop-blur-md">
+                                  <Play size={24} fill="currentColor" />
+                                </div>
+                              </button>
+                            </div>
+                          )}
+
+                          {/* Bottom Attribution Gradient (compact when active iframe plays so YT controls stay unobstructed) */}
+                          <div className="pointer-events-none absolute right-0 bottom-0 left-0 bg-gradient-to-t from-black/95 via-black/55 to-transparent p-3.5 pr-16 sm:p-4 sm:pr-16">
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                handlePinpointCreator(creator);
+                              }}
+                              className="pointer-events-auto group/ch mb-1.5 inline-flex min-h-[44px] max-w-full items-center gap-2 rounded-xl pr-2 text-left transition-colors hover:bg-white/10"
+                            >
+                              {avatarUrl ? (
+                                <img
+                                  src={avatarUrl}
+                                  alt={creator.name}
+                                  referrerPolicy="no-referrer"
+                                  className="h-8 w-8 sm:h-9 sm:w-9 shrink-0 rounded-full border border-white/25 object-cover"
+                                />
+                              ) : (
+                                <div className="flex h-8 w-8 sm:h-9 sm:w-9 shrink-0 items-center justify-center rounded-full border border-white/25 bg-[#EF4444]/85 font-display text-xs font-bold text-white">
+                                  {creator.name.charAt(0).toUpperCase()}
+                                </div>
+                              )}
+                              <div className="min-w-0">
+                                <div className="flex items-center gap-1.5">
+                                  <span className="truncate font-display text-xs sm:text-sm font-bold text-white group-hover/ch:text-[#38BDF8]">
+                                    {creator.name}
+                                  </span>
+                                  <span className="rounded bg-[#EF4444] px-1.5 py-0.5 text-[10px] font-bold text-white">
+                                    Online {badge.label}
+                                  </span>
+                                </div>
+                                <p className="truncate font-mono-data text-[10px] sm:text-[11px] text-[#CBD5E1] group-hover/ch:underline">
+                                  {creator.handle} ·{' '}
+                                  {creator.platform === 'youtube' ? 'View Channel →' : 'View Creator →'}
+                                </p>
+                              </div>
+                            </button>
+
+                            <p className="line-clamp-2 font-display text-xs sm:text-sm font-semibold text-white drop-shadow">
+                              {entry.title}
+                            </p>
+                            <p className="mt-0.5 truncate font-mono-data text-[10px] sm:text-[11px] text-[#CBD5E1]">
+                              {idx + 1}/{filteredShorts.length}
+                              {entry.short.viewsText ? ` · ${entry.short.viewsText}` : ''} · Streamed Online
+                            </p>
+                          </div>
+
+                          {/* Right Action Rail (>= 44x44px touch targets) */}
+                          <div className="absolute right-2 bottom-4 flex flex-col items-center gap-2 sm:right-2.5 sm:gap-2.5">
+                            <button
+                              type="button"
+                              onClick={() => setMuted((m) => !m)}
+                              aria-label={muted ? 'Unmute' : 'Mute'}
+                              className="flex h-11 w-11 items-center justify-center rounded-full border border-white/15 bg-black/65 text-white backdrop-blur-md hover:bg-black/85"
+                            >
+                              {muted ? <VolumeX size={18} /> : <Volume2 size={18} />}
+                            </button>
+
+                            <button
+                              type="button"
+                              onClick={() => toggleLikeShort(entry.uid)}
+                              aria-label={isLiked ? 'Unlike Short' : 'Like Short'}
+                              className={`flex h-11 w-11 items-center justify-center rounded-full border backdrop-blur-md transition-colors ${
+                                isLiked
+                                  ? 'border-[#EC4899]/70 bg-[#EC4899] text-white'
+                                  : 'border-white/15 bg-black/65 text-white hover:bg-black/85'
+                              }`}
+                            >
+                              <Heart size={17} fill={isLiked ? 'currentColor' : 'none'} />
+                            </button>
+
+                            <button
+                              type="button"
+                              disabled={idx === 0}
+                              onClick={() => scrollToSlide(idx - 1)}
+                              aria-label="Previous Short"
+                              className="flex h-11 w-11 items-center justify-center rounded-full border border-white/15 bg-black/65 text-white backdrop-blur-md hover:bg-black/85 disabled:opacity-35"
+                            >
+                              <ArrowUp size={18} />
+                            </button>
+
+                            <button
+                              type="button"
+                              disabled={idx >= filteredShorts.length - 1}
+                              onClick={() => scrollToSlide(idx + 1)}
+                              aria-label="Next Short"
+                              className="flex h-11 w-11 items-center justify-center rounded-full border border-white/15 bg-black/65 text-white backdrop-blur-md hover:bg-black/85 disabled:opacity-35"
+                            >
+                              <ArrowDown size={18} />
+                            </button>
+
+                            <button
+                              type="button"
+                              disabled={isGrabbing}
+                              onClick={() =>
+                                void handleGrabShortInPlace(entry.short.url, grabKey, entry.title)
+                              }
+                              aria-label="Grab Short to Gallery"
+                              title="Grab Short directly to Gallery folder"
+                              className={`flex h-11 w-11 items-center justify-center rounded-full border backdrop-blur-md ${
+                                isGrabbed
+                                  ? 'border-emerald-400/70 bg-emerald-600/85 text-white'
+                                  : 'border-white/15 bg-black/65 text-white hover:bg-[#2563EB]'
+                              }`}
+                            >
+                              {isGrabbed ? <Check size={17} /> : <DownloadCloud size={17} />}
+                            </button>
+
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setActiveOnlineShort({
+                                  video: entry.short,
+                                  creatorName: creator.name,
+                                  creatorHandle: creator.handle,
+                                })
+                              }
+                              aria-label="Open Theater Preview"
+                              title="Expanded Online Player"
+                              className="flex h-11 w-11 items-center justify-center rounded-full border border-white/15 bg-black/65 text-white backdrop-blur-md hover:bg-black/85"
+                            >
+                              <Maximize2 size={17} />
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  }
+
+                  const item = entry.item;
+                  const cleanTitle = entry.title;
 
                   return (
                     <div
-                      key={item.id}
+                      key={entry.uid}
                       data-index={idx}
                       ref={(el) => {
                         slideRefs.current[idx] = el;
                       }}
-                      className="relative flex h-full w-full snap-start items-center justify-center p-2 sm:p-4"
+                      className="relative flex h-full w-full snap-start items-center justify-center p-1.5 sm:p-4"
                     >
                       <div className="relative flex aspect-[9/16] h-full max-h-full w-auto max-w-full items-center justify-center overflow-hidden rounded-2xl border border-[#1E293B] bg-black shadow-2xl">
                         <video
@@ -921,8 +1516,7 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
                         )}
 
                         {/* Bottom Gradient + Pinpoint Clickable Creator Channel Link */}
-                        <div className="pointer-events-none absolute right-0 bottom-0 left-0 bg-gradient-to-t from-black/95 via-black/55 to-transparent p-4 pr-16">
-                          {/* Clickable Channel Attribution (Social-app style pinpoint to channel) */}
+                        <div className="pointer-events-none absolute right-0 bottom-0 left-0 bg-gradient-to-t from-black/95 via-black/55 to-transparent p-3.5 pr-16 sm:p-4 sm:pr-16">
                           <button
                             type="button"
                             onClick={(e) => {
@@ -934,47 +1528,47 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
                                 ? `Open ${creator.name} on YouTube tab`
                                 : `Open ${creator.handle} feed`
                             }
-                            className="pointer-events-auto group/ch mb-2 inline-flex min-h-[44px] max-w-full items-center gap-2.5 rounded-xl pr-2 text-left transition-colors hover:bg-white/10"
+                            className="pointer-events-auto group/ch mb-1.5 inline-flex min-h-[44px] max-w-full items-center gap-2 rounded-xl pr-2 text-left transition-colors hover:bg-white/10"
                           >
                             {avatarUrl ? (
                               <img
                                 src={avatarUrl}
                                 alt={creator.name}
                                 referrerPolicy="no-referrer"
-                                className="h-9 w-9 shrink-0 rounded-full border border-white/25 object-cover"
+                                className="h-8 w-8 sm:h-9 sm:w-9 shrink-0 rounded-full border border-white/25 object-cover"
                               />
                             ) : (
-                              <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-white/25 bg-[#EC4899]/80 font-display text-xs font-bold text-white">
+                              <div className="flex h-8 w-8 sm:h-9 sm:w-9 shrink-0 items-center justify-center rounded-full border border-white/25 bg-[#EC4899]/80 font-display text-xs font-bold text-white">
                                 {creator.name.charAt(0).toUpperCase()}
                               </div>
                             )}
                             <div className="min-w-0">
                               <div className="flex items-center gap-1.5">
-                                <span className="truncate font-display text-sm font-bold text-white group-hover/ch:text-[#38BDF8]">
+                                <span className="truncate font-display text-xs sm:text-sm font-bold text-white group-hover/ch:text-[#38BDF8]">
                                   {creator.name}
                                 </span>
                                 <span className={`rounded px-1.5 py-0.5 text-[10px] font-bold ${badge.cls}`}>
                                   {badge.label}
                                 </span>
                               </div>
-                              <p className="truncate font-mono-data text-[11px] text-[#CBD5E1] group-hover/ch:underline">
+                              <p className="truncate font-mono-data text-[10px] sm:text-[11px] text-[#CBD5E1] group-hover/ch:underline">
                                 {creator.handle} ·{' '}
                                 {creator.platform === 'youtube' ? 'View Channel →' : 'View Creator →'}
                               </p>
                             </div>
                           </button>
 
-                          <p className="line-clamp-2 font-display text-sm font-semibold text-white drop-shadow">
+                          <p className="line-clamp-2 font-display text-xs sm:text-sm font-semibold text-white drop-shadow">
                             {cleanTitle}
                           </p>
-                          <p className="mt-0.5 truncate font-mono-data text-[11px] text-[#CBD5E1]">
+                          <p className="mt-0.5 truncate font-mono-data text-[10px] sm:text-[11px] text-[#CBD5E1]">
                             {idx + 1}/{filteredShorts.length} · {item.extension.replace('.', '').toUpperCase()} ·{' '}
                             {formatBytes(item.sizeBytes)}
                           </p>
                         </div>
 
                         {/* Right Action Rail (>= 44x44px hitboxes) */}
-                        <div className="absolute right-2.5 bottom-4 flex flex-col items-center gap-2.5">
+                        <div className="absolute right-2 bottom-4 flex flex-col items-center gap-2 sm:right-2.5 sm:gap-2.5">
                           <button
                             type="button"
                             onClick={() => setMuted((m) => !m)}
@@ -982,6 +1576,19 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
                             className="flex h-11 w-11 items-center justify-center rounded-full border border-white/15 bg-black/60 text-white backdrop-blur-md hover:bg-black/80"
                           >
                             {muted ? <VolumeX size={18} /> : <Volume2 size={18} />}
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={() => toggleLikeShort(entry.uid)}
+                            aria-label={isLiked ? 'Unlike Short' : 'Like Short'}
+                            className={`flex h-11 w-11 items-center justify-center rounded-full border backdrop-blur-md transition-colors ${
+                              isLiked
+                                ? 'border-[#EC4899]/70 bg-[#EC4899] text-white'
+                                : 'border-white/15 bg-black/60 text-white hover:bg-black/80'
+                            }`}
+                          >
+                            <Heart size={17} fill={isLiked ? 'currentColor' : 'none'} />
                           </button>
 
                           <button
@@ -999,7 +1606,7 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
                             onClick={() => setAutoAdvance((a) => !a)}
                             aria-label={autoAdvance ? 'Switch to Loop Clip' : 'Switch to Auto-Advance Next'}
                             title={autoAdvance ? 'Auto-Advance ON' : 'Loop Clip ON'}
-                            className={`flex h-11 w-11 items-center justify-center rounded-full border backdrop-blur-md transition-colors ${
+                            className={`hidden sm:flex h-11 w-11 items-center justify-center rounded-full border backdrop-blur-md transition-colors ${
                               autoAdvance
                                 ? 'border-[#EC4899]/70 bg-[#EC4899]/80 text-white'
                                 : 'border-white/15 bg-black/60 text-white hover:bg-black/80'
@@ -1013,7 +1620,7 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
                             onClick={cyclePlaybackRate}
                             aria-label={`Playback speed ${playbackRate}x`}
                             title="Cycle Speed (0.75x / 1x / 1.5x / 2x)"
-                            className="flex h-11 w-11 items-center justify-center rounded-full border border-white/15 bg-black/60 font-mono-data text-[11px] font-bold text-white backdrop-blur-md hover:bg-black/80"
+                            className="hidden sm:flex h-11 w-11 items-center justify-center rounded-full border border-white/15 bg-black/60 font-mono-data text-[11px] font-bold text-white backdrop-blur-md hover:bg-black/80"
                           >
                             {playbackRate}x
                           </button>
@@ -1045,7 +1652,7 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
                             onClick={() => onOpenDetail(item)}
                             aria-label="Details"
                             title="Media Details"
-                            className="flex h-11 w-11 items-center justify-center rounded-full border border-white/15 bg-black/60 text-white backdrop-blur-md hover:bg-black/80"
+                            className="hidden sm:flex h-11 w-11 items-center justify-center rounded-full border border-white/15 bg-black/60 text-white backdrop-blur-md hover:bg-black/80"
                           >
                             <Info size={17} />
                           </button>
@@ -1055,7 +1662,7 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
                             onClick={() => void handleInspectSpecs(item)}
                             aria-label="Video Specs Inspector"
                             title="Inspect Codec / Resolution Specs"
-                            className="flex h-11 w-11 items-center justify-center rounded-full border border-white/15 bg-black/60 text-white backdrop-blur-md hover:bg-[#EC4899]"
+                            className="hidden sm:flex h-11 w-11 items-center justify-center rounded-full border border-white/15 bg-black/60 text-white backdrop-blur-md hover:bg-[#EC4899]"
                           >
                             <Activity size={17} />
                           </button>
@@ -1066,7 +1673,7 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
                               onClick={() => onEditMetadata(item)}
                               aria-label={`Edit metadata for ${cleanTitle}`}
                               title="Edit Metadata"
-                              className="flex h-11 w-11 items-center justify-center rounded-full border border-white/15 bg-black/60 text-white backdrop-blur-md hover:bg-[#EC4899]"
+                              className="hidden sm:flex h-11 w-11 items-center justify-center rounded-full border border-white/15 bg-black/60 text-white backdrop-blur-md hover:bg-[#EC4899]"
                             >
                               <Edit3 size={17} />
                             </button>
@@ -1078,7 +1685,7 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
                               download={item.filename}
                               aria-label={`Download ${cleanTitle}`}
                               title="Download"
-                              className="flex h-11 w-11 items-center justify-center rounded-full border border-white/15 bg-black/60 text-white backdrop-blur-md hover:bg-black/80"
+                              className="hidden sm:flex h-11 w-11 items-center justify-center rounded-full border border-white/15 bg-black/60 text-white backdrop-blur-md hover:bg-black/80"
                             >
                               <Download size={17} />
                             </a>
@@ -1091,15 +1698,91 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
               </div>
             </div>
           ) : (
-            /* 9:16 Shorts Grid with Clickable Creator Link */
-            <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5">
-              {filteredShorts.map((item, idx) => {
-                const creator = extractShortsCreatorInfo(item);
+            /* 9:16 Unified Shorts Grid (Local + Online YouTube Shorts) */
+            <div className="grid grid-cols-2 gap-3.5 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5">
+              {filteredShorts.map((entry, idx) => {
+                const creator = entry.creator;
                 const badge = getPlatformBadge(creator);
-                const cleanTitle = getCleanMediaTitle(item);
+                const isLiked = likedSet.has(entry.uid);
+
+                if (entry.kind === 'online') {
+                  const grabKey = entry.short.videoId || entry.short.url;
+                  const isGrabbed = Boolean(grabbedMap[grabKey]);
+                  return (
+                    <div key={entry.uid} className="group relative text-left">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setShortsLayout('feed');
+                          window.setTimeout(() => scrollToSlide(idx), 60);
+                        }}
+                        className="w-full text-left"
+                      >
+                        <div className="relative aspect-[9/16] overflow-hidden rounded-xl border border-[#1E293B] bg-[#111622]">
+                          <img
+                            src={entry.short.thumbnailUrl}
+                            alt={entry.title}
+                            loading="lazy"
+                            referrerPolicy="no-referrer"
+                            className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-105"
+                          />
+                          <span className="absolute top-2 left-2 inline-flex items-center gap-1 rounded bg-[#EF4444] px-1.5 py-0.5 text-[10px] font-semibold text-white backdrop-blur-sm">
+                            <Play size={10} fill="currentColor" />
+                            Online YT
+                          </span>
+                        </div>
+                        <p className="mt-2 line-clamp-2 text-xs sm:text-sm font-medium text-[#F1F5F9]">
+                          {entry.title}
+                        </p>
+                      </button>
+
+                      <div className="mt-1 flex items-center justify-between gap-2">
+                        <button
+                          type="button"
+                          onClick={() => handlePinpointCreator(creator)}
+                          className="min-w-0 truncate text-xs text-[#38BDF8] hover:underline"
+                        >
+                          {creator.handle}
+                        </button>
+                        <button
+                          type="button"
+                          aria-label="Grab Short to Gallery"
+                          onClick={() =>
+                            void handleGrabShortInPlace(entry.short.url, grabKey, entry.title)
+                          }
+                          className={`inline-flex shrink-0 items-center gap-1 text-[11px] font-medium ${
+                            isGrabbed ? 'text-emerald-400' : 'text-[#94A3B8] hover:text-[#38BDF8]'
+                          }`}
+                        >
+                          {isGrabbed ? <Check size={12} /> : <DownloadCloud size={12} />}
+                          {isGrabbed ? 'Sent' : 'Grab'}
+                        </button>
+                      </div>
+
+                      <button
+                        type="button"
+                        aria-label={isLiked ? 'Unlike Short' : 'Like Short'}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          toggleLikeShort(entry.uid);
+                        }}
+                        className={`absolute top-2 right-2 flex h-9 w-9 items-center justify-center rounded-full backdrop-blur-md transition-colors ${
+                          isLiked
+                            ? 'bg-[#EC4899] text-white'
+                            : 'bg-black/75 text-[#CBD5E1] hover:bg-[#EC4899] hover:text-white'
+                        }`}
+                      >
+                        <Heart size={13} fill={isLiked ? 'currentColor' : 'none'} />
+                      </button>
+                    </div>
+                  );
+                }
+
+                const item = entry.item;
+                const cleanTitle = entry.title;
                 const thumbSrc = item.thumbUrl || item.artworkUrl;
                 return (
-                  <div key={item.id} className="group relative text-left">
+                  <div key={entry.uid} className="group relative text-left">
                     <button
                       type="button"
                       onClick={() => {
@@ -1129,7 +1812,7 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
                           {badge.label}
                         </span>
                       </div>
-                      <p className="mt-2 line-clamp-2 text-sm font-medium text-[#F1F5F9]">
+                      <p className="mt-2 line-clamp-2 text-xs sm:text-sm font-medium text-[#F1F5F9]">
                         {cleanTitle}
                       </p>
                     </button>
@@ -1146,6 +1829,22 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
                       </span>
                     </button>
 
+                    <button
+                      type="button"
+                      aria-label={isLiked ? 'Unlike Short' : 'Like Short'}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        toggleLikeShort(entry.uid);
+                      }}
+                      className={`absolute top-2 right-2 flex h-9 w-9 items-center justify-center rounded-full backdrop-blur-md transition-colors ${
+                        isLiked
+                          ? 'bg-[#EC4899] text-white'
+                          : 'bg-black/75 text-[#CBD5E1] hover:bg-[#EC4899] hover:text-white'
+                      }`}
+                    >
+                      <Heart size={13} fill={isLiked ? 'currentColor' : 'none'} />
+                    </button>
+
                     {onEditMetadata && (
                       <button
                         type="button"
@@ -1154,7 +1853,7 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
                           e.stopPropagation();
                           onEditMetadata(item);
                         }}
-                        className="absolute top-2 right-2 flex h-8 w-8 items-center justify-center rounded-full bg-black/75 text-[#CBD5E1] opacity-90 backdrop-blur-md transition-opacity hover:bg-[#EC4899] hover:text-white sm:opacity-0 sm:group-hover:opacity-100"
+                        className="absolute top-12 right-2 flex h-9 w-9 items-center justify-center rounded-full bg-black/75 text-[#CBD5E1] opacity-90 backdrop-blur-md transition-opacity hover:bg-[#EC4899] hover:text-white sm:opacity-0 sm:group-hover:opacity-100"
                       >
                         <Edit3 size={13} />
                       </button>
@@ -1215,16 +1914,17 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
                 </div>
               )}
 
-              {creatorFeeds.length > 0 && (
+              {(creatorFeeds.length > 0 || youtubeChannels.length > 0) && (
                 <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#1E293B] bg-[#0B0F18] px-4 py-2.5 text-xs">
                   <span className="text-[#94A3B8]">
-                    {creatorFeeds.length} creator {creatorFeeds.length === 1 ? 'feed' : 'feeds'} tracked · Auto-sync 15m
+                    {mergedCreators.length} creator {mergedCreators.length === 1 ? 'feed' : 'feeds'} tracked ·{' '}
+                    {onlineCount} online Shorts ready to stream
                   </span>
                   <button
                     type="button"
                     disabled={syncingAllFeeds}
                     onClick={() => void handleSyncAllFeeds()}
-                    className="inline-flex items-center gap-1.5 rounded-lg border border-[#1E293B] bg-[#111622] px-3 py-1.5 text-xs font-medium text-[#F1F5F9] hover:border-[#EC4899] disabled:opacity-50"
+                    className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border border-[#1E293B] bg-[#111622] px-3 py-1.5 text-xs font-medium text-[#F1F5F9] hover:border-[#EC4899] disabled:opacity-50"
                   >
                     <RefreshCw size={12} className={syncingAllFeeds ? 'animate-spin' : ''} />
                     {syncingAllFeeds ? 'Syncing Feeds...' : 'Sync All Feeds'}
@@ -1233,7 +1933,7 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
               )}
 
               {mergedCreators.length === 0 ? (
-                <div className="rounded-2xl border border-[#1E293B] bg-[#111622] p-12 text-center">
+                <div className="rounded-2xl border border-[#1E293B] bg-[#111622] p-8 sm:p-12 text-center">
                   <Users size={28} className="mx-auto text-[#EC4899]" />
                   <h2 className="font-display mt-3 text-lg font-semibold text-[#F1F5F9]">
                     No Shorts Creator Feeds Added Yet
@@ -1248,13 +1948,20 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
                 <div className="grid grid-cols-1 gap-5 md:grid-cols-2 xl:grid-cols-3">
                   {mergedCreators.map((creator) => {
                     const feed = creator.feed;
-                    const coverBanner = feed?.bannerUrl || creator.localVideos[0]?.thumbUrl || creator.localVideos[0]?.artworkUrl;
-                    const avatar = feed?.avatarUrl || resolveCreatorAvatar({
-                      name: creator.name,
-                      handle: creator.handle,
-                      platform: creator.platform,
-                      youtubeQuery: creator.youtubeQuery,
-                    });
+                    const ytCh = creator.youtubeChannel;
+                    const coverBanner =
+                      creator.bannerUrl ||
+                      creator.localVideos[0]?.thumbUrl ||
+                      creator.localVideos[0]?.artworkUrl ||
+                      creator.onlineShorts[0]?.thumbnailUrl;
+                    const avatar =
+                      creator.avatarUrl ||
+                      resolveCreatorAvatar({
+                        name: creator.name,
+                        handle: creator.handle,
+                        platform: creator.platform,
+                        youtubeQuery: creator.youtubeQuery,
+                      });
                     const isYouTube = creator.platform === 'youtube';
 
                     return (
@@ -1266,7 +1973,7 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
                           type="button"
                           onClick={() => {
                             setSelectedCreatorKey(creator.key);
-                            setCreatorSubTab(creator.localVideos.length > 0 ? 'local' : 'online');
+                            setCreatorSubTab(creator.onlineShorts.length > 0 && creator.localVideos.length === 0 ? 'online' : creator.localVideos.length > 0 ? 'local' : 'online');
                           }}
                           className="block w-full text-left"
                         >
@@ -1314,39 +2021,45 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
                               <p className="font-mono-data truncate text-xs text-[#94A3B8]">
                                 {[
                                   creator.handle,
-                                  feed?.subscriberText,
+                                  creator.subscriberText,
                                   `${creator.localVideos.length} local`,
-                                  feed?.shorts.length ? `${feed.shorts.length} online` : '',
+                                  creator.onlineShorts.length ? `${creator.onlineShorts.length} online` : '',
                                 ]
                                   .filter(Boolean)
                                   .join(' · ')}
                               </p>
-                              {feed?.description && (
+                              {creator.description && (
                                 <p className="line-clamp-2 pt-1 text-xs text-[#94A3B8]/90">
-                                  {feed.description}
+                                  {creator.description}
                                 </p>
                               )}
                             </div>
                           </div>
                         </button>
 
-                        <div className="flex items-center justify-between gap-2 border-t border-[#1E293B] px-4 py-2.5">
+                        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[#1E293B] px-4 py-2.5">
                           <div className="flex items-center gap-3">
-                            {feed ? (
+                            {feed || ytCh ? (
                               <button
                                 type="button"
                                 onClick={async () => {
-                                  setRefreshingFeedId(feed.id);
-                                  await onRefreshCreatorFeed(feed);
+                                  const syncId = feed?.id || ytCh!.channelId;
+                                  setRefreshingFeedId(syncId);
+                                  if (feed) await onRefreshCreatorFeed(feed);
+                                  if (ytCh && onRefreshYouTubeChannel) await onRefreshYouTubeChannel(ytCh);
                                   setRefreshingFeedId(null);
                                 }}
-                                className="inline-flex items-center gap-1.5 text-xs text-[#94A3B8] hover:text-white"
+                                className="inline-flex min-h-[32px] items-center gap-1.5 text-xs text-[#94A3B8] hover:text-white"
                               >
                                 <RefreshCw
                                   size={12}
-                                  className={refreshingFeedId === feed.id ? 'animate-spin' : ''}
+                                  className={
+                                    refreshingFeedId === (feed?.id || ytCh?.channelId)
+                                      ? 'animate-spin'
+                                      : ''
+                                  }
                                 />
-                                Sync Feed
+                                Sync Shorts
                               </button>
                             ) : (
                               <button
@@ -1358,7 +2071,7 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
                                     creator.platform === 'tiktok' ? 'tiktok' : 'youtube'
                                   )
                                 }
-                                className="inline-flex items-center gap-1.5 text-xs font-medium text-[#EC4899] hover:underline"
+                                className="inline-flex min-h-[32px] items-center gap-1.5 text-xs font-medium text-[#EC4899] hover:underline"
                               >
                                 <Plus size={12} />
                                 Fetch Live Shorts
@@ -1371,7 +2084,7 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
                                 onClick={() =>
                                   onOpenYouTubeChannel(creator.youtubeQuery || creator.handle)
                                 }
-                                className="inline-flex items-center gap-1 text-xs font-medium text-[#EF4444] hover:underline"
+                                className="inline-flex min-h-[32px] items-center gap-1 text-xs font-medium text-[#EF4444] hover:underline"
                               >
                                 <Youtube size={12} />
                                 YouTube Side
@@ -1383,7 +2096,7 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
                             <button
                               type="button"
                               onClick={() => onRemoveCreatorFeed(feed.id)}
-                              className="inline-flex items-center gap-1 text-xs text-[#94A3B8] hover:text-red-400"
+                              className="inline-flex min-h-[32px] items-center gap-1 text-xs text-[#94A3B8] hover:text-red-400"
                             >
                               <Trash2 size={12} />
                               Remove
@@ -1403,7 +2116,7 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
                 <button
                   type="button"
                   onClick={() => setSelectedCreatorKey(null)}
-                  className="inline-flex items-center gap-2 text-sm font-medium text-[#94A3B8] hover:text-white"
+                  className="inline-flex min-h-[36px] items-center gap-2 text-sm font-medium text-[#94A3B8] hover:text-white"
                 >
                   <ArrowLeft size={16} />
                   Back to Feeds &amp; Channels
@@ -1416,27 +2129,36 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
                       onClick={() =>
                         onOpenYouTubeChannel(selectedCreator.youtubeQuery || selectedCreator.handle)
                       }
-                      className="inline-flex items-center gap-1.5 rounded-lg bg-[#EF4444] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[#DC2626]"
+                      className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg bg-[#EF4444] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[#DC2626]"
                     >
                       <Youtube size={13} />
-                      Open Channel on YouTube Side
+                      Open on YouTube Side
                     </button>
                   )}
 
-                  {selectedCreator.feed ? (
+                  {selectedCreator.feed || selectedCreator.youtubeChannel ? (
                     <button
                       type="button"
                       onClick={async () => {
-                        const f = selectedCreator.feed!;
-                        setRefreshingFeedId(f.id);
-                        await onRefreshCreatorFeed(f);
+                        const syncId =
+                          selectedCreator.feed?.id || selectedCreator.youtubeChannel!.channelId;
+                        setRefreshingFeedId(syncId);
+                        if (selectedCreator.feed) await onRefreshCreatorFeed(selectedCreator.feed);
+                        if (selectedCreator.youtubeChannel && onRefreshYouTubeChannel) {
+                          await onRefreshYouTubeChannel(selectedCreator.youtubeChannel);
+                        }
                         setRefreshingFeedId(null);
                       }}
-                      className="inline-flex items-center gap-1.5 rounded-lg border border-[#1E293B] bg-[#111622] px-3 py-1.5 text-xs font-medium text-[#F1F5F9] hover:bg-[#161D2D]"
+                      className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-[#1E293B] bg-[#111622] px-3 py-1.5 text-xs font-medium text-[#F1F5F9] hover:bg-[#161D2D]"
                     >
                       <RefreshCw
                         size={13}
-                        className={refreshingFeedId === selectedCreator.feed.id ? 'animate-spin' : ''}
+                        className={
+                          refreshingFeedId ===
+                          (selectedCreator.feed?.id || selectedCreator.youtubeChannel?.channelId)
+                            ? 'animate-spin'
+                            : ''
+                        }
                       />
                       Refresh Feed
                     </button>
@@ -1450,7 +2172,7 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
                           selectedCreator.platform === 'tiktok' ? 'tiktok' : 'youtube'
                         )
                       }
-                      className="inline-flex items-center gap-1.5 rounded-lg bg-[#EC4899] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[#DB2777]"
+                      className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg bg-[#EC4899] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[#DB2777]"
                     >
                       <Plus size={13} />
                       Subscribe &amp; Fetch Online Shorts
@@ -1462,7 +2184,7 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
                       href={selectedCreator.channelUrl}
                       target="_blank"
                       rel="noopener noreferrer"
-                      className="inline-flex items-center gap-1.5 rounded-lg border border-[#1E293B] bg-[#111622] px-3 py-1.5 text-xs font-medium text-[#F1F5F9] hover:bg-[#161D2D]"
+                      className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-[#1E293B] bg-[#111622] px-3 py-1.5 text-xs font-medium text-[#F1F5F9] hover:bg-[#161D2D]"
                     >
                       <ExternalLink size={13} />
                       Profile
@@ -1472,10 +2194,10 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
               </div>
 
               <section className="overflow-hidden rounded-2xl border border-[#1E293B] bg-[#111622]">
-                <div className="h-36 w-full overflow-hidden bg-[#07090F] md:h-44">
-                  {selectedCreator.feed?.bannerUrl ? (
+                <div className="h-32 sm:h-36 w-full overflow-hidden bg-[#07090F] md:h-44">
+                  {selectedCreator.bannerUrl ? (
                     <img
-                      src={selectedCreator.feed.bannerUrl}
+                      src={selectedCreator.bannerUrl}
                       alt={selectedCreator.name}
                       referrerPolicy="no-referrer"
                       className="h-full w-full object-cover"
@@ -1485,44 +2207,44 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
                   )}
                 </div>
 
-                <div className="flex flex-col gap-4 p-6 sm:flex-row sm:items-center sm:justify-between">
+                <div className="flex flex-col gap-4 p-4 sm:p-6 sm:flex-row sm:items-center sm:justify-between">
                   <div className="flex items-center gap-4">
-                    {selectedCreator.feed?.avatarUrl ? (
+                    {selectedCreator.avatarUrl ? (
                       <img
-                        src={selectedCreator.feed.avatarUrl}
+                        src={selectedCreator.avatarUrl}
                         alt={selectedCreator.name}
                         referrerPolicy="no-referrer"
-                        className="h-20 w-20 shrink-0 rounded-full border-2 border-[#1E293B] object-cover"
+                        className="h-16 w-16 sm:h-20 sm:w-20 shrink-0 rounded-full border-2 border-[#1E293B] object-cover"
                       />
                     ) : (
-                      <div className="flex h-20 w-20 shrink-0 items-center justify-center rounded-full border-2 border-[#1E293B] bg-[#181E2E] font-display text-2xl font-bold text-[#EC4899]">
+                      <div className="flex h-16 w-16 sm:h-20 sm:w-20 shrink-0 items-center justify-center rounded-full border-2 border-[#1E293B] bg-[#181E2E] font-display text-2xl font-bold text-[#EC4899]">
                         {selectedCreator.name.charAt(0).toUpperCase()}
                       </div>
                     )}
-                    <div className="space-y-1">
-                      <h2 className="font-display text-2xl font-bold text-white">
+                    <div className="min-w-0 space-y-1">
+                      <h2 className="truncate font-display text-xl sm:text-2xl font-bold text-white">
                         {selectedCreator.name}
                       </h2>
                       <p className="font-mono-data text-xs text-[#94A3B8]">
                         {[
                           selectedCreator.handle,
-                          selectedCreator.feed?.subscriberText,
+                          selectedCreator.subscriberText,
                           `${selectedCreator.localVideos.length} saved locally`,
-                          `${selectedCreator.feed?.shorts.length || 0} online shorts`,
+                          `${selectedCreator.onlineShorts.length} online shorts`,
                         ]
                           .filter(Boolean)
                           .join(' · ')}
                       </p>
-                      {selectedCreator.feed?.description && (
+                      {selectedCreator.description && (
                         <p className="line-clamp-2 max-w-2xl text-xs text-[#CBD5E1]">
-                          {selectedCreator.feed.description}
+                          {selectedCreator.description}
                         </p>
                       )}
                     </div>
                   </div>
                 </div>
 
-                <div className="flex gap-1 border-t border-[#1E293B] px-6 py-2">
+                <div className="flex gap-1 overflow-x-auto border-t border-[#1E293B] px-4 sm:px-6 py-2 no-scrollbar">
                   <button
                     type="button"
                     onClick={() => setCreatorSubTab('local')}
@@ -1543,19 +2265,19 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
                         : 'text-[#94A3B8] hover:text-white'
                     }`}
                   >
-                    Latest Online Shorts ({selectedCreator.feed?.shorts.length || 0})
+                    Latest Online Shorts ({selectedCreator.onlineShorts.length})
                   </button>
                 </div>
               </section>
 
               {creatorSubTab === 'local' ? (
                 selectedCreator.localVideos.length === 0 ? (
-                  <div className="rounded-xl border border-[#1E293B] bg-[#111622] p-10 text-center text-sm text-[#94A3B8]">
+                  <div className="rounded-xl border border-[#1E293B] bg-[#111622] p-8 sm:p-10 text-center text-sm text-[#94A3B8]">
                     No local Shorts saved for {selectedCreator.handle} yet. Grab clips from the
                     Latest Online Shorts tab.
                   </div>
                 ) : (
-                  <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5">
+                  <div className="grid grid-cols-2 gap-3.5 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5">
                     {selectedCreator.localVideos.map((item) => {
                       const cleanTitle = getCleanMediaTitle(item);
                       const thumbSrc = item.thumbUrl || item.artworkUrl;
@@ -1596,55 +2318,20 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
                     })}
                   </div>
                 )
-              ) : !selectedCreator.feed || selectedCreator.feed.shorts.length === 0 ? (
-                <div className="rounded-xl border border-[#1E293B] bg-[#111622] p-10 text-center text-sm text-[#94A3B8]">
+              ) : selectedCreator.onlineShorts.length === 0 ? (
+                <div className="rounded-xl border border-[#1E293B] bg-[#111622] p-8 sm:p-10 text-center text-sm text-[#94A3B8]">
                   No online Shorts found for this feed yet. Click Subscribe / Refresh Feed above.
                 </div>
               ) : (
-                <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5">
-                  {selectedCreator.feed.shorts.map((v) => (
-                    <div
-                      key={v.videoId}
-                      className="group flex flex-col justify-between overflow-hidden rounded-xl border border-[#1E293B] bg-[#111622]"
-                    >
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setActiveOnlineShort({
-                            video: v,
-                            creatorName: selectedCreator.name,
-                            creatorHandle: selectedCreator.handle,
-                          })
-                        }
-                        className="text-left"
+                <div className="grid grid-cols-2 gap-3.5 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5">
+                  {selectedCreator.onlineShorts.map((v) => {
+                    const grabKey = v.videoId || v.url;
+                    const isGrabbed = Boolean(grabbedMap[grabKey]);
+                    return (
+                      <div
+                        key={grabKey}
+                        className="group flex flex-col justify-between overflow-hidden rounded-xl border border-[#1E293B] bg-[#111622]"
                       >
-                        <div className="relative aspect-[9/16] overflow-hidden bg-black">
-                          <img
-                            src={v.thumbnailUrl}
-                            alt={v.title}
-                            referrerPolicy="no-referrer"
-                            loading="lazy"
-                            className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-105"
-                          />
-                          <div className="absolute inset-0 flex items-center justify-center bg-black/0 transition-colors group-hover:bg-black/40">
-                            <div className="flex h-11 w-11 items-center justify-center rounded-full bg-[#EC4899] text-white opacity-0 shadow-xl transition-opacity group-hover:opacity-100">
-                              <Play size={17} fill="currentColor" />
-                            </div>
-                          </div>
-                        </div>
-                        <div className="p-2.5">
-                          <p className="line-clamp-2 text-xs font-semibold text-[#F1F5F9]">
-                            {v.title}
-                          </p>
-                          {v.viewsText && (
-                            <p className="font-mono-data mt-0.5 truncate text-[10px] text-[#94A3B8]">
-                              {v.viewsText}
-                            </p>
-                          )}
-                        </div>
-                      </button>
-
-                      <div className="flex items-center justify-between border-t border-[#1E293B] px-2.5 py-2">
                         <button
                           type="button"
                           onClick={() =>
@@ -1654,24 +2341,56 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
                               creatorHandle: selectedCreator.handle,
                             })
                           }
-                          className="text-[11px] font-medium text-[#F1F5F9] hover:text-white"
+                          className="text-left"
                         >
-                          Watch
+                          <div className="relative aspect-[9/16] overflow-hidden bg-black">
+                            <img
+                              src={v.thumbnailUrl}
+                              alt={v.title}
+                              referrerPolicy="no-referrer"
+                              loading="lazy"
+                              className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-105"
+                            />
+                            <div className="absolute inset-0 flex items-center justify-center bg-black/0 transition-colors group-hover:bg-black/40">
+                              <div className="flex h-11 w-11 items-center justify-center rounded-full bg-[#EC4899] text-white opacity-0 shadow-xl transition-opacity group-hover:opacity-100">
+                                <Play size={17} fill="currentColor" />
+                              </div>
+                            </div>
+                          </div>
+                          <div className="p-2.5">
+                            <p className="line-clamp-2 text-xs font-semibold text-[#F1F5F9]">
+                              {v.title}
+                            </p>
+                            {v.viewsText && (
+                              <p className="font-mono-data mt-0.5 truncate text-[10px] text-[#94A3B8]">
+                                {v.viewsText}
+                              </p>
+                            )}
+                          </div>
                         </button>
-                        {onQueueRemoteGrab && (
+
+                        <div className="flex items-center justify-between border-t border-[#1E293B] px-2.5 py-2">
                           <button
                             type="button"
-                            onClick={() => {
-                              setGrabbedMap((prev) => ({ ...prev, [v.videoId]: true }));
-                              onQueueRemoteGrab(v.url, v.title);
-                            }}
-                            className={`inline-flex items-center gap-1 text-[11px] font-medium ${
-                              grabbedMap[v.videoId]
-                                ? 'text-emerald-400'
-                                : 'text-[#38BDF8] hover:text-white'
+                            onClick={() =>
+                              setActiveOnlineShort({
+                                video: v,
+                                creatorName: selectedCreator.name,
+                                creatorHandle: selectedCreator.handle,
+                              })
+                            }
+                            className="min-h-[32px] text-[11px] font-medium text-[#F1F5F9] hover:text-white"
+                          >
+                            Watch
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void handleGrabShortInPlace(v.url, grabKey, v.title)}
+                            className={`inline-flex min-h-[32px] items-center gap-1 text-[11px] font-medium ${
+                              isGrabbed ? 'text-emerald-400' : 'text-[#38BDF8] hover:text-white'
                             }`}
                           >
-                            {grabbedMap[v.videoId] ? (
+                            {isGrabbed ? (
                               <>
                                 <Check size={11} /> Sent
                               </>
@@ -1681,10 +2400,10 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
                               </>
                             )}
                           </button>
-                        )}
+                        </div>
                       </div>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               )}
             </div>
@@ -1761,64 +2480,77 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
         )
       )}
 
-      {/* Online Short Preview Modal (for Feeds & Channels) */}
-      {activeOnlineShort && (
-        <div
-          className="fixed inset-0 z-50 flex flex-col bg-[#05070B]/95 backdrop-blur-md"
-          role="dialog"
-          aria-modal="true"
-          aria-label={activeOnlineShort.video.title}
-        >
-          <div className="flex items-center justify-between gap-4 border-b border-[#1E293B] px-5 py-3">
-            <div className="min-w-0">
-              <p className="truncate font-display text-base font-semibold text-white">
-                {activeOnlineShort.video.title}
-              </p>
-              <p className="truncate text-xs text-[#94A3B8]">
-                {activeOnlineShort.creatorName} ({activeOnlineShort.creatorHandle})
-              </p>
-            </div>
-            <div className="flex items-center gap-2 shrink-0">
-              {onQueueRemoteGrab && (
+      {/* Online Short Preview Modal (Mobile Safe-Area + Direct Grab to Gallery) */}
+      {activeOnlineShort && (() => {
+        const ytId =
+          extractYouTubeVideoId(activeOnlineShort.video.url) ||
+          activeOnlineShort.video.videoId;
+        const grabKey = activeOnlineShort.video.videoId || activeOnlineShort.video.url;
+        const isGrabbed = Boolean(grabbedMap[grabKey]);
+        return (
+          <div
+            className="fixed inset-0 z-50 flex flex-col bg-[#05070B]/95 backdrop-blur-md pb-safe"
+            role="dialog"
+            aria-modal="true"
+            aria-label={activeOnlineShort.video.title}
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2.5 border-b border-[#1E293B] px-3 sm:px-5 pt-[max(0.75rem,env(safe-area-inset-top))] pb-3">
+              <div className="min-w-0 flex-1">
+                <p className="truncate font-display text-sm sm:text-base font-semibold text-white">
+                  {activeOnlineShort.video.title}
+                </p>
+                <p className="truncate text-xs text-[#94A3B8]">
+                  {activeOnlineShort.creatorName} ({activeOnlineShort.creatorHandle})
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
                 <button
                   type="button"
-                  onClick={() => onQueueRemoteGrab(activeOnlineShort.video.url, activeOnlineShort.video.title)}
-                  className="inline-flex items-center gap-1.5 rounded-lg bg-[#2563EB] px-3.5 py-1.5 text-xs font-medium text-white hover:bg-[#1D4ED8]"
+                  onClick={() =>
+                    void handleGrabShortInPlace(
+                      activeOnlineShort.video.url,
+                      grabKey,
+                      activeOnlineShort.video.title
+                    )
+                  }
+                  className={`inline-flex min-h-[36px] items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium text-white ${
+                    isGrabbed ? 'bg-emerald-600' : 'bg-[#2563EB] hover:bg-[#1D4ED8]'
+                  }`}
                 >
-                  <DownloadCloud size={14} />
-                  Grab Short to Gallery
+                  {isGrabbed ? <Check size={14} /> : <DownloadCloud size={14} />}
+                  {isGrabbed ? 'Queued' : 'Grab to Gallery'}
                 </button>
-              )}
-              <a
-                href={activeOnlineShort.video.url}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="inline-flex items-center gap-1.5 rounded-lg border border-[#1E293B] bg-[#111622] px-3 py-1.5 text-xs font-medium text-[#F1F5F9]"
-              >
-                <ExternalLink size={13} />
-                Open Link
-              </a>
-              <button
-                type="button"
-                onClick={() => setActiveOnlineShort(null)}
-                className="rounded-lg border border-[#1E293B] bg-[#111622] px-3 py-1.5 text-xs font-medium text-[#94A3B8] hover:text-white"
-              >
-                Close
-              </button>
+                <a
+                  href={activeOnlineShort.video.url}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-[#1E293B] bg-[#111622] px-3 py-1.5 text-xs font-medium text-[#F1F5F9]"
+                >
+                  <ExternalLink size={13} />
+                  Open
+                </a>
+                <button
+                  type="button"
+                  onClick={() => setActiveOnlineShort(null)}
+                  className="min-h-[36px] rounded-lg border border-[#1E293B] bg-[#111622] px-3 py-1.5 text-xs font-medium text-[#94A3B8] hover:text-white"
+                >
+                  Close
+                </button>
+              </div>
+            </div>
+
+            <div className="flex flex-1 items-center justify-center bg-black p-3 sm:p-4">
+              <iframe
+                src={`https://www.youtube-nocookie.com/embed/${ytId}?autoplay=1&playsinline=1&rel=0`}
+                title={activeOnlineShort.video.title}
+                allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; fullscreen"
+                allowFullScreen
+                className="aspect-[9/16] h-full max-h-[78dvh] w-auto max-w-full rounded-xl border border-[#1E293B]"
+              />
             </div>
           </div>
-
-          <div className="flex flex-1 items-center justify-center bg-black p-4">
-            <iframe
-              src={`https://www.youtube-nocookie.com/embed/${activeOnlineShort.video.videoId}?autoplay=1&rel=0`}
-              title={activeOnlineShort.video.title}
-              allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; fullscreen"
-              allowFullScreen
-              className="aspect-[9/16] h-full max-h-[82vh] w-auto rounded-xl border border-[#1E293B]"
-            />
-          </div>
-        </div>
-      )}
+        );
+      })()}
 
       {/* Full Photo Gallery Lightbox (Zoom, Slideshow, Prev/Next) */}
       {lightboxImage && (() => {
@@ -1831,7 +2563,7 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
         };
         return (
           <div
-            className="fixed inset-0 z-50 flex flex-col items-center justify-center bg-black/95 p-4 backdrop-blur-md"
+            className="fixed inset-0 z-50 flex flex-col items-center justify-center bg-black/95 px-3 sm:px-4 pt-[max(0.75rem,env(safe-area-inset-top))] pb-safe backdrop-blur-md"
             role="dialog"
             aria-modal="true"
             aria-label={lightboxImage.title}

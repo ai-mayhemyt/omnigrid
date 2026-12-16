@@ -4,11 +4,13 @@ import {
   ArrowLeft,
   Bell,
   Check,
+  Clock,
   DownloadCloud,
   ExternalLink,
   Film,
   Folder,
   FolderOpen,
+  ListPlus,
   Music,
   Play,
   Plus,
@@ -70,6 +72,18 @@ interface ActiveEmbed {
   isShort?: boolean;
 }
 
+interface YouTubeQueueEntry {
+  videoId: string;
+  title: string;
+  channelTitle: string;
+  thumbnailUrl: string;
+  url: string;
+  isShort?: boolean;
+  addedAt: number;
+}
+
+const YT_WATCH_QUEUE_KEY = 'omnigrid_yt_queue_v1';
+
 const GENERIC_FOLDER_NAMES = new Set([
   'youtube',
   'youtube uploads',
@@ -117,7 +131,9 @@ export const YouTubeView: React.FC<YouTubeViewProps> = ({
   requestedChannelQuery,
   onClearRequestedChannel,
 }) => {
-  const [tab, setTab] = useState<'recent' | 'channels' | 'videos' | 'shorts' | 'live'>('recent');
+  const [tab, setTab] = useState<'recent' | 'channels' | 'videos' | 'shorts' | 'live' | 'queue'>(
+    'recent'
+  );
   const [channelFilter, setChannelFilter] = useState<'all' | 'favorites' | 'following'>('all');
   const [selectedChannelId, setSelectedChannelId] = useState<string | null>(null);
   const [selectedFolderOnly, setSelectedFolderOnly] = useState<YouTubeFolderGroup | null>(null);
@@ -142,6 +158,33 @@ export const YouTubeView: React.FC<YouTubeViewProps> = ({
   const [activeEmbed, setActiveEmbed] = useState<ActiveEmbed | null>(null);
   const [grabStatusMap, setGrabStatusMap] = useState<Record<string, 'queued' | 'error'>>({});
   const [grabNotice, setGrabNotice] = useState<string | null>(null);
+  const [ytQueue, setYtQueue] = useState<YouTubeQueueEntry[]>(() => {
+    try {
+      const raw = localStorage.getItem(YT_WATCH_QUEUE_KEY);
+      const parsed = raw ? JSON.parse(raw) : [];
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  });
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(YT_WATCH_QUEUE_KEY, JSON.stringify(ytQueue));
+    } catch {
+      // ignore storage errors
+    }
+  }, [ytQueue]);
+
+  const ytQueueIds = useMemo(() => new Set(ytQueue.map((q) => q.videoId)), [ytQueue]);
+
+  const toggleWatchQueue = (entry: Omit<YouTubeQueueEntry, 'addedAt'>) => {
+    setYtQueue((prev) => {
+      const exists = prev.some((q) => q.videoId === entry.videoId);
+      if (exists) return prev.filter((q) => q.videoId !== entry.videoId);
+      return [{ ...entry, addedAt: Date.now() }, ...prev];
+    });
+  };
 
   const attemptedFolderSyncRef = useRef<Set<string>>(new Set());
 
@@ -532,7 +575,7 @@ export const YouTubeView: React.FC<YouTubeViewProps> = ({
               </p>
             </div>
 
-            <div className="flex flex-wrap items-center gap-1 rounded-lg border border-[#1E293B] bg-[#111622] p-1 self-start">
+            <div className="flex max-w-full items-center gap-1 overflow-x-auto no-scrollbar rounded-lg border border-[#1E293B] bg-[#111622] p-1 self-start sm:flex-wrap">
               {(
                 [
                   { id: 'recent', label: `Recently Added (${recentDownloadedVideos.length})` },
@@ -543,6 +586,7 @@ export const YouTubeView: React.FC<YouTubeViewProps> = ({
                     label: `Shorts (${allChannelShorts.length + localShortsItems.length})`,
                   },
                   { id: 'live', label: `Live (${liveChannels.length})` },
+                  { id: 'queue', label: `Watch Queue (${ytQueue.length})` },
                 ] as const
               ).map((t) => (
                 <button
@@ -627,7 +671,7 @@ export const YouTubeView: React.FC<YouTubeViewProps> = ({
                 e.preventDefault();
                 fetchAndAddChannel(channelQuery);
               }}
-              className="flex gap-2 rounded-xl border border-[#1E293B] bg-[#111622] p-3"
+              className="flex flex-col gap-2 rounded-xl border border-[#1E293B] bg-[#111622] p-3 sm:flex-row"
             >
               <input
                 type="text"
@@ -639,7 +683,7 @@ export const YouTubeView: React.FC<YouTubeViewProps> = ({
               <button
                 type="submit"
                 disabled={addingChannel}
-                className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-[#1E293B] bg-[#0A0D14] px-4 text-xs font-semibold text-[#F1F5F9] hover:border-[#EF4444] disabled:opacity-50 whitespace-nowrap shrink-0"
+                className="inline-flex h-9 items-center justify-center gap-1.5 rounded-lg border border-[#1E293B] bg-[#0A0D14] px-4 text-xs font-semibold text-[#F1F5F9] hover:border-[#EF4444] disabled:opacity-50 whitespace-nowrap shrink-0"
               >
                 <Plus size={14} />
                 {addingChannel ? 'Syncing...' : 'Add Channel'}
@@ -648,7 +692,7 @@ export const YouTubeView: React.FC<YouTubeViewProps> = ({
 
             <form
               onSubmit={handleOpenLiveUrl}
-              className="flex gap-2 rounded-xl border border-[#1E293B] bg-[#111622] p-3"
+              className="flex flex-col gap-2 rounded-xl border border-[#1E293B] bg-[#111622] p-3 sm:flex-row"
             >
               <input
                 type="url"
@@ -659,7 +703,7 @@ export const YouTubeView: React.FC<YouTubeViewProps> = ({
               />
               <button
                 type="submit"
-                className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-[#1E293B] bg-[#0A0D14] px-4 text-xs font-medium text-[#F1F5F9] hover:bg-[#161D2D] whitespace-nowrap shrink-0"
+                className="inline-flex h-9 items-center justify-center gap-1.5 rounded-lg border border-[#1E293B] bg-[#0A0D14] px-4 text-xs font-medium text-[#F1F5F9] hover:bg-[#161D2D] whitespace-nowrap shrink-0"
               >
                 <Play size={14} />
                 Watch Stream
@@ -1086,7 +1130,7 @@ export const YouTubeView: React.FC<YouTubeViewProps> = ({
               {allLatestVideos.length > 0 && (
                 <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
                   <div className="flex flex-1 flex-wrap items-center gap-2">
-                    <div className="relative min-w-[200px] flex-1 max-w-sm">
+                    <div className="relative min-w-0 w-full flex-1 sm:min-w-[200px] sm:max-w-sm">
                       <Search
                         size={14}
                         className="pointer-events-none absolute top-1/2 left-3 -translate-y-1/2 text-[#94A3B8]"
@@ -1160,6 +1204,16 @@ export const YouTubeView: React.FC<YouTubeViewProps> = ({
                       channelAvatar={channel.avatarUrl}
                       grabStatus={grabStatusMap[video.videoId]}
                       audioGrabStatus={grabStatusMap[`${video.videoId}_audio`]}
+                      isQueued={ytQueueIds.has(video.videoId)}
+                      onToggleQueue={() =>
+                        toggleWatchQueue({
+                          videoId: video.videoId,
+                          title: video.title,
+                          channelTitle: channel.title,
+                          thumbnailUrl: video.thumbnailUrl,
+                          url: video.url,
+                        })
+                      }
                       onWatch={() =>
                         setActiveEmbed({
                           videoId: video.videoId,
@@ -1191,7 +1245,7 @@ export const YouTubeView: React.FC<YouTubeViewProps> = ({
               {(allChannelShorts.length > 0 || localShortsItems.length > 0) && (
                 <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
                   <div className="flex flex-1 flex-wrap items-center gap-2">
-                    <div className="relative min-w-[200px] flex-1 max-w-sm">
+                    <div className="relative min-w-0 w-full flex-1 sm:min-w-[200px] sm:max-w-sm">
                       <Search
                         size={14}
                         className="pointer-events-none absolute top-1/2 left-3 -translate-y-1/2 text-[#94A3B8]"
@@ -1310,24 +1364,51 @@ export const YouTubeView: React.FC<YouTubeViewProps> = ({
                           )}
                           <span className="truncate">{channel.title}</span>
                         </button>
-                        <button
-                          type="button"
-                          title="Grab Short to Gallery"
-                          onClick={() =>
-                            handleGrabToMediaGrabber(short.url, short.videoId, short.title)
-                          }
-                          className={`shrink-0 text-[11px] font-medium ${
-                            grabStatusMap[short.videoId] === 'queued'
-                              ? 'text-emerald-400'
-                              : 'text-[#94A3B8] hover:text-[#38BDF8]'
-                          }`}
-                        >
-                          {grabStatusMap[short.videoId] === 'queued' ? (
-                            <Check size={13} />
-                          ) : (
-                            <DownloadCloud size={13} />
-                          )}
-                        </button>
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <button
+                            type="button"
+                            title={ytQueueIds.has(short.videoId) ? 'Remove from Watch Queue' : 'Add to Watch Queue'}
+                            onClick={() =>
+                              toggleWatchQueue({
+                                videoId: short.videoId,
+                                title: short.title,
+                                channelTitle: channel.title,
+                                thumbnailUrl: short.thumbnailUrl,
+                                url: short.url,
+                                isShort: true,
+                              })
+                            }
+                            className={`p-1 transition-colors ${
+                              ytQueueIds.has(short.videoId)
+                                ? 'text-amber-300'
+                                : 'text-[#94A3B8] hover:text-white'
+                            }`}
+                          >
+                            {ytQueueIds.has(short.videoId) ? (
+                              <Check size={13} />
+                            ) : (
+                              <ListPlus size={13} />
+                            )}
+                          </button>
+                          <button
+                            type="button"
+                            title="Grab Short to Gallery"
+                            onClick={() =>
+                              handleGrabToMediaGrabber(short.url, short.videoId, short.title)
+                            }
+                            className={`shrink-0 p-1 text-[11px] font-medium ${
+                              grabStatusMap[short.videoId] === 'queued'
+                                ? 'text-emerald-400'
+                                : 'text-[#94A3B8] hover:text-[#38BDF8]'
+                            }`}
+                          >
+                            {grabStatusMap[short.videoId] === 'queued' ? (
+                              <Check size={13} />
+                            ) : (
+                              <DownloadCloud size={13} />
+                            )}
+                          </button>
+                        </div>
                       </div>
                     </div>
                   ))}
@@ -1439,11 +1520,144 @@ export const YouTubeView: React.FC<YouTubeViewProps> = ({
               )}
             </div>
           )}
+          {/* TAB 5: PERSISTENT WATCH QUEUE */}
+          {tab === 'queue' && (
+            <div className="space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h2 className="font-display text-base font-semibold text-[#F1F5F9]">
+                    Saved Watch Queue ({ytQueue.length})
+                  </h2>
+                  <p className="text-xs text-[#94A3B8]">
+                    Bookmark online YouTube uploads, Shorts, and streams to watch or batch-grab later.
+                  </p>
+                </div>
+                {ytQueue.length > 0 && (
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        for (const entry of ytQueue) {
+                          await handleGrabToMediaGrabber(entry.url, entry.videoId, entry.title);
+                        }
+                      }}
+                      className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-[#2563EB] px-3.5 text-xs font-semibold text-white hover:bg-[#1D4ED8] whitespace-nowrap shrink-0"
+                    >
+                      <DownloadCloud size={13} />
+                      Grab All ({ytQueue.length})
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setYtQueue([])}
+                      className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-[#1E293B] bg-[#111622] px-3 text-xs font-medium text-[#94A3B8] hover:text-white whitespace-nowrap shrink-0"
+                    >
+                      <Trash2 size={13} />
+                      Clear Queue
+                    </button>
+                  </div>
+                )}
+              </div>
+
+              {ytQueue.length === 0 ? (
+                <div className="rounded-2xl border border-[#1E293B] bg-[#111622] p-12 text-center">
+                  <Clock size={28} className="mx-auto text-[#EF4444]" />
+                  <h3 className="font-display mt-3 text-base font-semibold text-[#F1F5F9]">
+                    Your Watch Queue is Empty
+                  </h3>
+                  <p className="mt-1 text-sm text-[#94A3B8]">
+                    Tap +Queue on any YouTube Feed video or Short to save it here for instant online viewing or batch downloading.
+                  </p>
+                </div>
+              ) : (
+                <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
+                  {ytQueue.map((entry) => (
+                    <div
+                      key={`yt_q_${entry.videoId}`}
+                      className="group flex flex-col justify-between overflow-hidden rounded-xl border border-[#1E293B] bg-[#111622]"
+                    >
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setActiveEmbed({
+                            videoId: entry.videoId,
+                            title: entry.title,
+                            channelTitle: entry.channelTitle,
+                            url: entry.url,
+                            isShort: entry.isShort,
+                          })
+                        }
+                        className="text-left"
+                      >
+                        <div className="relative aspect-video overflow-hidden bg-black">
+                          <img
+                            src={entry.thumbnailUrl}
+                            alt={entry.title}
+                            referrerPolicy="no-referrer"
+                            className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-105"
+                          />
+                          {entry.isShort && (
+                            <span className="absolute top-2 left-2 rounded bg-black/75 px-1.5 py-0.5 text-[10px] font-bold text-[#EF4444]">
+                              SHORT
+                            </span>
+                          )}
+                          <div className="absolute inset-0 flex items-center justify-center bg-black/0 transition-colors group-hover:bg-black/40">
+                            <div className="flex h-11 w-11 items-center justify-center rounded-full bg-[#EF4444] text-white opacity-0 shadow-xl transition-opacity group-hover:opacity-100">
+                              <Play size={17} fill="currentColor" />
+                            </div>
+                          </div>
+                        </div>
+                        <div className="space-y-1 p-3.5">
+                          <p className="line-clamp-2 text-sm font-semibold text-[#F1F5F9]">
+                            {entry.title}
+                          </p>
+                          <p className="truncate text-xs text-[#94A3B8]">{entry.channelTitle}</p>
+                        </div>
+                      </button>
+
+                      <div className="flex items-center justify-between gap-2 border-t border-[#1E293B] px-3.5 py-2">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            handleGrabToMediaGrabber(entry.url, entry.videoId, entry.title)
+                          }
+                          className={`inline-flex items-center gap-1 text-xs font-medium ${
+                            grabStatusMap[entry.videoId] === 'queued'
+                              ? 'text-emerald-400'
+                              : 'text-[#38BDF8] hover:text-white'
+                          }`}
+                        >
+                          {grabStatusMap[entry.videoId] === 'queued' ? (
+                            <>
+                              <Check size={12} />
+                              Queued
+                            </>
+                          ) : (
+                            <>
+                              <DownloadCloud size={12} />
+                              Grab MP4
+                            </>
+                          )}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => toggleWatchQueue(entry)}
+                          className="inline-flex items-center gap-1 text-xs text-[#94A3B8] hover:text-rose-400"
+                        >
+                          <Trash2 size={12} />
+                          Remove
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
         </>
       ) : selectedFolderOnly && !selectedChannel ? (
         /* Unmatched Folder Channel Detail View */
         <div className="space-y-6">
-          <div className="flex items-center justify-between">
+          <div className="flex flex-wrap items-center justify-between gap-3">
             <button
               type="button"
               onClick={() => setSelectedFolderOnly(null)}
@@ -1502,7 +1716,7 @@ export const YouTubeView: React.FC<YouTubeViewProps> = ({
         selectedChannel && (
           /* Enriched YouTube Channel Detail View */
           <div className="space-y-6">
-            <div className="flex items-center justify-between">
+            <div className="flex flex-wrap items-center justify-between gap-3">
               <button
                 type="button"
                 onClick={() => setSelectedChannelId(null)}
@@ -1653,7 +1867,7 @@ export const YouTubeView: React.FC<YouTubeViewProps> = ({
                 </div>
               </div>
 
-              <div className="flex flex-wrap gap-1 border-t border-[#1E293B] px-6 py-2">
+              <div className="flex max-w-full items-center gap-1 overflow-x-auto no-scrollbar border-t border-[#1E293B] px-3 py-2 sm:flex-wrap sm:px-6">
                 {(
                   [
                     {
@@ -1733,6 +1947,16 @@ export const YouTubeView: React.FC<YouTubeViewProps> = ({
                     channelTitle={selectedChannel.title}
                     channelAvatar={selectedChannel.avatarUrl}
                     grabStatus={grabStatusMap[video.videoId]}
+                    isQueued={ytQueueIds.has(video.videoId)}
+                    onToggleQueue={() =>
+                      toggleWatchQueue({
+                        videoId: video.videoId,
+                        title: video.title,
+                        channelTitle: selectedChannel.title,
+                        thumbnailUrl: video.thumbnailUrl,
+                        url: video.url,
+                      })
+                    }
                     onWatch={() =>
                       setActiveEmbed({
                         videoId: video.videoId,
@@ -1963,22 +2187,52 @@ export const YouTubeView: React.FC<YouTubeViewProps> = ({
           aria-modal="true"
           aria-label={activeEmbed.title}
         >
-          <div className="flex items-center justify-between gap-4 border-b border-[#1E293B] px-5 pt-[max(0.75rem,env(safe-area-inset-top))] pb-3">
-            <div className="min-w-0">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#1E293B] px-3 pt-[max(0.75rem,env(safe-area-inset-top))] pb-3 sm:px-5">
+            <div className="min-w-0 flex-1">
               <div className="flex items-center gap-2">
                 {activeEmbed.isLive && (
                   <span className="rounded bg-[#EF4444] px-2 py-0.5 text-[10px] font-bold text-white">
                     LIVE
                   </span>
                 )}
-                <p className="truncate font-display text-base font-semibold text-white">
+                <p className="truncate font-display text-sm font-semibold text-white sm:text-base">
                   {activeEmbed.title}
                 </p>
               </div>
               <p className="truncate text-xs text-[#94A3B8]">{activeEmbed.channelTitle}</p>
             </div>
 
-            <div className="flex items-center gap-2 shrink-0">
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() =>
+                  toggleWatchQueue({
+                    videoId: activeEmbed.videoId,
+                    title: activeEmbed.title,
+                    channelTitle: activeEmbed.channelTitle,
+                    thumbnailUrl: `https://i.ytimg.com/vi/${activeEmbed.videoId}/hqdefault.jpg`,
+                    url: activeEmbed.url,
+                    isShort: activeEmbed.isShort,
+                  })
+                }
+                className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium whitespace-nowrap shrink-0 ${
+                  ytQueueIds.has(activeEmbed.videoId)
+                    ? 'border-amber-400/50 bg-amber-500/20 text-amber-200'
+                    : 'border-[#1E293B] bg-[#111622] text-[#F1F5F9] hover:border-amber-400/50'
+                }`}
+              >
+                {ytQueueIds.has(activeEmbed.videoId) ? (
+                  <>
+                    <Check size={13} />
+                    Queued
+                  </>
+                ) : (
+                  <>
+                    <ListPlus size={13} />
+                    + Queue
+                  </>
+                )}
+              </button>
               <button
                 type="button"
                 onClick={() =>
@@ -2050,7 +2304,7 @@ export const YouTubeView: React.FC<YouTubeViewProps> = ({
             </div>
           </div>
 
-          <div className="flex flex-1 items-center justify-center bg-black p-4">
+          <div className="flex flex-1 items-center justify-center bg-black p-2 sm:p-4 pb-safe">
             <iframe
               src={`https://www.youtube-nocookie.com/embed/${activeEmbed.videoId}?autoplay=1&rel=0`}
               title={activeEmbed.title}
@@ -2058,7 +2312,7 @@ export const YouTubeView: React.FC<YouTubeViewProps> = ({
               allowFullScreen
               className={
                 activeEmbed.isShort
-                  ? 'aspect-[9/16] h-[78vh] max-h-[820px] rounded-xl border border-[#1E293B]'
+                  ? 'aspect-[9/16] h-[74dvh] max-h-[820px] max-w-full rounded-xl border border-[#1E293B]'
                   : 'aspect-video w-full max-w-6xl rounded-xl border border-[#1E293B]'
               }
             />
@@ -2216,6 +2470,8 @@ interface VideoFeedCardProps {
   channelAvatar?: string;
   grabStatus?: 'queued' | 'error';
   audioGrabStatus?: 'queued' | 'error';
+  isQueued?: boolean;
+  onToggleQueue?: () => void;
   onWatch: () => void;
   onGrab: () => void;
   onGrabAudio?: () => void;
@@ -2228,6 +2484,8 @@ const VideoFeedCard: React.FC<VideoFeedCardProps> = ({
   channelAvatar,
   grabStatus,
   audioGrabStatus,
+  isQueued = false,
+  onToggleQueue,
   onWatch,
   onGrab,
   onGrabAudio,
@@ -2272,14 +2530,28 @@ const VideoFeedCard: React.FC<VideoFeedCardProps> = ({
         </div>
       </button>
 
-      <div className="flex items-center justify-between gap-2 border-t border-[#1E293B] px-3.5 py-2">
-        <button
-          type="button"
-          onClick={onWatch}
-          className="text-xs font-medium text-[#F1F5F9] hover:text-white whitespace-nowrap shrink-0"
-        >
-          Watch
-        </button>
+      <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[#1E293B] px-3.5 py-2">
+        <div className="flex items-center gap-2.5">
+          <button
+            type="button"
+            onClick={onWatch}
+            className="text-xs font-medium text-[#F1F5F9] hover:text-white whitespace-nowrap shrink-0"
+          >
+            Watch
+          </button>
+          {onToggleQueue && (
+            <button
+              type="button"
+              onClick={onToggleQueue}
+              className={`inline-flex items-center gap-1 text-xs font-medium whitespace-nowrap shrink-0 ${
+                isQueued ? 'text-amber-300' : 'text-[#94A3B8] hover:text-white'
+              }`}
+            >
+              {isQueued ? <Check size={12} /> : <ListPlus size={12} />}
+              {isQueued ? 'Saved' : 'Queue'}
+            </button>
+          )}
+        </div>
         <div className="flex items-center gap-3 shrink-0">
           {onGrabAudio && (
             <button

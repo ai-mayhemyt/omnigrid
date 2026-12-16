@@ -144,7 +144,7 @@ export const PersistentAudioDock: React.FC<PersistentAudioDockProps> = ({
   const accentColor = isRadio ? '#F59E0B' : isAudiobook ? '#8B5CF6' : '#06B6D4';
 
   return (
-    <div className="fixed right-0 bottom-16 left-0 z-40 border-t border-[#1E293B] bg-[#07090F]/95 px-4 py-2.5 backdrop-blur-md lg:bottom-0 lg:left-64">
+    <div className="fixed right-0 bottom-[calc(3.75rem+env(safe-area-inset-bottom,0px))] left-0 z-40 border-t border-[#1E293B] bg-[#07090F]/95 px-3 sm:px-4 py-2 backdrop-blur-md lg:bottom-0 lg:left-64">
       {!isRadio && duration > 0 && (
         <div className="pointer-events-none absolute top-0 right-0 left-0 h-0.5 bg-[#1E293B]/70">
           <div
@@ -153,7 +153,7 @@ export const PersistentAudioDock: React.FC<PersistentAudioDockProps> = ({
           />
         </div>
       )}
-      <div className="mx-auto flex max-w-7xl items-center justify-between gap-4">
+      <div className="mx-auto flex max-w-7xl items-center justify-between gap-2 sm:gap-4">
         {/* Left: Artwork + Title (Clicking opens Full Player for music/audiobooks, or Radio stage) */}
         <button
           type="button"
@@ -306,13 +306,13 @@ export const PersistentAudioDock: React.FC<PersistentAudioDockProps> = ({
         </div>
 
         {/* Right: Speed / Lyrics / Volume / Close */}
-        <div className="flex items-center gap-2 shrink-0">
+        <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
           {isAudiobook && (
             <select
               aria-label="Audiobook Playback Speed"
               value={playbackRate}
               onChange={(e) => onPlaybackRateChange(Number(e.target.value))}
-              className="h-8 rounded-lg border border-[#1E293B] bg-[#111622] px-2 font-mono-data text-xs text-[#F1F5F9]"
+              className="hidden sm:block h-8 rounded-lg border border-[#1E293B] bg-[#111622] px-2 font-mono-data text-xs text-[#F1F5F9]"
             >
               <option value={1}>1.0x</option>
               <option value={1.25}>1.25x</option>
@@ -327,7 +327,7 @@ export const PersistentAudioDock: React.FC<PersistentAudioDockProps> = ({
               type="button"
               onClick={() => onToggleFavorite(session.item!)}
               aria-label={isFavorite ? 'Remove from Favorites' : 'Add to Favorites'}
-              className={`flex h-8 w-8 items-center justify-center rounded-lg border transition-colors ${
+              className={`hidden sm:flex h-8 w-8 items-center justify-center rounded-lg border transition-colors ${
                 isFavorite
                   ? 'border-[#EC4899]/50 bg-[#EC4899]/15 text-[#EC4899]'
                   : 'border-[#1E293B] bg-[#111622] text-[#94A3B8] hover:text-white'
@@ -366,7 +366,7 @@ export const PersistentAudioDock: React.FC<PersistentAudioDockProps> = ({
               type="button"
               onClick={onOpenAudioControls}
               aria-label="Open 10-Band EQ and Sleep Timer"
-              className={`inline-flex h-8 items-center gap-1 rounded-lg border px-2.5 text-xs whitespace-nowrap shrink-0 ${
+              className={`hidden sm:inline-flex h-8 items-center gap-1 rounded-lg border px-2.5 text-xs whitespace-nowrap shrink-0 ${
                 eqActive || sleepRemainingSec !== null
                   ? 'border-[#06B6D4] bg-[#06B6D4]/15 text-[#22D3EE]'
                   : 'border-[#1E293B] bg-[#111622] text-[#94A3B8] hover:text-white'
@@ -382,7 +382,7 @@ export const PersistentAudioDock: React.FC<PersistentAudioDockProps> = ({
           )}
 
           {!isRadio && session.queue && session.queue.length > 1 && onSelectQueueTrack && (
-            <div ref={queueContainerRef} className="relative">
+            <div ref={queueContainerRef} className="relative hidden sm:block">
               <button
                 type="button"
                 onClick={() => setShowQueuePopover((v) => !v)}

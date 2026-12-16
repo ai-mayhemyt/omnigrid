@@ -2802,7 +2802,7 @@ export default function App() {
 
   return (
     <div
-      className="flex min-h-screen bg-[#0A0D14] text-[#F1F5F9]"
+      className="flex min-h-screen overflow-x-hidden bg-[#0A0D14] text-[#F1F5F9]"
       onDragOver={(e) => e.preventDefault()}
       onDrop={(e) => {
         e.preventDefault();
@@ -2999,7 +2999,7 @@ export default function App() {
                   setActivePillar(item.id);
                   setMobileNavOpen(false);
                 }}
-                className={`flex w-full items-center gap-3 rounded-lg px-3 py-2.5 text-sm font-medium transition-colors whitespace-nowrap shrink-0 ${
+                className={`flex min-h-[44px] w-full items-center gap-3 rounded-lg px-3 py-2 text-sm font-medium transition-colors whitespace-nowrap shrink-0 ${
                   isActive
                     ? 'bg-[#111622] text-[#F1F5F9]'
                     : 'text-[#94A3B8] hover:bg-[#111622]/60 hover:text-[#F1F5F9]'
@@ -3143,7 +3143,7 @@ export default function App() {
               type="button"
               onClick={() => setMobileNavOpen(true)}
               aria-label="Open Navigation"
-              className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-[#1E293B] bg-[#111622] text-[#F1F5F9] lg:hidden"
+              className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg border border-[#1E293B] bg-[#111622] text-[#F1F5F9] lg:hidden"
             >
               <Menu size={18} />
             </button>
@@ -3326,7 +3326,7 @@ export default function App() {
               </button>
 
               {showNotifPanel && (
-                <div className="absolute top-11 right-0 z-50 w-80 overflow-hidden rounded-2xl border border-[#1E293B] bg-[#0B0F18] shadow-2xl">
+                <div className="absolute top-11 right-0 z-50 w-80 max-w-[calc(100vw-1.5rem)] overflow-hidden rounded-2xl border border-[#1E293B] bg-[#0B0F18] shadow-2xl">
                   <div className="flex items-center justify-between border-b border-[#1E293B] px-4 py-3">
                     <span className="font-display text-xs font-bold text-[#F1F5F9]">
                       Notifications ({notifications.length})
@@ -3444,8 +3444,8 @@ export default function App() {
 
         {/* Active Pillar Viewport */}
         <main
-          className={`mx-auto w-full max-w-7xl flex-1 px-4 pt-5 lg:px-8 ${
-            audioSession ? 'pb-36 lg:pb-24' : 'pb-24 lg:pb-8'
+          className={`mx-auto w-full max-w-7xl flex-1 px-3 sm:px-4 pt-4 sm:pt-5 lg:px-8 ${
+            audioSession ? 'pb-40 lg:pb-24' : 'pb-24 lg:pb-8'
           }`}
         >
           {activePillar === 'home' && (
@@ -3561,9 +3561,13 @@ export default function App() {
               youtubeShortsCount={youtubeSourceShortsCount}
               creatorFeeds={shortsCreatorFeeds}
               youtubeChannels={youtubeChannels}
+              bridgeSettings={bridgeSettings}
+              connectedServer={connectedServer}
               isRefreshing={isSyncing}
               isOrganizing={isOrganizingShorts}
               organizeNotice={shortsOrganizeNotice}
+              onAddYouTubeChannel={handleAddYouTubeChannel}
+              onRefreshYouTubeChannel={handleRefreshYouTubeChannel}
               onAddCreatorFeed={(feed) =>
                 setShortsCreatorFeeds((prev) => [feed, ...prev.filter((f) => f.id !== feed.id)])
               }
@@ -3862,7 +3866,11 @@ export default function App() {
                   youtubeShortsCount={0}
                   creatorFeeds={shortsCreatorFeeds}
                   youtubeChannels={youtubeChannels}
+                  bridgeSettings={bridgeSettings}
+                  connectedServer={connectedServer}
                   isRefreshing={isSyncing}
+                  onAddYouTubeChannel={handleAddYouTubeChannel}
+                  onRefreshYouTubeChannel={handleRefreshYouTubeChannel}
                   onAddCreatorFeed={(feed) =>
                     setShortsCreatorFeeds((prev) => [
                       feed,
@@ -4369,7 +4377,7 @@ export default function App() {
       {/* Thumb-Friendly Mobile Bottom Tab Bar */}
       <nav
         aria-label="Mobile Quick Navigation"
-        className="fixed inset-x-0 bottom-0 z-40 flex h-16 items-center justify-around border-t border-[#1E293B] bg-[#07090F]/95 px-2 pb-safe backdrop-blur-xl lg:hidden"
+        className="fixed inset-x-0 bottom-0 z-40 flex min-h-[60px] h-[calc(3.75rem+env(safe-area-inset-bottom,0px))] items-center justify-around border-t border-[#1E293B] bg-[#07090F]/95 px-2 pb-safe backdrop-blur-xl lg:hidden"
       >
         {(() => {
           const baseMobileCandidates: Array<{

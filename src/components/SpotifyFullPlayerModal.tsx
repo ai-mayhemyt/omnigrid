@@ -251,21 +251,21 @@ export const SpotifyFullPlayerModal: React.FC<SpotifyFullPlayerModalProps> = ({
       <div className="pointer-events-none absolute inset-0 bg-gradient-to-b from-[#07090F]/75 via-[#07090F]/90 to-[#06090F]" />
 
       {/* Header Bar */}
-      <header className="relative z-10 flex items-center justify-between gap-4 border-b border-white/10 px-5 pt-[max(0.875rem,env(safe-area-inset-top))] pb-3.5 lg:px-10">
+      <header className="relative z-10 flex flex-wrap items-center justify-between gap-2.5 border-b border-white/10 px-3 pt-[max(0.875rem,env(safe-area-inset-top))] pb-3 sm:px-5 sm:pb-3.5 lg:px-10">
         <button
           type="button"
           onClick={onClose}
           aria-label="Minimize Player"
-          className="inline-flex items-center gap-2 rounded-full border border-white/15 bg-black/40 px-3.5 py-1.5 text-xs font-medium text-[#CBD5E1] backdrop-blur-md hover:bg-white/10 hover:text-white"
+          className="inline-flex min-h-[38px] items-center gap-1.5 rounded-full border border-white/15 bg-black/40 px-3 py-1.5 text-xs font-medium text-[#CBD5E1] backdrop-blur-md hover:bg-white/10 hover:text-white shrink-0"
         >
           <ChevronDown size={16} />
-          Minimize
+          <span className="hidden sm:inline">Minimize</span>
         </button>
 
         <button
           type="button"
           onClick={() => onGoToAlbum(track)}
-          className="min-w-0 text-center group"
+          className="min-w-0 flex-1 text-center group"
         >
           <p className="text-[11px] font-medium uppercase tracking-wider text-[#94A3B8]">
             {isAudiobook ? 'Playing Audiobook' : 'Playing From Album'}
@@ -275,7 +275,7 @@ export const SpotifyFullPlayerModal: React.FC<SpotifyFullPlayerModalProps> = ({
           </p>
         </button>
 
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="flex max-w-full items-center gap-2 overflow-x-auto no-scrollbar sm:flex-wrap">
           <button
             type="button"
             onClick={() => setCommuteMode((v) => !v)}
@@ -376,7 +376,7 @@ export const SpotifyFullPlayerModal: React.FC<SpotifyFullPlayerModalProps> = ({
       </header>
 
       {/* Main Split Stage */}
-      <div className="relative z-10 mx-auto grid min-h-0 w-full max-w-7xl flex-1 grid-cols-1 gap-8 overflow-y-auto px-6 py-6 lg:grid-cols-12 lg:items-center lg:px-10">
+      <div className="relative z-10 mx-auto grid min-h-0 w-full max-w-7xl flex-1 grid-cols-1 gap-6 overflow-y-auto px-4 py-4 pb-safe sm:gap-8 sm:px-6 sm:py-6 lg:grid-cols-12 lg:items-center lg:px-10">
         {/* Left/Center: Cover Art / Live Visualizer Stage & Transport Controls */}
         <div className="flex flex-col items-center justify-center space-y-5 lg:col-span-7">
           {visualStageMode === 'artwork' ? (

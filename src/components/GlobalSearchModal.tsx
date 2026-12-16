@@ -374,14 +374,14 @@ export const GlobalSearchModal: React.FC<GlobalSearchModalProps> = ({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-start justify-center bg-black/75 px-4 pt-16 backdrop-blur-md"
+      className="fixed inset-0 z-50 flex items-start justify-center bg-black/75 px-2.5 pt-[max(1rem,env(safe-area-inset-top))] backdrop-blur-md sm:px-4 sm:pt-16"
       onClick={onClose}
       role="dialog"
       aria-modal="true"
       aria-label="Global OmniGrid Search"
     >
       <div
-        className="w-full max-w-2xl overflow-hidden rounded-2xl border border-[#1E293B] bg-[#0B0F17] shadow-2xl"
+        className="flex max-h-[85dvh] w-full max-w-2xl flex-col overflow-hidden rounded-2xl border border-[#1E293B] bg-[#0B0F17] shadow-2xl"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex items-center gap-3 border-b border-[#1E293B] px-4 py-3.5">
@@ -407,7 +407,7 @@ export const GlobalSearchModal: React.FC<GlobalSearchModalProps> = ({
         </div>
 
         {/* Category Scope Filter Strip */}
-        <div className="flex flex-wrap items-center gap-1 border-b border-[#1E293B] bg-[#090D15] px-3 py-2">
+        <div className="flex max-w-full items-center gap-1 overflow-x-auto no-scrollbar border-b border-[#1E293B] bg-[#090D15] px-3 py-2 sm:flex-wrap">
           {(
             [
               { id: 'all', label: 'All' },

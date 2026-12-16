@@ -5,6 +5,7 @@ import {
   CheckCircle2,
   Clipboard,
   DownloadCloud,
+  Link2,
   Play,
   Plus,
   RefreshCw,
@@ -407,7 +408,7 @@ export const RemoteGrabView: React.FC<RemoteGrabViewProps> = ({
       >
         <div className="flex flex-wrap items-center justify-between gap-3">
           <span className="text-xs font-medium text-[#94A3B8]">Execution Target</span>
-          <div className="flex items-center gap-1 rounded-lg border border-[#1E293B] bg-[#0A0D14] p-1">
+          <div className="flex flex-wrap items-center gap-1 rounded-lg border border-[#1E293B] bg-[#0A0D14] p-1">
             <button
               type="button"
               onClick={() => setTargetEngine('server')}
@@ -444,7 +445,7 @@ export const RemoteGrabView: React.FC<RemoteGrabViewProps> = ({
             <label htmlFor="grab-urls" className="block text-sm font-medium text-[#F1F5F9]">
               Media URL(s) (one per line for batch)
             </label>
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
                 onClick={async () => {
@@ -461,23 +462,50 @@ export const RemoteGrabView: React.FC<RemoteGrabViewProps> = ({
                     setPasteNotice('Browser blocked clipboard access — paste manually with Ctrl/Cmd+V.');
                   }
                 }}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-[#1E293B] bg-[#0A0D14] px-2.5 py-1 text-xs font-medium text-[#38BDF8] hover:border-[#38BDF8] whitespace-nowrap shrink-0"
+                className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border border-[#1E293B] bg-[#0A0D14] px-2.5 py-1 text-xs font-medium text-[#38BDF8] hover:border-[#38BDF8] whitespace-nowrap shrink-0"
               >
                 <Clipboard size={12} />
                 Paste Clipboard
               </button>
               {urlInput.trim().length > 0 && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setUrlInput('');
-                    setPasteNotice(null);
-                  }}
-                  className="inline-flex items-center gap-1 rounded-lg border border-[#1E293B] bg-[#0A0D14] px-2.5 py-1 text-xs font-medium text-[#94A3B8] hover:text-white whitespace-nowrap shrink-0"
-                >
-                  <X size={12} />
-                  Clear
-                </button>
+                <>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const matches = urlInput.match(/https?:\/\/[^\s"'<>()[\]]+/gi) || [];
+                      const cleaned = Array.from(
+                        new Set(
+                          matches
+                            .map((u) => u.replace(/[.,;:!?)]+$/, '').trim())
+                            .filter((u) => u.length > 8)
+                        )
+                      );
+                      if (cleaned.length === 0) {
+                        setPasteNotice('No valid http(s) URLs found in the text.');
+                        return;
+                      }
+                      setUrlInput(cleaned.join('\n'));
+                      setPasteNotice(
+                        `Extracted ${cleaned.length} unique URL${cleaned.length === 1 ? '' : 's'} cleanly.`
+                      );
+                    }}
+                    className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border border-[#1E293B] bg-[#0A0D14] px-2.5 py-1 text-xs font-medium text-emerald-300 hover:border-emerald-400/50 whitespace-nowrap shrink-0"
+                  >
+                    <Link2 size={12} />
+                    Extract URLs
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setUrlInput('');
+                      setPasteNotice(null);
+                    }}
+                    className="inline-flex min-h-[34px] items-center gap-1 rounded-lg border border-[#1E293B] bg-[#0A0D14] px-2.5 py-1 text-xs font-medium text-[#94A3B8] hover:text-white whitespace-nowrap shrink-0"
+                  >
+                    <X size={12} />
+                    Clear
+                  </button>
+                </>
               )}
             </div>
           </div>
@@ -696,7 +724,7 @@ export const RemoteGrabView: React.FC<RemoteGrabViewProps> = ({
 
         {(serverStatus?.jobs.length || 0) > 0 && (
           <div className="flex flex-col gap-2.5 sm:flex-row sm:items-center sm:justify-between">
-            <div className="flex flex-wrap items-center gap-1 rounded-lg border border-[#1E293B] bg-[#0A0D14] p-1 self-start">
+            <div className="flex max-w-full items-center gap-1 overflow-x-auto no-scrollbar rounded-lg border border-[#1E293B] bg-[#0A0D14] p-1 self-start sm:flex-wrap">
               {(
                 [
                   { id: 'all', label: `All (${jobCounts.all})` },
@@ -720,7 +748,7 @@ export const RemoteGrabView: React.FC<RemoteGrabViewProps> = ({
               ))}
             </div>
 
-            <div className="relative min-w-[200px] sm:w-64">
+            <div className="relative min-w-0 w-full sm:min-w-[200px] sm:w-64">
               <Search
                 size={13}
                 className="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 text-[#94A3B8]"

@@ -197,6 +197,8 @@ export const MusicView: React.FC<MusicViewProps> = React.memo(({
   const [liveAudioTime, setLiveAudioTime] = useState(currentTime);
   const [albumSort, setAlbumSort] = useState<'title' | 'year-desc' | 'year-asc' | 'artist' | 'recent'>('title');
   const [releaseFilter, setReleaseFilter] = useState<'all' | MusicReleaseBucket>('all');
+  const [trackEraFilter, setTrackEraFilter] = useState<'all' | '2020s' | '2010s' | '2000s' | '1990s' | 'classic'>('all');
+  const [trackSaveFeedback, setTrackSaveFeedback] = useState<string | null>(null);
   const [albumVisibleLimit, setAlbumVisibleLimit] = useState(60);
   const [expandedSections, setExpandedSections] = useState<Record<string, boolean>>({});
   const [artistVisibleLimit, setArtistVisibleLimit] = useState(72);
@@ -294,16 +296,25 @@ export const MusicView: React.FC<MusicViewProps> = React.memo(({
 
   const filteredTracks = useMemo(() => {
     const q = deferredSearch.trim().toLowerCase();
-    if (!q) return sortedTracks;
-    return sortedTracks.filter(
-      (t) =>
+    return sortedTracks.filter((t) => {
+      if (trackEraFilter !== 'all') {
+        const y = Number(t.year) || 0;
+        if (trackEraFilter === '2020s' && y < 2020) return false;
+        if (trackEraFilter === '2010s' && (y < 2010 || y >= 2020)) return false;
+        if (trackEraFilter === '2000s' && (y < 2000 || y >= 2010)) return false;
+        if (trackEraFilter === '1990s' && (y < 1990 || y >= 2000)) return false;
+        if (trackEraFilter === 'classic' && (y === 0 || y >= 1990)) return false;
+      }
+      if (!q) return true;
+      return (
         t.title.toLowerCase().includes(q) ||
         (t.artist || '').toLowerCase().includes(q) ||
         (t.albumArtist || '').toLowerCase().includes(q) ||
         (t.album || '').toLowerCase().includes(q) ||
         (t.genres || []).some((g) => g.toLowerCase().includes(q))
-    );
-  }, [sortedTracks, deferredSearch]);
+      );
+    });
+  }, [sortedTracks, deferredSearch, trackEraFilter]);
 
   const applyOverridesAndLiveMeta = useCallback(
     (groups: AlbumGroup[]): (AlbumGroup & { releaseBucket: MusicReleaseBucket; isOverridden: boolean })[] => {
@@ -978,7 +989,7 @@ export const MusicView: React.FC<MusicViewProps> = React.memo(({
             </button>
           )}
 
-          <div className="relative">
+          <div className="relative w-full sm:w-56">
             <Search
               size={15}
               className="pointer-events-none absolute top-1/2 left-3 -translate-y-1/2 text-[#94A3B8]"
@@ -988,7 +999,7 @@ export const MusicView: React.FC<MusicViewProps> = React.memo(({
               value={search}
               onChange={(e) => setSearch(e.target.value)}
               placeholder="Filter tracks, artists, albums..."
-              className="h-9 w-56 rounded-lg border border-[#1E293B] bg-[#111622] pr-3 pl-9 text-sm text-[#F1F5F9] placeholder:text-[#94A3B8]/60"
+              className="h-9 w-full rounded-lg border border-[#1E293B] bg-[#111622] pr-3 pl-9 text-sm text-[#F1F5F9] placeholder:text-[#94A3B8]/60"
             />
           </div>
 
@@ -1009,7 +1020,7 @@ export const MusicView: React.FC<MusicViewProps> = React.memo(({
             </select>
           )}
 
-          <div className="flex flex-wrap items-center gap-1 rounded-lg border border-[#1E293B] bg-[#111622] p-1">
+          <div className="flex max-w-full items-center gap-1 overflow-x-auto no-scrollbar rounded-lg border border-[#1E293B] bg-[#111622] p-1 sm:flex-wrap">
             {([
               { id: 'albums', label: 'Albums' },
               { id: 'artists', label: 'Artists' },
@@ -1076,7 +1087,7 @@ export const MusicView: React.FC<MusicViewProps> = React.memo(({
         <div className="space-y-6">
           {/* Release Type Filter Bar & Metadata Audit Trigger */}
           <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#1E293B] bg-[#111622]/80 px-3.5 py-2.5">
-            <div className="flex flex-wrap items-center gap-1.5">
+            <div className="flex max-w-full items-center gap-1.5 overflow-x-auto no-scrollbar sm:flex-wrap">
               {([
                 { id: 'all', label: `All Releases (${releaseBucketCounts.all})` },
                 { id: 'album', label: `Albums (${releaseBucketCounts.album})` },
@@ -1731,22 +1742,86 @@ export const MusicView: React.FC<MusicViewProps> = React.memo(({
           })()}
         </div>
       ) : tab === 'tracks' ? (
-        <TrackTable
-          tracks={filteredTracks}
-          activeTrack={activeTrack}
-          isPlaying={isPlaying}
-          favoriteSet={favoriteSet}
-          playlists={musicPlaylists}
-          albumArtworkMap={albumArtworkByTrackId}
-          onToggleFavorite={onToggleFavorite}
-          onAddToPlaylist={onAddToPlaylist}
-          onPlayTrack={(t) => onPlayTrack(t, filteredTracks)}
-          onPlayNext={onPlayNext}
-          onAddToQueue={onAddToQueue}
-          onTogglePlay={onTogglePlay}
-          onOpenAlbum={openAlbumForTrack}
-          onOpenArtist={onOpenArtist}
-        />
+        <div className="space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#1E293B] bg-[#111622]/80 px-3.5 py-2.5">
+            <div className="flex max-w-full items-center gap-1.5 overflow-x-auto no-scrollbar sm:flex-wrap">
+              {(
+                [
+                  { id: 'all', label: 'All Eras' },
+                  { id: '2020s', label: '2020s' },
+                  { id: '2010s', label: '2010s' },
+                  { id: '2000s', label: '2000s' },
+                  { id: '1990s', label: '90s' },
+                  { id: 'classic', label: 'Classic' },
+                ] as const
+              ).map((era) => (
+                <button
+                  key={era.id}
+                  type="button"
+                  onClick={() => setTrackEraFilter(era.id)}
+                  className={`rounded-lg px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                    trackEraFilter === era.id
+                      ? 'bg-[#06B6D4] font-semibold text-[#07090F]'
+                      : 'border border-[#1E293B] bg-[#0B0F18] text-[#94A3B8] hover:text-white'
+                  }`}
+                >
+                  {era.label}
+                </button>
+              ))}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="font-mono-data tabular-nums text-xs text-[#94A3B8]">
+                {filteredTracks.length} tracks
+                {(() => {
+                  const totalSec = filteredTracks.reduce((acc, t) => acc + (t.durationSec || 0), 0);
+                  return totalSec > 0 ? ` · ${formatDuration(totalSec)}` : '';
+                })()}
+              </span>
+              {onSavePlaylist && filteredTracks.length > 0 && (
+                <button
+                  type="button"
+                  onClick={async () => {
+                    const labelParts = [
+                      search.trim() ? `"${search.trim()}"` : null,
+                      trackEraFilter !== 'all' ? trackEraFilter.toUpperCase() : null,
+                    ].filter(Boolean);
+                    const name = labelParts.length > 0 ? `Mix: ${labelParts.join(' · ')}` : `Track Mix (${filteredTracks.length})`;
+                    await onSavePlaylist({
+                      name,
+                      description: 'Saved from filtered Music tracks',
+                      kind: 'manual',
+                      itemIds: filteredTracks.slice(0, 200).map((t) => t.id),
+                    });
+                    setTrackSaveFeedback(`Saved "${name}"`);
+                    window.setTimeout(() => setTrackSaveFeedback(null), 2600);
+                  }}
+                  className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[#06B6D4]/40 bg-[#06B6D4]/15 px-3 text-xs font-medium text-[#67E8F9] hover:bg-[#06B6D4]/25 whitespace-nowrap shrink-0"
+                >
+                  {trackSaveFeedback ? <Check size={12} /> : <ListPlus size={12} />}
+                  {trackSaveFeedback || 'Save Filter as Playlist'}
+                </button>
+              )}
+            </div>
+          </div>
+
+          <TrackTable
+            tracks={filteredTracks}
+            activeTrack={activeTrack}
+            isPlaying={isPlaying}
+            favoriteSet={favoriteSet}
+            playlists={musicPlaylists}
+            albumArtworkMap={albumArtworkByTrackId}
+            onToggleFavorite={onToggleFavorite}
+            onAddToPlaylist={onAddToPlaylist}
+            onPlayTrack={(t) => onPlayTrack(t, filteredTracks)}
+            onPlayNext={onPlayNext}
+            onAddToQueue={onAddToQueue}
+            onTogglePlay={onTogglePlay}
+            onOpenAlbum={openAlbumForTrack}
+            onOpenArtist={onOpenArtist}
+          />
+        </div>
       ) : tab === 'favorites' ? (
         favoriteTracks.length === 0 ? (
           <div className="rounded-2xl border border-[#1E293B] bg-[#111622] px-6 py-16 text-center">
@@ -1815,7 +1890,7 @@ export const MusicView: React.FC<MusicViewProps> = React.memo(({
                 value={newPlaylistName}
                 onChange={(e) => setNewPlaylistName(e.target.value)}
                 placeholder="New music playlist name..."
-                className="h-9 min-w-[200px] flex-1 rounded-lg border border-[#1E293B] bg-[#07090F] px-3 text-xs text-[#F1F5F9]"
+                className="h-9 min-w-0 w-full flex-1 rounded-lg border border-[#1E293B] bg-[#07090F] px-3 text-xs text-[#F1F5F9] sm:min-w-[200px]"
               />
               <button
                 type="submit"

@@ -16,11 +16,22 @@
     --og-accent-books: #8B5CF6;
   }
 
-  html {
+  html,
+  body {
     background-color: var(--og-bg);
     color: var(--og-text);
     font-family: "DM Sans", -apple-system, BlinkMacSystemFont, sans-serif;
     color-scheme: dark;
+    overflow-x: hidden;
+    overscroll-behavior-y: contain;
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  button,
+  a,
+  select,
+  input[type="range"] {
+    touch-action: manipulation;
   }
 
   html[data-theme="oled"] {

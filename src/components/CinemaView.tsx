@@ -165,9 +165,16 @@ export const CinemaView: React.FC<CinemaViewProps> = ({
   const libraryStats = useMemo(() => {
     let totalBytes = 0;
     let watchedCount = 0;
+    let unwatchedMinutes = 0;
     for (const item of filteredItems) {
       totalBytes += item.sizeBytes || 0;
-      if (isMediaWatched(progressMap[item.id])) watchedCount += 1;
+      const prog = progressMap[item.id];
+      if (isMediaWatched(prog)) {
+        watchedCount += 1;
+      } else if (item.runtimeMin && item.runtimeMin > 0) {
+        const watchedMin = Math.floor((prog?.positionSec || 0) / 60);
+        unwatchedMinutes += Math.max(0, item.runtimeMin - watchedMin);
+      }
     }
     const watchedPct =
       filteredItems.length > 0 ? Math.round((watchedCount / filteredItems.length) * 100) : 0;
@@ -176,6 +183,7 @@ export const CinemaView: React.FC<CinemaViewProps> = ({
       totalBytes,
       watchedCount,
       watchedPct,
+      unwatchedMinutes,
     };
   }, [filteredItems, progressMap]);
 
@@ -981,7 +989,7 @@ export const CinemaView: React.FC<CinemaViewProps> = ({
 
           {activeTab === 'library' && (
             <>
-              <div className="relative">
+              <div className="relative w-full sm:w-56">
                 <Search
                   size={15}
                   className="pointer-events-none absolute top-1/2 left-3 -translate-y-1/2 text-[#94A3B8]"
@@ -991,11 +999,11 @@ export const CinemaView: React.FC<CinemaViewProps> = ({
                   value={search}
                   onChange={(e) => setSearch(e.target.value)}
                   placeholder="Search titles, genres, series..."
-                  className="h-9 w-56 rounded-lg border border-[#1E293B] bg-[#111622] pr-3 pl-9 text-sm text-[#F1F5F9] placeholder:text-[#94A3B8]/60"
+                  className="h-9 w-full rounded-lg border border-[#1E293B] bg-[#111622] pr-3 pl-9 text-sm text-[#F1F5F9] placeholder:text-[#94A3B8]/60"
                 />
               </div>
 
-              <div className="flex items-center gap-1 rounded-lg border border-[#1E293B] bg-[#111622] p-1">
+              <div className="flex max-w-full items-center gap-1 overflow-x-auto no-scrollbar rounded-lg border border-[#1E293B] bg-[#111622] p-1">
                 {(
                   [
                     ['all', 'All'],
@@ -1181,6 +1189,9 @@ export const CinemaView: React.FC<CinemaViewProps> = ({
           <span>
             {libraryStats.count} {mode === 'tv' ? 'episodes' : 'titles'} matching ·{' '}
             {libraryStats.watchedCount} watched ({libraryStats.watchedPct}%)
+            {libraryStats.unwatchedMinutes > 0
+              ? ` · ~${Math.floor(libraryStats.unwatchedMinutes / 60)}h ${libraryStats.unwatchedMinutes % 60}m left`
+              : ''}
             {libraryStats.totalBytes > 0 ? ` · ${formatBytes(libraryStats.totalBytes)}` : ''}
           </span>
           {(search || selectedGenre !== 'all' || selectedEra !== 'all' || watchFilter !== 'all') && (

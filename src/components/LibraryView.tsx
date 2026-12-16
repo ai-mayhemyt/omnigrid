@@ -123,7 +123,9 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
   const [epubLineHeight, setEpubLineHeight] = useState<1.55 | 1.75 | 2.0>(1.75);
   const [epubWidth, setEpubWidth] = useState<'narrow' | 'normal' | 'wide'>('normal');
   const [epubSerif, setEpubSerif] = useState(true);
-  const [showToc, setShowToc] = useState(true);
+  const [showToc, setShowToc] = useState(() =>
+    typeof window !== 'undefined' ? window.innerWidth >= 768 : true
+  );
   const [showEpubSearch, setShowEpubSearch] = useState(false);
   const [epubSearchQuery, setEpubSearchQuery] = useState('');
   const [showNotesPanel, setShowNotesPanel] = useState(false);
@@ -827,12 +829,12 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
           aria-label={`EPUB Reader: ${activeEpub.title}`}
         >
           {/* Reader Toolbar */}
-          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#1E293B] bg-[#0A0D14] px-4 py-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-2.5 border-b border-[#1E293B] bg-[#0A0D14] px-3 pt-[max(0.625rem,env(safe-area-inset-top))] pb-2.5 sm:px-4">
             <div className="flex items-center gap-3 min-w-0">
               <button
                 type="button"
                 onClick={() => setShowToc((s) => !s)}
-                className="flex h-8 w-8 items-center justify-center rounded-lg border border-[#1E293B] bg-[#111622] text-[#F1F5F9] hover:bg-[#161D2D]"
+                className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-[#1E293B] bg-[#111622] text-[#F1F5F9] hover:bg-[#161D2D]"
                 aria-label="Toggle Table of Contents"
               >
                 <List size={16} />
@@ -853,7 +855,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
               </div>
             </div>
 
-            <div className="flex flex-wrap items-center gap-2">
+            <div className="flex max-w-full items-center gap-2 overflow-x-auto no-scrollbar sm:flex-wrap">
               <div className="flex items-center gap-1 rounded-lg border border-[#1E293B] bg-[#111622] p-0.5">
                 {(['obsidian', 'oled', 'sepia', 'paper'] as const).map((theme) => (
                   <button
@@ -1086,32 +1088,51 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
           )}
 
           {/* Reader Body */}
-          <div className="flex min-h-0 flex-1">
+          <div className="relative flex min-h-0 flex-1">
             {showToc && (
-              <aside className="w-64 shrink-0 overflow-y-auto border-r border-[#1E293B] bg-[#07090F] p-3">
-                <p className="mb-2 px-2 text-xs font-semibold text-[#94A3B8]">
-                  Table of Contents
-                </p>
-                <div className="space-y-1">
-                  {epubChapters.map((ch, idx) => (
+              <>
+                <div
+                  className="fixed inset-0 z-30 bg-black/60 md:hidden"
+                  onClick={() => setShowToc(false)}
+                />
+                <aside className="fixed inset-y-0 left-0 z-40 w-64 shrink-0 overflow-y-auto border-r border-[#1E293B] bg-[#07090F] p-3 pt-[max(0.75rem,env(safe-area-inset-top))] md:static md:pt-3">
+                  <div className="mb-2 flex items-center justify-between px-2">
+                    <p className="text-xs font-semibold text-[#94A3B8]">Table of Contents</p>
                     <button
-                      key={`${ch.id}_${idx}`}
                       type="button"
-                      onClick={() => setEpubChapterIdx(idx)}
-                      className={`w-full truncate rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors ${
-                        idx === epubChapterIdx
-                          ? 'bg-[#8B5CF6]/20 font-medium text-white'
-                          : 'text-[#94A3B8] hover:bg-[#111622] hover:text-[#F1F5F9]'
-                      }`}
+                      onClick={() => setShowToc(false)}
+                      className="text-[#94A3B8] hover:text-white md:hidden"
+                      aria-label="Close Table of Contents"
                     >
-                      {ch.title}
+                      <X size={14} />
                     </button>
-                  ))}
-                </div>
-              </aside>
+                  </div>
+                  <div className="space-y-1">
+                    {epubChapters.map((ch, idx) => (
+                      <button
+                        key={`${ch.id}_${idx}`}
+                        type="button"
+                        onClick={() => {
+                          setEpubChapterIdx(idx);
+                          if (typeof window !== 'undefined' && window.innerWidth < 768) {
+                            setShowToc(false);
+                          }
+                        }}
+                        className={`w-full truncate rounded-lg px-2.5 py-2 text-left text-xs transition-colors ${
+                          idx === epubChapterIdx
+                            ? 'bg-[#8B5CF6]/20 font-medium text-white'
+                            : 'text-[#94A3B8] hover:bg-[#111622] hover:text-[#F1F5F9]'
+                        }`}
+                      >
+                        {ch.title}
+                      </button>
+                    ))}
+                  </div>
+                </aside>
+              </>
             )}
 
-            <div className={`flex-1 overflow-y-auto px-6 py-10 transition-colors ${themeClasses[epubTheme]}`}>
+            <div className={`flex-1 overflow-y-auto px-4 py-6 pb-safe transition-colors sm:px-6 sm:py-10 ${themeClasses[epubTheme]}`}>
               {epubLoading ? (
                 <div className="mx-auto max-w-2xl py-20 text-center text-sm opacity-70">
                   Loading chapters...
@@ -1230,7 +1251,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
             </div>
 
             {showDictDrawer && (
-              <aside className="flex w-72 shrink-0 flex-col border-l border-[#1E293B] bg-[#07090F] p-3">
+              <aside className="fixed inset-y-0 right-0 z-40 flex w-72 max-w-[85vw] shrink-0 flex-col border-l border-[#1E293B] bg-[#07090F] p-3 pt-[max(0.75rem,env(safe-area-inset-top))] shadow-2xl md:static md:pt-3 md:shadow-none">
                 <div className="mb-2 flex items-center justify-between">
                   <p className="text-xs font-semibold text-[#38BDF8]">Dictionary Lookup</p>
                   <button
@@ -1301,8 +1322,18 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
             )}
 
             {showNotesPanel && (
-              <aside className="flex w-72 shrink-0 flex-col border-l border-[#1E293B] bg-[#07090F] p-3">
-                <p className="mb-2 text-xs font-semibold text-[#F1F5F9]">Highlights &amp; Notes</p>
+              <aside className="fixed inset-y-0 right-0 z-40 flex w-72 max-w-[85vw] shrink-0 flex-col border-l border-[#1E293B] bg-[#07090F] p-3 pt-[max(0.75rem,env(safe-area-inset-top))] shadow-2xl md:static md:pt-3 md:shadow-none">
+                <div className="mb-2 flex items-center justify-between">
+                  <p className="text-xs font-semibold text-[#F1F5F9]">Highlights &amp; Notes</p>
+                  <button
+                    type="button"
+                    onClick={() => setShowNotesPanel(false)}
+                    className="text-[#94A3B8] hover:text-white md:hidden"
+                    aria-label="Close Highlights"
+                  >
+                    <X size={13} />
+                  </button>
+                </div>
                 <div className="space-y-2 border-b border-[#1E293B] pb-3">
                   <textarea
                     rows={2}
@@ -1374,7 +1405,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
           aria-modal="true"
           aria-label={`Comic Viewer: ${activeCbz.title}`}
         >
-          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#1E293B] bg-[#0A0D14] px-4 py-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-2.5 border-b border-[#1E293B] bg-[#0A0D14] px-3 pt-[max(0.625rem,env(safe-area-inset-top))] pb-2.5 sm:px-4">
             <div className="min-w-0">
               <p className="truncate font-display text-sm font-semibold text-[#F1F5F9]">
                 {activeCbz.title}
@@ -1386,7 +1417,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
               </p>
             </div>
 
-            <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <div className="flex max-w-full items-center gap-2 overflow-x-auto no-scrollbar shrink-0 sm:flex-wrap">
               <button
                 type="button"
                 onClick={() => setCbzRtl((r) => !r)}
@@ -1549,7 +1580,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
 
           <div className="relative flex min-h-0 flex-1 overflow-hidden">
             {showCbzPageGrid && cbzPages.length > 0 && (
-              <aside className="w-64 shrink-0 overflow-y-auto border-r border-[#1E293B] bg-[#0A0D14] p-3 space-y-2.5">
+              <aside className="fixed inset-y-0 left-0 z-40 w-64 max-w-[80vw] shrink-0 overflow-y-auto border-r border-[#1E293B] bg-[#0A0D14] p-3 pt-[max(0.75rem,env(safe-area-inset-top))] space-y-2.5 shadow-2xl md:static md:pt-3 md:shadow-none">
                 <div className="flex items-center justify-between">
                   <span className="font-display text-xs font-semibold tracking-wide text-[#94A3B8] uppercase">
                     All Pages ({cbzPages.length})
