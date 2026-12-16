@@ -24,7 +24,10 @@ export const WatchRouletteModal: React.FC<WatchRouletteModalProps> = ({
   const [keyword, setKeyword] = useState('');
   const [unwatchedOnly, setUnwatchedOnly] = useState(true);
   const [maxMinutes, setMaxMinutes] = useState<number>(0);
+  const [minRating, setMinRating] = useState<number>(0);
+  const [avoidRepeats, setAvoidRepeats] = useState(true);
   const [picked, setPicked] = useState<MediaItem | null>(null);
+  const [recentSpins, setRecentSpins] = useState<MediaItem[]>([]);
   const [spinning, setSpinning] = useState(false);
 
   const genres = useMemo(() => {
@@ -66,22 +69,34 @@ export const WatchRouletteModal: React.FC<WatchRouletteModalProps> = ({
         }
       }
       if (maxMinutes > 0 && i.runtimeMin && i.runtimeMin > maxMinutes) return false;
+      if (minRating > 0) {
+        const numericRating = parseFloat(String(i.rating || '0')) || 0;
+        if (numericRating < minRating) return false;
+      }
       return true;
     });
-  }, [items, kindFilter, genreFilter, decadeFilter, keyword, unwatchedOnly, maxMinutes, progressMap]);
+  }, [items, kindFilter, genreFilter, decadeFilter, keyword, unwatchedOnly, maxMinutes, minRating, progressMap]);
 
   if (!isOpen) return null;
 
   const spin = () => {
     if (pool.length === 0) return;
+    const recentIds = new Set(recentSpins.map((s) => s.id));
+    const filteredPool =
+      avoidRepeats && pool.some((item) => !recentIds.has(item.id))
+        ? pool.filter((item) => !recentIds.has(item.id))
+        : pool;
+
     setSpinning(true);
     let ticks = 0;
     const timer = window.setInterval(() => {
       ticks++;
-      setPicked(pool[Math.floor(Math.random() * pool.length)]);
+      const candidate = filteredPool[Math.floor(Math.random() * filteredPool.length)];
+      setPicked(candidate);
       if (ticks >= 10) {
         window.clearInterval(timer);
         setSpinning(false);
+        setRecentSpins((prev) => [candidate, ...prev.filter((p) => p.id !== candidate.id)].slice(0, 5));
       }
     }, 80);
   };
@@ -155,7 +170,18 @@ export const WatchRouletteModal: React.FC<WatchRouletteModalProps> = ({
               <option value="2000s">2000s</option>
               <option value="classic">Classic (&lt;2000)</option>
             </select>
-            <div className="relative">
+            <select
+              value={minRating}
+              onChange={(e) => setMinRating(Number(e.target.value))}
+              aria-label="Minimum rating filter"
+              className="h-9 rounded-lg border border-[#1E293B] bg-[#111622] px-2.5 text-white"
+            >
+              <option value={0}>Any Rating</option>
+              <option value={6}>6.0+ Rating</option>
+              <option value={7}>7.0+ Rating</option>
+              <option value={8}>8.0+ Rating</option>
+            </select>
+            <div className="relative col-span-2">
               <Search size={12} className="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 text-[#64748B]" />
               <input
                 type="text"
@@ -166,7 +192,7 @@ export const WatchRouletteModal: React.FC<WatchRouletteModalProps> = ({
                 className="h-9 w-full rounded-lg border border-[#1E293B] bg-[#111622] pl-7 pr-2.5 text-xs text-white placeholder:text-[#64748B]"
               />
             </div>
-            <label className="col-span-2 flex items-center gap-2 rounded-lg border border-[#1E293B] bg-[#111622] px-3 py-2 text-xs text-[#CBD5E1]">
+            <label className="flex items-center gap-2 rounded-lg border border-[#1E293B] bg-[#111622] px-3 py-2 text-xs text-[#CBD5E1]">
               <input
                 type="checkbox"
                 checked={unwatchedOnly}
@@ -174,6 +200,15 @@ export const WatchRouletteModal: React.FC<WatchRouletteModalProps> = ({
                 className="accent-[#A78BFA]"
               />
               Unwatched only
+            </label>
+            <label className="flex items-center gap-2 rounded-lg border border-[#1E293B] bg-[#111622] px-3 py-2 text-xs text-[#CBD5E1]">
+              <input
+                type="checkbox"
+                checked={avoidRepeats}
+                onChange={(e) => setAvoidRepeats(e.target.checked)}
+                className="accent-[#A78BFA]"
+              />
+              Skip recent spins
             </label>
           </div>
 
@@ -202,8 +237,14 @@ export const WatchRouletteModal: React.FC<WatchRouletteModalProps> = ({
                   Tonight&apos;s Pick
                 </p>
                 <p className="truncate font-display text-sm font-bold text-white">{picked.title}</p>
-                <p className="mt-0.5 text-[11px] text-[#94A3B8]">
-                  {picked.year || picked.kind} · {picked.runtimeMin ? `${picked.runtimeMin}m` : picked.sourceLibrary}
+                <p className="mt-0.5 font-mono-data text-[11px] text-[#94A3B8] tabular-nums">
+                  {[
+                    picked.year || picked.kind,
+                    picked.runtimeMin ? `${picked.runtimeMin}m` : picked.sourceLibrary,
+                    picked.rating ? `★ ${picked.rating}` : null,
+                  ]
+                    .filter(Boolean)
+                    .join(' · ')}
                 </p>
                 <button
                   type="button"
@@ -215,6 +256,31 @@ export const WatchRouletteModal: React.FC<WatchRouletteModalProps> = ({
                 >
                   <Play size={13} fill="currentColor" /> Play Now
                 </button>
+              </div>
+            </div>
+          )}
+
+          {recentSpins.length > 1 && (
+            <div className="space-y-1.5 pt-1">
+              <p className="text-[11px] font-semibold text-[#94A3B8]">Recent Spins</p>
+              <div className="flex gap-2 overflow-x-auto pb-1">
+                {recentSpins.map((spinItem) => (
+                  <button
+                    key={spinItem.id}
+                    type="button"
+                    onClick={() => setPicked(spinItem)}
+                    className={`shrink-0 rounded-lg border px-2.5 py-1.5 text-left text-[11px] transition-colors max-w-[140px] ${
+                      picked?.id === spinItem.id
+                        ? 'border-[#A78BFA] bg-[#A78BFA]/15 text-white'
+                        : 'border-[#1E293B] bg-[#111622] text-[#CBD5E1] hover:border-[#334155]'
+                    }`}
+                  >
+                    <p className="truncate font-medium">{spinItem.title}</p>
+                    <p className="font-mono-data text-[10px] text-[#64748B]">
+                      {spinItem.year || spinItem.sourceLibrary}
+                    </p>
+                  </button>
+                ))}
               </div>
             </div>
           )}

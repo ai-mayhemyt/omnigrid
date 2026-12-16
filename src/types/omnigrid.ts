@@ -239,6 +239,7 @@ export interface MediaProbeResponse {
   audioChannels?: number | null;
   width?: number | null;
   height?: number | null;
+  fps?: number | null;
   videoCompatible?: boolean;
   audioCompatible?: boolean;
   containerCompatible?: boolean;

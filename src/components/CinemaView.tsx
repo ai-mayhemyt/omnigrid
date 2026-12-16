@@ -14,6 +14,7 @@ import {
   Shuffle,
   Sparkles,
   Tv,
+  X,
 } from 'lucide-react';
 import { MediaItem, PlaybackProgress } from '../types/omnigrid';
 import {
@@ -70,6 +71,7 @@ export const CinemaView: React.FC<CinemaViewProps> = ({
   const [watchFilter, setWatchFilter] = useState<'all' | 'unwatched' | 'in_progress' | 'watched'>('all');
   const [selectedGenre, setSelectedGenre] = useState<string>('all');
   const [selectedEra, setSelectedEra] = useState<'all' | '2020s' | '2010s' | '2000s' | 'classic'>('all');
+  const [minRating, setMinRating] = useState<'all' | '6' | '7' | '8'>('all');
   const [sortBy, setSortBy] = useState<'default' | 'title' | 'year-desc' | 'rating' | 'recent' | 'size'>('default');
   const [activeTab, setActiveTab] = useState<'library' | 'suggestions'>('library');
   const [viewMode, setViewMode] = useState<'rails' | 'grid'>(mode === 'movies' ? 'grid' : 'rails');
@@ -104,6 +106,10 @@ export const CinemaView: React.FC<CinemaViewProps> = ({
         if (selectedEra === '2010s' && (y < 2010 || y >= 2020)) return false;
         if (selectedEra === '2000s' && (y < 2000 || y >= 2010)) return false;
         if (selectedEra === 'classic' && (y === 0 || y >= 2000)) return false;
+      }
+      if (minRating !== 'all') {
+        const r = parseFloat(i.rating || '0') || 0;
+        if (r < Number(minRating)) return false;
       }
       if (watchFilter !== 'all') {
         const prog = progressMap[i.id];
@@ -145,7 +151,16 @@ export const CinemaView: React.FC<CinemaViewProps> = ({
       }
       return 0;
     });
-  }, [items, search, mode, watchFilter, selectedGenre, selectedEra, sortBy, progressMap]);
+  }, [items, search, mode, watchFilter, selectedGenre, selectedEra, minRating, sortBy, progressMap]);
+
+  const hasActiveFilters = Boolean(
+    search.trim() ||
+      watchFilter !== 'all' ||
+      selectedGenre !== 'all' ||
+      selectedEra !== 'all' ||
+      minRating !== 'all' ||
+      sortBy !== 'default'
+  );
 
   const libraryStats = useMemo(() => {
     let totalBytes = 0;
@@ -1036,6 +1051,18 @@ export const CinemaView: React.FC<CinemaViewProps> = ({
               </select>
 
               <select
+                aria-label="Filter by minimum rating"
+                value={minRating}
+                onChange={(e) => setMinRating(e.target.value as 'all' | '6' | '7' | '8')}
+                className="h-9 rounded-lg border border-[#1E293B] bg-[#111622] px-2.5 text-xs font-medium text-[#F1F5F9]"
+              >
+                <option value="all">All Ratings</option>
+                <option value="6">Rated 6.0+</option>
+                <option value="7">Rated 7.0+</option>
+                <option value="8">Rated 8.0+</option>
+              </select>
+
+              <select
                 aria-label="Sort library"
                 value={sortBy}
                 onChange={(e) =>
@@ -1050,6 +1077,24 @@ export const CinemaView: React.FC<CinemaViewProps> = ({
                 <option value="recent">Sort: Recently Added</option>
                 {mode !== 'tv' && <option value="size">Sort: File Size</option>}
               </select>
+
+              {hasActiveFilters && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSearch('');
+                    setWatchFilter('all');
+                    setSelectedGenre('all');
+                    setSelectedEra('all');
+                    setMinRating('all');
+                    setSortBy('default');
+                  }}
+                  className="inline-flex h-9 items-center gap-1 rounded-lg border border-[#1E293B] bg-[#111622] px-2.5 text-xs font-medium text-[#CBD5E1] hover:border-rose-400/50 hover:text-white whitespace-nowrap shrink-0"
+                >
+                  <X size={12} />
+                  Reset Filters
+                </button>
+              )}
 
               {onQuickPlay && nextMarathonItem && (
                 <button

@@ -5251,6 +5251,18 @@ async function startServer() {
         return 'video/quicktime';
       case '.avi':
         return 'video/x-msvideo';
+      case '.wmv':
+        return 'video/x-ms-wmv';
+      case '.flv':
+        return 'video/x-flv';
+      case '.ts':
+      case '.m2ts':
+        return 'video/mp2t';
+      case '.mpg':
+      case '.mpeg':
+        return 'video/mpeg';
+      case '.vob':
+        return 'video/dvd';
       case '.mp3':
         return 'audio/mpeg';
       case '.flac':
@@ -6113,14 +6125,26 @@ async function startServer() {
       res.setHeader('Accept-Ranges', 'bytes');
       res.setHeader('Content-Length', end - start + 1);
       res.setHeader('Content-Type', mime);
-      fs.createReadStream(entry.filePath, { start, end }).pipe(res);
+      const rs = fs.createReadStream(entry.filePath, { start, end });
+      rs.on('error', () => {
+        cleanup();
+        if (!res.headersSent) res.status(500).end();
+        else res.end();
+      });
+      rs.pipe(res);
       return;
     }
 
     res.setHeader('Accept-Ranges', 'bytes');
     res.setHeader('Content-Length', total);
     res.setHeader('Content-Type', mime);
-    fs.createReadStream(entry.filePath).pipe(res);
+    const rs = fs.createReadStream(entry.filePath);
+    rs.on('error', () => {
+      cleanup();
+      if (!res.headersSent) res.status(500).end();
+      else res.end();
+    });
+    rs.pipe(res);
   });
 
   // FFprobe Inspector (detect codecs, pixel format, chapters/intro markers, and remux vs transcode compatibility)
@@ -6186,6 +6210,8 @@ async function startServer() {
           channels?: number;
           width?: number;
           height?: number;
+          avg_frame_rate?: string;
+          r_frame_rate?: string;
           disposition?: { default?: number };
           tags?: { language?: string; title?: string };
         }>;
@@ -6202,6 +6228,17 @@ async function startServer() {
       const pixFmt = (vStream?.pix_fmt || '').toLowerCase();
       const vProfile = (vStream?.profile || '').toLowerCase();
       const audioChannels = aStream?.channels ?? null;
+      const parseFps = (raw?: string): number | null => {
+        if (!raw) return null;
+        const parts = raw.split('/').map(Number);
+        if (parts.length === 2 && parts[1] > 0 && Number.isFinite(parts[0])) {
+          const val = parts[0] / parts[1];
+          return val > 0 && val < 240 ? Math.round(val * 100) / 100 : null;
+        }
+        const n = Number(raw);
+        return Number.isFinite(n) && n > 0 && n < 240 ? Math.round(n * 100) / 100 : null;
+      };
+      const fps = parseFps(vStream?.avg_frame_rate) || parseFps(vStream?.r_frame_rate) || null;
 
       const audioTracks = (parsed.streams || [])
         .filter((s) => s.codec_type === 'audio')
@@ -6283,6 +6320,7 @@ async function startServer() {
         audioChannels,
         width: vStream?.width || null,
         height: vStream?.height || null,
+        fps,
         videoCompatible,
         audioCompatible,
         containerCompatible,
@@ -6702,53 +6740,80 @@ async function startServer() {
         currentJob.readyPromise = new Promise<boolean>((resolve) => {
           let settled = false;
           let retriedCpu = false;
+          let cpuPoll: ReturnType<typeof setInterval> | null = null;
+          let cpuTimeout: ReturnType<typeof setTimeout> | null = null;
 
-          const checkReady = () => {
-            if (settled) return;
-            if (fs.existsSync(playlistPath)) {
+          const hasPlayableSegment = () => {
+            if (!fs.existsSync(playlistPath)) return false;
+            try {
               const txt = fs.readFileSync(playlistPath, 'utf8');
-              if (txt.includes('.ts')) {
-                settled = true;
-                resolve(true);
-                return;
-              }
+              return txt.includes('.ts');
+            } catch {
+              return false;
             }
           };
 
-          const poll = setInterval(checkReady, 180);
-          const timeout = setTimeout(() => {
+          const finish = (ok: boolean) => {
+            if (settled) return;
+            settled = true;
             clearInterval(poll);
-            if (!settled) {
-              settled = true;
-              resolve(fs.existsSync(playlistPath));
-            }
+            clearTimeout(timeout);
+            if (cpuPoll) clearInterval(cpuPoll);
+            if (cpuTimeout) clearTimeout(cpuTimeout);
+            resolve(ok);
+          };
+
+          const triggerCpuFallback = () => {
+            if (settled || retriedCpu) return;
+            retriedCpu = true;
+            clearInterval(poll);
+            clearTimeout(timeout);
+            // Auto-fallback to CPU libx264 if hardware encoder or copy remux failed
+            const fallbackQuality = quality === 'remux' ? '720p' : quality;
+            const cpuProc = launchFfmpeg('none', fallbackQuality);
+            currentJob.proc = cpuProc;
+            cpuPoll = setInterval(() => {
+              if (hasPlayableSegment()) finish(true);
+            }, 150);
+            cpuTimeout = setTimeout(() => {
+              finish(hasPlayableSegment());
+            }, 12000);
+            cpuProc.on('error', () => {
+              finish(hasPlayableSegment());
+            });
+            cpuProc.on('exit', (c) => {
+              if (c !== 0 && !hasPlayableSegment()) {
+                finish(false);
+              } else if (hasPlayableSegment()) {
+                finish(true);
+              }
+            });
+          };
+
+          const poll = setInterval(() => {
+            if (hasPlayableSegment()) finish(true);
+          }, 150);
+
+          const timeout = setTimeout(() => {
+            finish(hasPlayableSegment());
           }, 12000);
 
+          proc.on('error', () => {
+            if ((hwMode !== 'none' || quality === 'remux') && !retriedCpu) {
+              triggerCpuFallback();
+            } else {
+              finish(hasPlayableSegment());
+            }
+          });
+
           proc.on('exit', (code) => {
-            if (!settled && code !== 0 && (hwMode !== 'none' || quality === 'remux') && !retriedCpu) {
-              retriedCpu = true;
-              clearInterval(poll);
-              clearTimeout(timeout);
-              // Auto-fallback to CPU libx264 if AMD VAAPI/AMF/NVENC or copy remux failed
-              const fallbackQuality = quality === 'remux' ? '720p' : quality;
-              const cpuProc = launchFfmpeg('none', fallbackQuality);
-              currentJob.proc = cpuProc;
-              const cpuPoll = setInterval(() => {
-                if (fs.existsSync(playlistPath) && fs.readFileSync(playlistPath, 'utf8').includes('.ts')) {
-                  clearInterval(cpuPoll);
-                  if (!settled) {
-                    settled = true;
-                    resolve(true);
-                  }
-                }
-              }, 180);
-              setTimeout(() => {
-                clearInterval(cpuPoll);
-                if (!settled) {
-                  settled = true;
-                  resolve(fs.existsSync(playlistPath));
-                }
-              }, 12000);
+            if (settled) return;
+            if (code !== 0 && (hwMode !== 'none' || quality === 'remux') && !retriedCpu) {
+              triggerCpuFallback();
+            } else if (!hasPlayableSegment()) {
+              finish(false);
+            } else {
+              finish(true);
             }
           });
         });
@@ -6761,14 +6826,19 @@ async function startServer() {
     }
 
     job.lastAccess = Date.now();
-    await job.readyPromise;
+    const ready = await job.readyPromise;
 
-    if (!fs.existsSync(playlistPath)) {
+    if (!ready || !fs.existsSync(playlistPath)) {
+      cleanupHlsJob(sessionKey);
       res.status(500).json({ error: 'FFmpeg failed to start HLS transcode.' });
       return;
     }
 
     const rawM3u8 = fs.readFileSync(playlistPath, 'utf8');
+    if (!rawM3u8.includes('.ts')) {
+      res.status(503).json({ error: 'HLS segments still preparing — retrying.' });
+      return;
+    }
     const rewritten = rawM3u8.replace(
       /^(seg_\d+\.ts)$/gm,
       `/api/server/hls/${sessionKey}/$1`
@@ -6799,22 +6869,38 @@ async function startServer() {
     const range = req.headers.range;
     if (range) {
       const m = range.match(/bytes=(\d+)-(\d*)/);
-      if (m) {
-        const start = parseInt(m[1], 10);
-        const end = m[2] ? Math.min(parseInt(m[2], 10), total - 1) : total - 1;
-        res.status(206);
-        res.setHeader('Content-Range', `bytes ${start}-${end}/${total}`);
-        res.setHeader('Accept-Ranges', 'bytes');
-        res.setHeader('Content-Length', end - start + 1);
-        res.setHeader('Content-Type', 'video/mp2t');
-        fs.createReadStream(segPath, { start, end }).pipe(res);
+      if (!m) {
+        res.status(416).setHeader('Content-Range', `bytes */${total}`).end();
         return;
       }
+      const start = parseInt(m[1], 10);
+      const end = m[2] ? Math.min(parseInt(m[2], 10), total - 1) : total - 1;
+      if (start >= total || end >= total || start > end) {
+        res.status(416).setHeader('Content-Range', `bytes */${total}`).end();
+        return;
+      }
+      res.status(206);
+      res.setHeader('Content-Range', `bytes ${start}-${end}/${total}`);
+      res.setHeader('Accept-Ranges', 'bytes');
+      res.setHeader('Content-Length', end - start + 1);
+      res.setHeader('Content-Type', 'video/mp2t');
+      const segStream = fs.createReadStream(segPath, { start, end });
+      segStream.on('error', () => {
+        if (!res.headersSent) res.status(500).end();
+        else res.end();
+      });
+      segStream.pipe(res);
+      return;
     }
     res.setHeader('Accept-Ranges', 'bytes');
     res.setHeader('Content-Length', total);
     res.setHeader('Content-Type', 'video/mp2t');
-    fs.createReadStream(segPath).pipe(res);
+    const segStream = fs.createReadStream(segPath);
+    segStream.on('error', () => {
+      if (!res.headersSent) res.status(500).end();
+      else res.end();
+    });
+    segStream.pipe(res);
   });
 
   // Live TV FFmpeg HLS Relay (handles raw MPEG-TS, AC3 audio, iPadOS Safari & tricky IPTV feeds)

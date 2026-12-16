@@ -17,12 +17,15 @@ import {
   LayoutGrid,
   List,
   Minus,
+  Moon,
   Pause,
   Play,
   Plus,
+  Printer,
   RefreshCw,
   ScrollText,
   Search,
+  Shuffle,
   Sparkles,
   Volume2,
   VolumeX,
@@ -172,6 +175,8 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
   } | null>(null);
 
   const [activePdf, setActivePdf] = useState<MediaItem | null>(null);
+  const [pdfNightInvert, setPdfNightInvert] = useState(false);
+  const pdfIframeRef = React.useRef<HTMLIFrameElement | null>(null);
 
   const openBookItem = async (item: MediaItem) => {
     const ext = item.extension.toLowerCase().replace('.', '');
@@ -641,6 +646,32 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
               </button>
             ))}
           </div>
+
+          {filtered.length > 0 && (
+            <button
+              type="button"
+              onClick={() => {
+                const unstartedPool = filtered.filter((item) => {
+                  const audioStarted = (progressMap[item.id]?.positionSec || 0) > 5;
+                  const readStarted =
+                    readingProgressMap[item.id]?.chapterIndex !== undefined ||
+                    readingProgressMap[item.id]?.pageIndex !== undefined;
+                  return !audioStarted && !readStarted;
+                });
+                const pool = unstartedPool.length > 0 ? unstartedPool : filtered;
+                const pick = pool[Math.floor(Math.random() * pool.length)];
+                if (!pick) return;
+                const isAudio = pick.kind === 'audiobook' || pick.extension.toLowerCase() === '.m4b';
+                if (isAudio) onPlayAudiobook(pick);
+                else void openBookItem(pick);
+              }}
+              title="Open a random unread book, comic, or audiobook"
+              className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-[#1E293B] bg-[#111622] px-3 text-xs font-medium text-[#CBD5E1] hover:border-[#8B5CF6] hover:text-white whitespace-nowrap shrink-0"
+            >
+              <Shuffle size={13} className="text-[#8B5CF6]" />
+              Random Unread
+            </button>
+          )}
         </div>
       </div>
 
@@ -1860,7 +1891,38 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                 {activePdf.extension.toUpperCase()} · {formatBytes(activePdf.sizeBytes)}
               </p>
             </div>
-            <div className="flex items-center gap-2 shrink-0">
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              {activePdf.extension.toLowerCase() === '.pdf' && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => setPdfNightInvert((v) => !v)}
+                    title="Invert PDF brightness for dark-room reading"
+                    className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium whitespace-nowrap ${
+                      pdfNightInvert
+                        ? 'border-[#8B5CF6] bg-[#8B5CF6]/20 text-[#DDD6FE]'
+                        : 'border-[#1E293B] bg-[#111622] text-[#F1F5F9] hover:bg-[#161D2D]'
+                    }`}
+                  >
+                    <Moon size={13} />
+                    Night Ink
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      try {
+                        pdfIframeRef.current?.contentWindow?.print();
+                      } catch {
+                        // ignore cross-origin restrictions
+                      }
+                    }}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-[#1E293B] bg-[#111622] px-3 py-1.5 text-xs font-medium text-[#F1F5F9] hover:bg-[#161D2D] whitespace-nowrap"
+                  >
+                    <Printer size={13} />
+                    Print
+                  </button>
+                </>
+              )}
               <a
                 href={activePdf.streamUrl}
                 target="_blank"
@@ -1891,12 +1953,15 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
             </div>
           </div>
 
-          <div className="flex-1 bg-[#111622]">
+          <div className="flex-1 bg-[#111622] overflow-hidden">
             {activePdf.extension.toLowerCase() === '.pdf' ? (
               <iframe
+                ref={pdfIframeRef}
                 src={activePdf.streamUrl}
                 title={activePdf.title}
-                className="h-full w-full border-0"
+                className={`h-full w-full border-0 transition-[filter] duration-200 ${
+                  pdfNightInvert ? 'invert hue-rotate-180 brightness-95' : ''
+                }`}
               />
             ) : (
               <div className="flex h-full flex-col items-center justify-center p-8 text-center">

@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import Hls from 'hls.js';
 import {
+  Activity,
   AlertCircle,
   Bookmark,
   Camera,
@@ -18,14 +19,18 @@ import {
   Maximize2,
   MessageSquare,
   Minimize2,
+  Pause,
   PictureInPicture2,
   Play,
   RefreshCw,
   Repeat,
+  RotateCcw,
+  RotateCw,
   Save,
   Scissors,
   Search,
   Send,
+  SkipBack,
   SkipForward,
   Sliders,
   Sparkles,
@@ -306,6 +311,25 @@ export const VideoTheaterModal: React.FC<VideoTheaterModalProps> = ({
   const [playbackError, setPlaybackError] = useState<string | null>(null);
   const [autoFallbackAttempted, setAutoFallbackAttempted] = useState(false);
 
+  // Custom Jellyfin/Plex Video Loader, Playback Data HUD & Configurable Skip Step
+  const [loaderPhase, setLoaderPhase] = useState<'probing' | 'loading' | 'buffering' | 'ready' | 'error'>('probing');
+  const [loaderDetail, setLoaderDetail] = useState<string>('Initializing stream...');
+  const [loaderElapsedSec, setLoaderElapsedSec] = useState(0);
+  const [loaderRetryNonce, setLoaderRetryNonce] = useState(0);
+  const [hlsTransportKind, setHlsTransportKind] = useState<'direct' | 'hls-native' | 'hls-js' | 'fmp4'>('direct');
+  const [showStatsHud, setShowStatsHud] = useState(false);
+  const [statsTick, setStatsTick] = useState(0);
+  const [skipStepSec, setSkipStepSec] = useState<10 | 15 | 30 | 60>(() => {
+    try {
+      const saved = Number(localStorage.getItem('omnigrid_skip_step_sec') || '10');
+      return saved === 15 || saved === 30 || saved === 60 ? saved : 10;
+    } catch {
+      return 10;
+    }
+  });
+  const [isPaused, setIsPaused] = useState(false);
+  const [splashLogoFailed, setSplashLogoFailed] = useState(false);
+
   // Live playback time & TV Skip Intro state
   const [currentTimeSec, setCurrentTimeSec] = useState(0);
   const [savedIntroMarkers, setSavedIntroMarkers] = useState<Record<string, SavedSeriesIntro>>(
@@ -352,6 +376,14 @@ export const VideoTheaterModal: React.FC<VideoTheaterModalProps> = ({
   const secondarySubInputRef = useRef<HTMLInputElement | null>(null);
   const stallTimerRef = useRef<number | null>(null);
   const playbackStartedRef = useRef(false);
+  const probeInfoRef = useRef<MediaProbeResponse | null>(null);
+  const userSelectedModeRef = useRef(false);
+  const hlsRecoverCountRef = useRef({ network: 0, media: 0 });
+  const initialDirectResumeDoneRef = useRef(false);
+
+  useEffect(() => {
+    probeInfoRef.current = probeInfo;
+  }, [probeInfo]);
 
   const activeGroup = useMemo(() => {
     if (!activeVideo) return null;
@@ -359,12 +391,20 @@ export const VideoTheaterModal: React.FC<VideoTheaterModalProps> = ({
     return groups.find((g) => g.items.some((i) => i.id === activeVideo.id)) || null;
   }, [activeVideo, playlistItems]);
 
-  const nextEpisode = useMemo(() => {
-    if (!activeVideo || !activeGroup || activeGroup.items.length <= 1) return null;
-    const idx = activeGroup.items.findIndex((i) => i.id === activeVideo.id);
-    if (idx < 0 || idx + 1 >= activeGroup.items.length) return null;
-    return activeGroup.items[idx + 1];
+  const currentEpisodeIdx = useMemo(() => {
+    if (!activeVideo || !activeGroup) return -1;
+    return activeGroup.items.findIndex((i) => i.id === activeVideo.id);
   }, [activeVideo, activeGroup]);
+
+  const prevEpisode = useMemo(() => {
+    if (!activeGroup || currentEpisodeIdx <= 0) return null;
+    return activeGroup.items[currentEpisodeIdx - 1];
+  }, [activeGroup, currentEpisodeIdx]);
+
+  const nextEpisode = useMemo(() => {
+    if (!activeGroup || currentEpisodeIdx < 0 || currentEpisodeIdx + 1 >= activeGroup.items.length) return null;
+    return activeGroup.items[currentEpisodeIdx + 1];
+  }, [activeGroup, currentEpisodeIdx]);
 
   // Always expose Stream Quality / HLS Transcode for server & bridge videos
   const canTranscode = Boolean(
@@ -380,10 +420,33 @@ export const VideoTheaterModal: React.FC<VideoTheaterModalProps> = ({
     }
   };
 
+  // Track elapsed loader wait time & live Playback Data HUD metrics
+  useEffect(() => {
+    if (loaderPhase === 'ready' || loaderPhase === 'error') {
+      setLoaderElapsedSec(0);
+      return;
+    }
+    const id = window.setInterval(() => {
+      setLoaderElapsedSec((prev) => prev + 1);
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [loaderPhase]);
+
+  useEffect(() => {
+    if (!showStatsHud || !activeVideo) return;
+    const id = window.setInterval(() => {
+      setStatsTick((t) => (t + 1) % 10000);
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [showStatsHud, activeVideo?.id]);
+
   // Reset & Probe when activeVideo changes
   useEffect(() => {
     clearStallTimer();
     playbackStartedRef.current = false;
+    userSelectedModeRef.current = Boolean(initialQuality && initialQuality !== 'direct');
+    initialDirectResumeDoneRef.current = false;
+    hlsRecoverCountRef.current = { network: 0, media: 0 };
     setLocalSubUrl(null);
     setSecondarySubUrl(null);
     setPrimaryCues([]);
@@ -400,6 +463,7 @@ export const VideoTheaterModal: React.FC<VideoTheaterModalProps> = ({
     setPlaybackError(null);
     setAutoFallbackAttempted(false);
     setProbeInfo(null);
+    probeInfoRef.current = null;
     setChapters([]);
     setBookmarks([]);
     setLoopA(null);
@@ -414,9 +478,14 @@ export const VideoTheaterModal: React.FC<VideoTheaterModalProps> = ({
     setCurrentTimeSec(0);
     setIntroDismissedForId(null);
     setIntroSavedNotice(null);
+    setSplashLogoFailed(false);
+    setIsPaused(false);
     hlsFallbackMp4Ref.current = false;
 
     if (!activeVideo) return;
+    setLoaderPhase(activeVideo.isLocal ? 'loading' : 'probing');
+    setLoaderDetail(activeVideo.isLocal ? 'Opening local media file...' : 'Analyzing container & codecs...');
+
     const cleanTitle = getCleanMediaTitle(activeVideo);
     setIdentifyQuery(cleanTitle);
     setSubSearchQuery(cleanTitle);
@@ -440,39 +509,78 @@ export const VideoTheaterModal: React.FC<VideoTheaterModalProps> = ({
       const autoEnabled = transcodingConfig?.autoTranscodeUnsupported !== false;
       if (preferredQuality !== 'direct') {
         setStreamMode(preferredQuality);
+        setLoaderPhase('loading');
+        setLoaderDetail(
+          preferredQuality === 'remux'
+            ? 'Starting Direct Stream Remux...'
+            : `Preparing HLS ${preferredQuality} stream...`
+        );
         if (resumeSec > 0) setSeekOffsetSec(resumeSec);
       } else if (INCOMPATIBLE_VIDEO_EXTS.has(ext) && autoEnabled) {
         setStreamMode('720p');
         setAutoFallbackAttempted(true);
+        setLoaderPhase('loading');
+        setLoaderDetail(`Incompatible container (${ext}) · Preparing HLS 720p...`);
         if (resumeSec > 0) setSeekOffsetSec(resumeSec);
       } else if (ext === '.mkv' && !browserCanPlayMkvNatively() && autoEnabled) {
-        // Safari/iPadOS cannot play MKV directly; start with low-CPU Direct Stream Remux
         setStreamMode('remux');
+        setLoaderPhase('loading');
+        setLoaderDetail('Remuxing MKV container (Direct Stream)...');
         if (resumeSec > 0) setSeekOffsetSec(resumeSec);
       } else {
         setStreamMode('direct');
       }
 
       let cancelled = false;
-      probeMediaItem(activeVideo).then((info) => {
-        if (cancelled || !info) return;
-        setProbeInfo(info);
-        if (autoEnabled && preferredQuality === 'direct') {
-          if (info.remuxOnly) {
-            setStreamMode((curr) => (curr === 'direct' ? 'remux' : curr));
-            if (resumeSec > 0) setSeekOffsetSec((s) => (s > 0 ? s : resumeSec));
-          } else if (info.needsTranscode) {
-            setStreamMode('720p');
-            setAutoFallbackAttempted(true);
-            if (resumeSec > 0) setSeekOffsetSec((s) => (s > 0 ? s : resumeSec));
+      probeMediaItem(activeVideo)
+        .then((info) => {
+          if (cancelled) return;
+          if (!info) {
+            setLoaderPhase((p) => (p === 'probing' ? 'loading' : p));
+            setLoaderDetail('Starting Direct Play...');
+            return;
           }
-        }
-      });
+          setProbeInfo(info);
+          probeInfoRef.current = info;
+          if (autoEnabled && preferredQuality === 'direct' && !userSelectedModeRef.current) {
+            if (info.remuxOnly) {
+              setStreamMode((curr) => {
+                if (curr !== 'direct') return curr;
+                setLoaderPhase('loading');
+                setLoaderDetail('Container requires remux · Direct Streaming (Copy Video + AAC)...');
+                if (resumeSec > 0) setSeekOffsetSec((s) => (s > 0 ? s : resumeSec));
+                return 'remux';
+              });
+            } else if (info.needsTranscode) {
+              setStreamMode((curr) => {
+                if (curr !== 'direct') return curr;
+                setAutoFallbackAttempted(true);
+                setLoaderPhase('loading');
+                setLoaderDetail(
+                  `${(info.videoCodec || 'Video').toUpperCase()} needs transcode · Encoding HLS 720p...`
+                );
+                if (resumeSec > 0) setSeekOffsetSec((s) => (s > 0 ? s : resumeSec));
+                return '720p';
+              });
+            } else {
+              setLoaderPhase((p) => (p === 'probing' ? 'loading' : p));
+              setLoaderDetail('Direct Play verified · Buffering first frames...');
+            }
+          } else {
+            setLoaderPhase((p) => (p === 'probing' ? 'loading' : p));
+          }
+        })
+        .catch(() => {
+          if (!cancelled) {
+            setLoaderPhase((p) => (p === 'probing' ? 'loading' : p));
+          }
+        });
       return () => {
         cancelled = true;
       };
     } else {
       setStreamMode('direct');
+      setLoaderDetail('Opening local video...');
     }
   }, [activeVideo?.id, initialQuality]);
 
@@ -485,6 +593,7 @@ export const VideoTheaterModal: React.FC<VideoTheaterModalProps> = ({
 
     clearStallTimer();
     playbackStartedRef.current = false;
+    hlsRecoverCountRef.current = { network: 0, media: 0 };
 
     if (hlsRef.current) {
       hlsRef.current.destroy();
@@ -503,6 +612,13 @@ export const VideoTheaterModal: React.FC<VideoTheaterModalProps> = ({
 
     if (!isTranscoding) {
       hlsFallbackMp4Ref.current = false;
+      setHlsTransportKind('direct');
+      setLoaderPhase((prev) => (prev === 'probing' ? 'probing' : 'loading'));
+      setLoaderDetail(
+        seekOffsetSec > 0
+          ? `Seeking to ${formatDuration(seekOffsetSec)}...`
+          : 'Connecting Direct Play stream...'
+      );
       el.src = activeVideo.streamUrl;
       safePlay();
 
@@ -511,12 +627,19 @@ export const VideoTheaterModal: React.FC<VideoTheaterModalProps> = ({
         stallTimerRef.current = window.setTimeout(() => {
           if (playbackStartedRef.current) return;
           const v = videoRef.current;
-          if (!v || v.readyState >= 3 || v.currentTime > 0) return;
+          if (!v || v.readyState >= 3 || v.currentTime > 0.2) return;
           const resumeAt = Math.floor(v.currentTime || progressMap[activeVideo.id]?.positionSec || 0);
+          const nextFallback = probeInfoRef.current?.remuxOnly ? 'remux' : '720p';
           setAutoFallbackAttempted(true);
           setPlaybackError(null);
+          setLoaderPhase('loading');
+          setLoaderDetail(
+            nextFallback === 'remux'
+              ? 'Direct Play stalled · Switching to Direct Stream Remux...'
+              : 'Direct Play stalled · Switching to HLS 720p transcode...'
+          );
           if (resumeAt > 5) setSeekOffsetSec(resumeAt);
-          setStreamMode(probeInfo?.remuxOnly ? 'remux' : '720p');
+          setStreamMode(nextFallback);
         }, 5500);
       }
       return () => clearStallTimer();
@@ -534,42 +657,82 @@ export const VideoTheaterModal: React.FC<VideoTheaterModalProps> = ({
       audioStreamIndex: selectedAudioStreamIdx ?? undefined,
     });
 
+    setLoaderPhase('loading');
+    setLoaderDetail(
+      seekOffsetSec > 0
+        ? `Seeking ${streamMode === 'remux' ? 'Remux' : streamMode} to ${formatDuration(seekOffsetSec)}...`
+        : streamMode === 'remux'
+        ? 'Remuxing stream via FFmpeg HLS...'
+        : `Encoding ${streamMode} HLS segments...`
+    );
+
     if (!hlsFallbackMp4Ref.current && el.canPlayType('application/vnd.apple.mpegurl')) {
-      // Native Safari / iPadOS / iOS HLS playback
+      setHlsTransportKind('hls-native');
       el.src = hlsUrl;
       safePlay();
     } else if (!hlsFallbackMp4Ref.current && Hls.isSupported()) {
+      setHlsTransportKind('hls-js');
       const hls = new Hls({
         enableWorker: true,
         lowLatencyMode: false,
+        manifestLoadingMaxRetry: 3,
+        manifestLoadingRetryDelay: 700,
+        fragLoadingMaxRetry: 4,
+        fragLoadingRetryDelay: 600,
       });
       hlsRef.current = hls;
       hls.loadSource(hlsUrl);
       hls.attachMedia(el);
       hls.on(Hls.Events.MANIFEST_PARSED, () => {
+        setLoaderDetail('Playlist ready · Buffering first video segment...');
         safePlay();
       });
+      hls.on(Hls.Events.FRAG_BUFFERED, () => {
+        if (!playbackStartedRef.current) {
+          setLoaderDetail('Segment buffered · Starting playback...');
+        }
+      });
       hls.on(Hls.Events.ERROR, (_event, data) => {
-        if (data.fatal) {
-          hls.destroy();
-          hlsRef.current = null;
-          if (!hlsFallbackMp4Ref.current) {
-            hlsFallbackMp4Ref.current = true;
-            el.src = mp4Url;
-            safePlay();
-          } else if (streamMode === 'remux') {
-            // Remux failed (e.g., non-H264 stream); escalate to full 720p transcode
-            hlsFallbackMp4Ref.current = false;
-            setAutoFallbackAttempted(true);
-            setStreamMode('720p');
-          } else {
-            setPlaybackError(
-              'FFmpeg transcode failed. Run "Test FFmpeg & AMD 3000G" in Admin Dashboard → Transcoding.'
-            );
-          }
+        if (!data.fatal) return;
+        if (data.type === Hls.ErrorTypes.NETWORK_ERROR && hlsRecoverCountRef.current.network < 1) {
+          hlsRecoverCountRef.current.network += 1;
+          setLoaderPhase('buffering');
+          setLoaderDetail('Retrying HLS segment request...');
+          hls.startLoad();
+          return;
+        }
+        if (data.type === Hls.ErrorTypes.MEDIA_ERROR && hlsRecoverCountRef.current.media < 1) {
+          hlsRecoverCountRef.current.media += 1;
+          setLoaderPhase('buffering');
+          setLoaderDetail('Recovering HLS media buffer...');
+          hls.recoverMediaError();
+          return;
+        }
+
+        hls.destroy();
+        hlsRef.current = null;
+        if (!hlsFallbackMp4Ref.current) {
+          hlsFallbackMp4Ref.current = true;
+          setHlsTransportKind('fmp4');
+          setLoaderPhase('loading');
+          setLoaderDetail('Switching to fMP4 Direct Pipe transcode...');
+          el.src = mp4Url;
+          safePlay();
+        } else if (streamMode === 'remux') {
+          hlsFallbackMp4Ref.current = false;
+          setAutoFallbackAttempted(true);
+          setLoaderPhase('loading');
+          setLoaderDetail('Remux incompatible · Escalating to 720p transcode...');
+          setStreamMode('720p');
+        } else {
+          setLoaderPhase('error');
+          setPlaybackError(
+            'FFmpeg transcode failed. Run FFmpeg diagnostics in Admin Dashboard → Transcoding.'
+          );
         }
       });
     } else {
+      setHlsTransportKind('fmp4');
       el.src = mp4Url;
       safePlay();
     }
@@ -581,7 +744,7 @@ export const VideoTheaterModal: React.FC<VideoTheaterModalProps> = ({
         hlsRef.current = null;
       }
     };
-  }, [activeVideo?.id, activeVideo?.streamUrl, isTranscoding, streamMode, seekOffsetSec, selectedAudioStreamIdx]);
+  }, [activeVideo?.id, activeVideo?.streamUrl, isTranscoding, streamMode, seekOffsetSec, selectedAudioStreamIdx, loaderRetryNonce]);
 
   // Apply incoming Watch Party SSE state changes to video element cleanly
   useEffect(() => {
@@ -589,7 +752,7 @@ export const VideoTheaterModal: React.FC<VideoTheaterModalProps> = ({
     if (!el || !watchPartyRoom || !activeVideo) return;
     if (!isWatchPartyRemoteRef?.current) return;
     if (Math.abs(el.currentTime - watchPartyRoom.positionSec) > 1.8) {
-      el.currentTime = watchPartyRoom.positionSec;
+      el.currentTime = Math.max(0, watchPartyRoom.positionSec);
     }
     if (watchPartyRoom.paused && !el.paused) {
       el.pause();
@@ -598,7 +761,7 @@ export const VideoTheaterModal: React.FC<VideoTheaterModalProps> = ({
     }
   }, [watchPartyRoom?.updatedAt, watchPartyRoom?.paused, watchPartyRoom?.positionSec]);
 
-  // Restore position on direct play metadata load
+  // Restore position on direct play metadata load (also catches cached readyState >= 1)
   useEffect(() => {
     const el = videoRef.current;
     if (!el || !activeVideo) return;
@@ -606,16 +769,21 @@ export const VideoTheaterModal: React.FC<VideoTheaterModalProps> = ({
     const saved = progressMap[activeVideo.id];
     const handleLoaded = () => {
       if (
+        !initialDirectResumeDoneRef.current &&
         streamMode === 'direct' &&
         saved &&
         saved.positionSec > 5 &&
         saved.positionSec < (el.duration || Infinity) - 10
       ) {
+        initialDirectResumeDoneRef.current = true;
         el.currentTime = saved.positionSec;
       }
       el.playbackRate = playbackRate;
     };
 
+    if (el.readyState >= 1) {
+      handleLoaded();
+    }
     el.addEventListener('loadedmetadata', handleLoaded);
     return () => el.removeEventListener('loadedmetadata', handleLoaded);
   }, [activeVideo?.id, streamMode, seekOffsetSec]);
@@ -730,6 +898,7 @@ export const VideoTheaterModal: React.FC<VideoTheaterModalProps> = ({
     skipIntroOrChapter: () => {},
     toggleSubtitles: () => {},
     cycleSpeed: (_delta: number) => {},
+    stepSeek: (_deltaSec: number) => {},
   });
 
   useEffect(() => {
@@ -751,6 +920,7 @@ export const VideoTheaterModal: React.FC<VideoTheaterModalProps> = ({
       if (!el) return;
       if (e.key === 'Escape') {
         if (showShortcutsHelp) setShowShortcutsHelp(false);
+        else if (showStatsHud) setShowStatsHud(false);
         else onSelectVideo(null);
       } else if (e.key === ' ' || e.key.toLowerCase() === 'k') {
         e.preventDefault();
@@ -758,12 +928,17 @@ export const VideoTheaterModal: React.FC<VideoTheaterModalProps> = ({
         else el.pause();
       } else if (e.key === 'ArrowRight' || e.key.toLowerCase() === 'l') {
         e.preventDefault();
-        el.currentTime = Math.min(el.duration || el.currentTime + 10, el.currentTime + 10);
-        setHotkeyToast('+10s');
+        theaterHotkeyActionsRef.current.stepSeek(skipStepSec);
       } else if (e.key === 'ArrowLeft' || e.key.toLowerCase() === 'j') {
         e.preventDefault();
-        el.currentTime = Math.max(0, el.currentTime - 10);
-        setHotkeyToast('-10s');
+        theaterHotkeyActionsRef.current.stepSeek(-skipStepSec);
+      } else if (e.key.toLowerCase() === 'i') {
+        e.preventDefault();
+        setShowStatsHud((v) => {
+          const next = !v;
+          setHotkeyToast(next ? 'Playback Data On' : 'Playback Data Off');
+          return next;
+        });
       } else if (e.key === '[') {
         e.preventDefault();
         theaterHotkeyActionsRef.current.cycleSpeed(-0.25);
@@ -788,7 +963,7 @@ export const VideoTheaterModal: React.FC<VideoTheaterModalProps> = ({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [activeVideo, onSelectVideo, showShortcutsHelp]);
+  }, [activeVideo, onSelectVideo, showShortcutsHelp, showStatsHud, skipStepSec]);
 
   const totalKnownDuration =
     probeInfo?.durationSec && probeInfo.durationSec > 0
@@ -918,6 +1093,11 @@ export const VideoTheaterModal: React.FC<VideoTheaterModalProps> = ({
         return next;
       });
     },
+    stepSeek: (deltaSec: number) => {
+      const target = Math.max(0, currentTimeSec + deltaSec);
+      jumpToSeconds(target);
+      setHotkeyToast(`${deltaSec >= 0 ? '+' : ''}${deltaSec}s`);
+    },
   };
 
   const handleSaveIntroEndHere = () => {
@@ -957,9 +1137,10 @@ export const VideoTheaterModal: React.FC<VideoTheaterModalProps> = ({
   const handleTimeUpdate = () => {
     const el = videoRef.current;
     if (!el) return;
-    if (el.currentTime > 0.2) {
+    if (el.currentTime > 0.2 || el.readyState >= 3) {
       playbackStartedRef.current = true;
       clearStallTimer();
+      setLoaderPhase((prev) => (prev === 'ready' ? prev : 'ready'));
     }
     const absPos = isTranscoding ? seekOffsetSec + el.currentTime : el.currentTime;
     setCurrentTimeSec(absPos);
@@ -1019,18 +1200,29 @@ export const VideoTheaterModal: React.FC<VideoTheaterModalProps> = ({
   const handleVideoError = () => {
     clearStallTimer();
     if (!isTranscoding && canTranscode && !autoFallbackAttempted) {
+      const nextMode = probeInfoRef.current?.remuxOnly ? 'remux' : '720p';
       setAutoFallbackAttempted(true);
       setPlaybackError(null);
-      setStreamMode(probeInfo?.remuxOnly ? 'remux' : '720p');
+      setLoaderPhase('loading');
+      setLoaderDetail(
+        nextMode === 'remux'
+          ? 'Direct Play unsupported · Switching to Direct Stream Remux...'
+          : 'Direct Play unsupported · Switching to HLS 720p transcode...'
+      );
+      setStreamMode(nextMode);
       return;
     }
     if (isTranscoding && !hlsFallbackMp4Ref.current && videoRef.current) {
       hlsFallbackMp4Ref.current = true;
+      setHlsTransportKind('fmp4');
       setPlaybackError(null);
+      setLoaderPhase('loading');
+      setLoaderDetail('Retrying stream via fMP4 Direct Pipe...');
       videoRef.current.src = buildTranscodeUrl(activeVideo, {
         kind: 'video',
         quality: streamMode as Exclude<TranscodeQuality, 'direct'>,
         startTimeSec: seekOffsetSec,
+        audioStreamIndex: selectedAudioStreamIdx ?? undefined,
       });
       videoRef.current.play().catch(() => {});
       return;
@@ -1039,12 +1231,15 @@ export const VideoTheaterModal: React.FC<VideoTheaterModalProps> = ({
       hlsFallbackMp4Ref.current = false;
       setPlaybackError(null);
       setAutoFallbackAttempted(true);
+      setLoaderPhase('loading');
+      setLoaderDetail('Remux failed · Escalating to HLS 720p transcode...');
       setStreamMode('720p');
       return;
     }
+    setLoaderPhase('error');
     setPlaybackError(
       isTranscoding
-        ? 'FFmpeg transcode failed. Verify FFmpeg & AMD 3000G VAAPI/CPU setup in Admin Dashboard → Transcoding.'
+        ? 'FFmpeg transcode failed. Verify FFmpeg & hardware acceleration in Admin Dashboard → Transcoding.'
         : 'Browser could not decode this video format directly. Switch Stream Profile to Direct Stream Remux or Transcode 720p.'
     );
   };
@@ -1083,13 +1278,14 @@ export const VideoTheaterModal: React.FC<VideoTheaterModalProps> = ({
   };
 
   const handleVideoSurfaceTap = (e: React.MouseEvent<HTMLDivElement>) => {
+    if ((e.target as HTMLElement).closest('button, a, select, input')) return;
     const rect = e.currentTarget.getBoundingClientRect();
     const relX = e.clientX - rect.left;
     const side: 'back' | 'fwd' = relX < rect.width / 2 ? 'back' : 'fwd';
     const now = Date.now();
     if (now - lastTapRef.current.ts < 320 && lastTapRef.current.side === side) {
       lastTapRef.current.ts = 0;
-      const target = Math.max(0, currentTimeSec + (side === 'back' ? -10 : 10));
+      const target = Math.max(0, currentTimeSec + (side === 'back' ? -skipStepSec : skipStepSec));
       jumpToSeconds(target);
       setTouchSeekFlash(side);
       window.setTimeout(() => setTouchSeekFlash(null), 650);
@@ -1293,10 +1489,19 @@ export const VideoTheaterModal: React.FC<VideoTheaterModalProps> = ({
                 value={streamMode}
                 onChange={(e) => {
                   const next = e.target.value as TranscodeQuality;
+                  userSelectedModeRef.current = true;
                   const currentElPos = videoRef.current?.currentTime || 0;
                   const currentAbs = isTranscoding ? seekOffsetSec + currentElPos : currentElPos;
                   hlsFallbackMp4Ref.current = false;
                   setPlaybackError(null);
+                  setLoaderPhase('loading');
+                  setLoaderDetail(
+                    next === 'direct'
+                      ? 'Switching to Direct Play...'
+                      : next === 'remux'
+                      ? 'Switching to Direct Stream Remux...'
+                      : `Switching to HLS ${next} transcode...`
+                  );
                   if (next !== 'direct') {
                     setSeekOffsetSec(Math.floor(currentAbs));
                   } else {
@@ -1664,6 +1869,21 @@ export const VideoTheaterModal: React.FC<VideoTheaterModalProps> = ({
               </option>
             </select>
           </div>
+
+          <button
+            type="button"
+            onClick={() => setShowStatsHud((v) => !v)}
+            aria-label="Playback Data Stats"
+            title="Playback Data / Stats for Nerds (I)"
+            className={`inline-flex h-8 items-center gap-1 rounded-lg border px-2 text-xs font-medium whitespace-nowrap shrink-0 ${
+              showStatsHud
+                ? 'border-[#38BDF8] bg-[#38BDF8]/15 text-[#38BDF8]'
+                : 'border-[#1E293B] bg-[#111622] text-[#94A3B8] hover:text-[#F1F5F9]'
+            }`}
+          >
+            <Activity size={13} />
+            <span className="hidden xl:inline">Stats</span>
+          </button>
 
           <button
             type="button"
@@ -2468,19 +2688,75 @@ export const VideoTheaterModal: React.FC<VideoTheaterModalProps> = ({
               autoPlay
               playsInline
               muted={muted}
-              crossOrigin={activeTrackUrl ? 'anonymous' : undefined}
+              crossOrigin={
+                activeTrackUrl &&
+                (activeTrackUrl.startsWith('/') || activeTrackUrl.startsWith('blob:'))
+                  ? 'anonymous'
+                  : undefined
+              }
               style={{
                 filter: `brightness(${brightness}) contrast(${contrast}) saturate(${saturate}) sepia(${warmNight})`,
+              }}
+              onLoadStart={() => {
+                if (!playbackStartedRef.current) {
+                  setLoaderPhase((p) => (p === 'probing' ? 'probing' : 'loading'));
+                }
+              }}
+              onLoadedMetadata={() => {
+                const el = videoRef.current;
+                if (!el) return;
+                el.playbackRate = playbackRate;
+                const saved = progressMap[activeVideo.id];
+                if (
+                  !initialDirectResumeDoneRef.current &&
+                  streamMode === 'direct' &&
+                  saved &&
+                  saved.positionSec > 5 &&
+                  saved.positionSec < (el.duration || Infinity) - 10
+                ) {
+                  initialDirectResumeDoneRef.current = true;
+                  el.currentTime = saved.positionSec;
+                }
               }}
               onPlaying={() => {
                 playbackStartedRef.current = true;
                 clearStallTimer();
+                setIsPaused(false);
+                setLoaderPhase('ready');
               }}
               onLoadedData={() => {
                 clearStallTimer();
+                if ((videoRef.current?.readyState || 0) >= 3) {
+                  playbackStartedRef.current = true;
+                  setLoaderPhase('ready');
+                }
               }}
               onCanPlay={() => {
                 clearStallTimer();
+                playbackStartedRef.current = true;
+                setLoaderPhase('ready');
+              }}
+              onWaiting={() => {
+                if (!playbackError) {
+                  setLoaderPhase(playbackStartedRef.current ? 'buffering' : 'loading');
+                  setLoaderDetail(
+                    playbackStartedRef.current
+                      ? 'Buffering next video frames...'
+                      : 'Buffering stream...'
+                  );
+                }
+              }}
+              onStalled={() => {
+                if (!playbackError) {
+                  setLoaderPhase(playbackStartedRef.current ? 'buffering' : 'loading');
+                  setLoaderDetail('Stream stalled — waiting for server data...');
+                }
+              }}
+              onSeeking={() => {
+                if (playbackStartedRef.current && !isTranscoding) {
+                  setLoaderPhase('buffering');
+                  setLoaderDetail('Seeking stream...');
+                }
               }}
               onEnded={() => {
                 if (sleepTimerMode === 'end') {
@@ -2495,18 +2771,24 @@ export const VideoTheaterModal: React.FC<VideoTheaterModalProps> = ({
                 }
               }}
               onPlay={() => {
+                setIsPaused(false);
                 if (watchPartyRoom && !isWatchPartyRemoteRef?.current) {
                   onSyncWatchParty?.({ paused: false, positionSec: videoRef.current?.currentTime || 0 });
                 }
               }}
               onPause={() => {
+                setIsPaused(true);
                 if (watchPartyRoom && !isWatchPartyRemoteRef?.current) {
                   onSyncWatchParty?.({ paused: true, positionSec: videoRef.current?.currentTime || 0 });
                 }
               }}
               onSeeked={() => {
+                const el = videoRef.current;
+                if (el && el.readyState >= 3) {
+                  setLoaderPhase('ready');
+                }
                 if (watchPartyRoom && !isWatchPartyRemoteRef?.current) {
-                  onSyncWatchParty?.({ positionSec: videoRef.current?.currentTime || 0 });
+                  onSyncWatchParty?.({ positionSec: el?.currentTime || 0 });
                 }
               }}
               onTimeUpdate={handleTimeUpdate}
@@ -2523,6 +2805,281 @@ export const VideoTheaterModal: React.FC<VideoTheaterModalProps> = ({
                 <track kind="subtitles" src={activeTrackUrl} default label="Subtitles" />
               )}
             </video>
+
+            {/* Custom Jellyfin / Plex Cinema Video Loader Overlay */}
+            {loaderPhase !== 'ready' && loaderPhase !== 'error' && !playbackError && (() => {
+              const backdropSrc = activeVideo.backdropUrl || activeVideo.thumbUrl || activeVideo.artworkUrl;
+              const isInitialLoad = !playbackStartedRef.current || loaderPhase === 'probing' || loaderPhase === 'loading';
+              const epInfoMeta = [
+                activeVideo.seriesName || null,
+                activeVideo.seasonNumber && activeVideo.episodeNumber
+                  ? `S${String(activeVideo.seasonNumber).padStart(2, '0')} · E${String(activeVideo.episodeNumber).padStart(2, '0')}`
+                  : null,
+                activeVideo.year ? String(activeVideo.year) : null,
+                totalKnownDuration > 0 ? formatDuration(totalKnownDuration) : null,
+              ]
+                .filter(Boolean)
+                .join(' · ');
+              const streamSpecLine = [
+                probeInfo?.videoCodec ? probeInfo.videoCodec.toUpperCase() : activeVideo.extension.replace('.', '').toUpperCase(),
+                probeInfo?.width && probeInfo?.height ? `${probeInfo.width}×${probeInfo.height}` : null,
+                probeInfo?.fps ? `${probeInfo.fps} fps` : null,
+                probeInfo?.audioCodec ? probeInfo.audioCodec.toUpperCase() : null,
+                isTranscoding ? (streamMode === 'remux' ? 'Direct Stream Remux' : `HLS ${streamMode}`) : 'Direct Play',
+              ]
+                .filter(Boolean)
+                .join(' · ');
+
+              if (!isInitialLoad && loaderPhase === 'buffering') {
+                return (
+                  <div className="pointer-events-none absolute inset-0 z-20 flex items-center justify-center">
+                    <div className="pointer-events-auto flex flex-col items-center gap-3 rounded-2xl border border-white/15 bg-[#070A12]/85 px-6 py-4 shadow-2xl backdrop-blur-md">
+                      <div className="relative flex h-12 w-12 items-center justify-center">
+                        <div className="absolute inset-0 rounded-full border-2 border-white/10" />
+                        <div className="h-12 w-12 animate-spin rounded-full border-2 border-transparent border-t-[#38BDF8] border-r-[#2563EB]" />
+                        <Play size={14} className="absolute text-[#F1F5F9]/85" />
+                      </div>
+                      <div className="text-center">
+                        <p className="text-xs font-semibold text-white">{loaderDetail}</p>
+                        <p className="mt-0.5 font-mono-data text-[11px] text-[#94A3B8] tabular-nums">
+                          {streamSpecLine}
+                        </p>
+                      </div>
+                      {loaderElapsedSec >= 3 && canTranscode && (
+                        <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+                          {streamMode !== '720p' && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                userSelectedModeRef.current = true;
+                                hlsFallbackMp4Ref.current = false;
+                                setSeekOffsetSec(Math.floor(currentTimeSec));
+                                setStreamMode('720p');
+                              }}
+                              className="rounded-lg bg-[#2563EB] px-3 py-1.5 text-[11px] font-semibold text-white hover:bg-[#1D4ED8] whitespace-nowrap"
+                            >
+                              Switch to 720p HLS
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => {
+                              hlsFallbackMp4Ref.current = false;
+                              setLoaderRetryNonce((n) => n + 1);
+                            }}
+                            className="rounded-lg border border-white/15 bg-white/10 px-3 py-1.5 text-[11px] font-medium text-white hover:bg-white/20 whitespace-nowrap"
+                          >
+                            Retry Stream
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                );
+              }
+
+              return (
+                <div className="absolute inset-0 z-20 flex flex-col items-center justify-center overflow-hidden rounded-lg bg-[#05070B]">
+                  {backdropSrc && (
+                    <img
+                      src={backdropSrc}
+                      alt=""
+                      aria-hidden="true"
+                      referrerPolicy="no-referrer"
+                      className="pointer-events-none absolute inset-0 h-full w-full scale-105 object-cover opacity-35 blur-[2px]"
+                    />
+                  )}
+                  <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-[#05070B] via-[#05070B]/70 to-[#05070B]/60" />
+
+                  <div className="relative z-10 flex max-w-xl flex-col items-center px-6 text-center">
+                    {activeVideo.logoUrl && !splashLogoFailed ? (
+                      <img
+                        src={activeVideo.logoUrl}
+                        alt={getCleanMediaTitle(activeVideo)}
+                        referrerPolicy="no-referrer"
+                        onError={() => setSplashLogoFailed(true)}
+                        className="mb-3 max-h-20 w-auto max-w-xs object-contain drop-shadow-2xl sm:max-h-24"
+                      />
+                    ) : (
+                      <h2
+                        className="font-display mb-2 text-2xl font-bold tracking-tight text-white sm:text-3xl"
+                        style={{ textWrap: 'balance' }}
+                      >
+                        {getCleanMediaTitle(activeVideo)}
+                      </h2>
+                    )}
+
+                    {epInfoMeta && (
+                      <p className="mb-5 font-mono-data text-xs text-[#CBD5E1] tabular-nums">
+                        {epInfoMeta}
+                      </p>
+                    )}
+
+                    {/* Custom Jellyfin/Plex Dual-Ring Cinema Loader */}
+                    <div className="relative mb-4 flex h-16 w-16 items-center justify-center">
+                      <div className="absolute inset-0 rounded-full border-2 border-white/10" />
+                      <div className="h-16 w-16 animate-spin rounded-full border-[2.5px] border-transparent border-t-[#38BDF8] border-r-[#2563EB]" />
+                      <div
+                        className="absolute h-10 w-10 animate-spin rounded-full border-2 border-transparent border-b-[#A78BFA]/70"
+                        style={{ animationDirection: 'reverse', animationDuration: '1.6s' }}
+                      />
+                      <Play size={15} fill="currentColor" className="absolute text-white/90" />
+                    </div>
+
+                    <p className="text-sm font-semibold text-[#F1F5F9]">{loaderDetail}</p>
+                    <p className="mt-1 font-mono-data text-xs text-[#94A3B8] tabular-nums">
+                      {streamSpecLine}
+                    </p>
+
+                    <div className="mt-4 h-1 w-56 overflow-hidden rounded-full bg-white/10">
+                      <div className="h-full w-1/2 animate-pulse rounded-full bg-gradient-to-r from-[#2563EB] via-[#38BDF8] to-[#2563EB]" />
+                    </div>
+
+                    {loaderElapsedSec >= 2 && canTranscode && (
+                      <div className="mt-5 flex flex-wrap items-center justify-center gap-2">
+                        {streamMode === 'direct' && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              userSelectedModeRef.current = true;
+                              hlsFallbackMp4Ref.current = false;
+                              setSeekOffsetSec(Math.floor(progressMap[activeVideo.id]?.positionSec || 0));
+                              setStreamMode('remux');
+                            }}
+                            className="rounded-lg border border-white/20 bg-white/10 px-3 py-1.5 text-xs font-medium text-white hover:bg-white/20 whitespace-nowrap"
+                          >
+                            Switch to Remux
+                          </button>
+                        )}
+                        {streamMode !== '720p' && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              userSelectedModeRef.current = true;
+                              hlsFallbackMp4Ref.current = false;
+                              setSeekOffsetSec(Math.floor(progressMap[activeVideo.id]?.positionSec || 0));
+                              setStreamMode('720p');
+                            }}
+                            className="rounded-lg bg-[#2563EB] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#1D4ED8] whitespace-nowrap"
+                          >
+                            Transcode 720p
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => {
+                            hlsFallbackMp4Ref.current = false;
+                            setLoaderRetryNonce((n) => n + 1);
+                          }}
+                          className="inline-flex items-center gap-1 rounded-lg border border-white/15 bg-black/50 px-3 py-1.5 text-xs font-medium text-[#CBD5E1] hover:text-white whitespace-nowrap"
+                        >
+                          <RefreshCw size={12} />
+                          Retry
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                </div>
+              );
+            })()}
+
+            {/* Plex / Jellyfin Playback Data ("Stats for Nerds") Live HUD */}
+            {showStatsHud && (() => {
+              void statsTick;
+              const el = videoRef.current;
+              let bufferedAheadSec = 0;
+              if (el && el.buffered.length > 0) {
+                for (let b = 0; b < el.buffered.length; b++) {
+                  if (el.currentTime >= el.buffered.start(b) && el.currentTime <= el.buffered.end(b)) {
+                    bufferedAheadSec = Math.max(0, el.buffered.end(b) - el.currentTime);
+                    break;
+                  }
+                }
+              }
+              const qualityInfo = el?.getVideoPlaybackQuality?.();
+              const droppedFrames = qualityInfo?.droppedVideoFrames ?? 0;
+              const totalFrames = qualityInfo?.totalVideoFrames ?? 0;
+              const renderedRes =
+                el && el.videoWidth > 0 ? `${el.videoWidth}×${el.videoHeight}` : 'Pending';
+              const sourceRes =
+                probeInfo?.width && probeInfo?.height
+                  ? `${probeInfo.width}×${probeInfo.height}`
+                  : renderedRes;
+              const transportLabel =
+                hlsTransportKind === 'hls-js'
+                  ? 'HLS.js (2s MPEG-TS Segments)'
+                  : hlsTransportKind === 'hls-native'
+                  ? 'Native Apple HLS'
+                  : hlsTransportKind === 'fmp4'
+                  ? 'FFmpeg fMP4 Pipe'
+                  : 'HTTP 206 Byte-Range Direct';
+
+              return (
+                <div
+                  onClick={(e) => e.stopPropagation()}
+                  className="absolute top-3 left-3 z-30 w-80 max-w-[calc(100%-1.5rem)] rounded-xl border border-white/15 bg-[#070B12]/90 p-3.5 text-[11px] shadow-2xl backdrop-blur-md"
+                >
+                  <div className="mb-2 flex items-center justify-between border-b border-white/10 pb-1.5">
+                    <span className="flex items-center gap-1.5 font-semibold text-[#38BDF8]">
+                      <Activity size={13} />
+                      Playback Data
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setShowStatsHud(false)}
+                      className="text-[#94A3B8] hover:text-white"
+                      aria-label="Close Playback Data"
+                    >
+                      <X size={13} />
+                    </button>
+                  </div>
+                  <div className="grid grid-cols-2 gap-x-3 gap-y-1 font-mono-data tabular-nums">
+                    <span className="text-[#94A3B8]">Play Method</span>
+                    <span className="truncate text-right text-white">{streamLabel}</span>
+                    <span className="text-[#94A3B8]">Transport</span>
+                    <span className="truncate text-right text-[#CBD5E1]">{transportLabel}</span>
+                    <span className="text-[#94A3B8]">Container</span>
+                    <span className="truncate text-right text-[#CBD5E1]">
+                      {probeInfo?.container || activeVideo.extension.replace('.', '').toUpperCase()}
+                    </span>
+                    <span className="text-[#94A3B8]">Video Codec</span>
+                    <span className="truncate text-right text-[#CBD5E1]">
+                      {(probeInfo?.videoCodec || 'Native').toUpperCase()}
+                      {probeInfo?.pixelFormat ? ` · ${probeInfo.pixelFormat}` : ''}
+                    </span>
+                    <span className="text-[#94A3B8]">Resolution</span>
+                    <span className="truncate text-right text-[#CBD5E1]">
+                      {renderedRes} (Src: {sourceRes})
+                    </span>
+                    <span className="text-[#94A3B8]">Frame Rate</span>
+                    <span className="truncate text-right text-[#CBD5E1]">
+                      {probeInfo?.fps ? `${probeInfo.fps} fps` : 'Auto'}
+                    </span>
+                    <span className="text-[#94A3B8]">Audio Stream</span>
+                    <span className="truncate text-right text-[#CBD5E1]">
+                      {(probeInfo?.audioCodec || 'Native').toUpperCase()}
+                      {probeInfo?.audioChannels ? ` · ${probeInfo.audioChannels}ch` : ''}
+                    </span>
+                    <span className="text-[#94A3B8]">Bitrate</span>
+                    <span className="truncate text-right text-[#CBD5E1]">
+                      {probeInfo?.bitrateKbps ? `${probeInfo.bitrateKbps} kbps` : 'Variable'}
+                    </span>
+                    <span className="text-[#94A3B8]">Buffer Ahead</span>
+                    <span className="truncate text-right text-emerald-300">
+                      {bufferedAheadSec.toFixed(1)}s
+                    </span>
+                    <span className="text-[#94A3B8]">Dropped Frames</span>
+                    <span className={`truncate text-right ${droppedFrames > 10 ? 'text-amber-300' : 'text-[#CBD5E1]'}`}>
+                      {droppedFrames} / {totalFrames}
+                    </span>
+                    <span className="text-[#94A3B8]">Speed · Preamp</span>
+                    <span className="truncate text-right text-[#CBD5E1]">
+                      {playbackRate}x · {Math.round(audioBoost * 100)}%
+                    </span>
+                  </div>
+                </div>
+              );
+            })()}
 
             {/* Watch Party Floating Emoji Reactions */}
             {watchPartyReactions.length > 0 && (
@@ -2546,7 +3103,7 @@ export const VideoTheaterModal: React.FC<VideoTheaterModalProps> = ({
                   touchSeekFlash === 'back' ? 'left-10' : 'right-10'
                 }`}
               >
-                {touchSeekFlash === 'back' ? '« -10s' : '+10s »'}
+                {touchSeekFlash === 'back' ? `« -${skipStepSec}s` : `+${skipStepSec}s »`}
               </div>
             )}
 
@@ -2680,16 +3237,110 @@ export const VideoTheaterModal: React.FC<VideoTheaterModalProps> = ({
             )}
           </div>
 
-          {/* Seek Bar for Transcoded Streams, Sprite Hover Preview Scrubbing & Overview */}
-          <div className="mt-3 flex w-full max-w-6xl flex-col gap-2 px-1">
-            {totalKnownDuration > 0 && thumbCues.length > 0 && thumbSpriteUrl && (
+          {/* Custom Transport Controls, Configurable Skip Step, Timeline Scrub & Chapters */}
+          <div className="mt-3 flex w-full max-w-6xl flex-col gap-2.5 px-1">
+            {/* Transport Bar */}
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#1E293B] bg-[#0B0F18] px-3 py-2 text-xs">
+              <div className="flex flex-wrap items-center gap-1.5">
+                {prevEpisode && (
+                  <button
+                    type="button"
+                    onClick={() => onSelectVideo(prevEpisode)}
+                    title={`Previous: ${getCleanMediaTitle(prevEpisode)}`}
+                    className="inline-flex h-8 items-center gap-1 rounded-lg border border-[#1E293B] bg-[#111622] px-2.5 text-xs font-medium text-[#CBD5E1] hover:border-[#38BDF8] hover:text-white whitespace-nowrap shrink-0"
+                  >
+                    <SkipBack size={13} />
+                    <span className="hidden sm:inline">Prev</span>
+                  </button>
+                )}
+
+                <button
+                  type="button"
+                  onClick={() => jumpToSeconds(Math.max(0, currentTimeSec - skipStepSec))}
+                  title={`Rewind ${skipStepSec}s (J / ←)`}
+                  className="inline-flex h-8 items-center gap-1 rounded-lg border border-[#1E293B] bg-[#111622] px-2.5 font-mono-data text-xs text-[#CBD5E1] hover:border-[#38BDF8] hover:text-white whitespace-nowrap shrink-0"
+                >
+                  <RotateCcw size={13} />
+                  -{skipStepSec}s
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    const el = videoRef.current;
+                    if (!el) return;
+                    if (el.paused) el.play().catch(() => {});
+                    else el.pause();
+                  }}
+                  className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-[#2563EB] px-3 text-xs font-semibold text-white hover:bg-[#1D4ED8] whitespace-nowrap shrink-0"
+                >
+                  {isPaused ? <Play size={13} fill="currentColor" /> : <Pause size={13} />}
+                  {isPaused ? 'Play' : 'Pause'}
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => jumpToSeconds(currentTimeSec + skipStepSec)}
+                  title={`Forward ${skipStepSec}s (L / →)`}
+                  className="inline-flex h-8 items-center gap-1 rounded-lg border border-[#1E293B] bg-[#111622] px-2.5 font-mono-data text-xs text-[#CBD5E1] hover:border-[#38BDF8] hover:text-white whitespace-nowrap shrink-0"
+                >
+                  <RotateCw size={13} />
+                  +{skipStepSec}s
+                </button>
+
+                {nextEpisode && (
+                  <button
+                    type="button"
+                    onClick={() => onSelectVideo(nextEpisode)}
+                    title={`Next: ${getCleanMediaTitle(nextEpisode)}`}
+                    className="inline-flex h-8 items-center gap-1 rounded-lg border border-[#1E293B] bg-[#111622] px-2.5 text-xs font-medium text-[#CBD5E1] hover:border-[#38BDF8] hover:text-white whitespace-nowrap shrink-0"
+                  >
+                    <span className="hidden sm:inline">Next</span>
+                    <SkipForward size={13} />
+                  </button>
+                )}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="font-mono-data text-xs text-[#94A3B8] tabular-nums">
+                  {formatDuration(currentTimeSec)}
+                  {totalKnownDuration > 0 ? ` / ${formatDuration(totalKnownDuration)}` : ''}
+                </span>
+                <label className="flex items-center gap-1.5 text-[11px] text-[#94A3B8]">
+                  <span>Skip Step:</span>
+                  <select
+                    aria-label="Skip Step Interval"
+                    value={skipStepSec}
+                    onChange={(e) => {
+                      const val = Number(e.target.value) as 10 | 15 | 30 | 60;
+                      setSkipStepSec(val);
+                      try {
+                        localStorage.setItem('omnigrid_skip_step_sec', String(val));
+                      } catch {
+                        // Ignore storage errors
+                      }
+                    }}
+                    className="h-7 rounded-md border border-[#1E293B] bg-[#111622] px-1.5 font-mono-data text-xs text-[#F1F5F9]"
+                  >
+                    <option value={10}>10s</option>
+                    <option value={15}>15s</option>
+                    <option value={30}>30s</option>
+                    <option value={60}>60s</option>
+                  </select>
+                </label>
+              </div>
+            </div>
+
+            {totalKnownDuration > 0 && (thumbCues.length > 0 || chapters.length > 0) && (
               <div
                 className="relative flex items-center gap-3"
                 onMouseLeave={() => setHoverScrubSec(null)}
               >
-                <span className="font-mono-data text-[11px] text-[#94A3B8]">Storyboard Scrub</span>
+                <span className="font-mono-data text-[11px] text-[#94A3B8]">
+                  {thumbCues.length > 0 ? 'Timeline & Storyboard' : 'Chapter Timeline'}
+                </span>
                 <div
-                  className="relative h-2 flex-1 cursor-pointer rounded-full bg-[#1E293B]"
+                  className="relative h-2.5 flex-1 cursor-pointer rounded-full bg-[#1E293B]"
                   onMouseMove={(e) => {
                     const rect = e.currentTarget.getBoundingClientRect();
                     const pct = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
@@ -2706,25 +3357,44 @@ export const VideoTheaterModal: React.FC<VideoTheaterModalProps> = ({
                     className="h-full rounded-full bg-[#38BDF8]"
                     style={{ width: `${Math.min(100, (currentTimeSec / totalKnownDuration) * 100)}%` }}
                   />
+                  {/* Chapter Marker Notches */}
+                  {chapters.map((ch, idx) => {
+                    const leftPct = Math.max(0, Math.min(99.5, (ch.startSec / totalKnownDuration) * 100));
+                    return (
+                      <div
+                        key={`tick_${idx}_${ch.startSec}`}
+                        title={`${ch.title} (${formatDuration(ch.startSec)})`}
+                        className="pointer-events-none absolute top-0 bottom-0 w-0.5 bg-amber-300/80"
+                        style={{ left: `${leftPct}%` }}
+                      />
+                    );
+                  })}
                   {hoverScrubSec !== null && (() => {
                     const cue =
-                      thumbCues.find((c) => hoverScrubSec >= c.startSec && hoverScrubSec <= c.endSec) ||
-                      thumbCues[thumbCues.length - 1];
-                    if (!cue) return null;
+                      thumbCues.length > 0
+                        ? thumbCues.find((c) => hoverScrubSec >= c.startSec && hoverScrubSec <= c.endSec) ||
+                          thumbCues[thumbCues.length - 1]
+                        : null;
+                    const hoveredChapter = chapters.find(
+                      (c) => hoverScrubSec >= c.startSec && hoverScrubSec <= c.endSec
+                    );
                     return (
                       <div
                         className="pointer-events-none absolute bottom-5 z-30 -translate-x-1/2 overflow-hidden rounded-lg border border-white/25 bg-black shadow-2xl"
                         style={{ left: `${hoverScrubX}px` }}
                       >
-                        <div
-                          style={{
-                            width: `${cue.w}px`,
-                            height: `${cue.h}px`,
-                            backgroundImage: `url(${thumbSpriteUrl})`,
-                            backgroundPosition: `-${cue.x}px -${cue.y}px`,
-                          }}
-                        />
-                        <div className="bg-black/90 px-2 py-0.5 text-center font-mono-data text-[10px] text-white">
+                        {cue && thumbSpriteUrl && (
+                          <div
+                            style={{
+                              width: `${cue.w}px`,
+                              height: `${cue.h}px`,
+                              backgroundImage: `url(${thumbSpriteUrl})`,
+                              backgroundPosition: `-${cue.x}px -${cue.y}px`,
+                            }}
+                          />
+                        )}
+                        <div className="bg-black/90 px-2.5 py-1 text-center font-mono-data text-[10px] text-white whitespace-nowrap">
+                          {hoveredChapter ? `${hoveredChapter.title} · ` : ''}
                           {formatDuration(hoverScrubSec)}
                         </div>
                       </div>
@@ -2875,11 +3545,12 @@ export const VideoTheaterModal: React.FC<VideoTheaterModalProps> = ({
             <div className="grid grid-cols-2 gap-2 text-xs">
               {[
                 ['Space / K', 'Play or Pause'],
-                ['J / ←', 'Rewind 10s'],
-                ['L / →', 'Forward 10s'],
+                ['J / ←', `Rewind ${skipStepSec}s`],
+                ['L / →', `Forward ${skipStepSec}s`],
                 ['[ / ]', 'Speed -0.25x / +0.25x'],
                 ['S', 'Skip Intro / Recap'],
                 ['C', 'Toggle Subtitles'],
+                ['I', 'Playback Data HUD'],
                 ['M', 'Mute / Unmute'],
                 ['F', 'Toggle Fullscreen'],
                 ['?', 'Shortcuts Help'],

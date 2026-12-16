@@ -24,6 +24,7 @@ import {
   Plus,
   RefreshCw,
   Repeat,
+  Search,
   Settings,
   Shuffle,
   Smartphone,
@@ -121,6 +122,8 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
   const [activeTab, setActiveTab] = useState<ShortsSectionTab>('shorts');
   const [shortsLayout, setShortsLayout] = useState<'feed' | 'grid'>('feed');
   const [aspectFilter, setAspectFilter] = useState<'all' | 'portrait' | 'landscape'>('all');
+  const [shortsSearch, setShortsSearch] = useState('');
+  const [platformFilter, setPlatformFilter] = useState<'all' | 'youtube' | 'tiktok' | 'instagram' | 'local'>('all');
   const [creatorFilterKey, setCreatorFilterKey] = useState<string | null>(null);
 
   const [specsMap, setSpecsMap] = useState<Record<string, MediaGallerySpecs>>({});
@@ -272,13 +275,31 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
     [mergedCreators, selectedCreatorKey]
   );
 
-  // Filter Shorts videos by aspect ratio & optional creator filter
+  // Filter Shorts videos by search, platform, aspect ratio & optional creator filter
   const filteredShorts = useMemo(() => {
     let base = shortsVideos;
     if (creatorFilterKey) {
       base = base.filter((i) => {
         const info = extractShortsCreatorInfo(i);
         return normCreatorKey(info.handle || info.name) === creatorFilterKey;
+      });
+    }
+    if (platformFilter !== 'all') {
+      base = base.filter((i) => {
+        const info = extractShortsCreatorInfo(i);
+        return info.platform === platformFilter;
+      });
+    }
+    const q = shortsSearch.trim().toLowerCase();
+    if (q) {
+      base = base.filter((i) => {
+        const info = extractShortsCreatorInfo(i);
+        return (
+          getCleanMediaTitle(i).toLowerCase().includes(q) ||
+          info.name.toLowerCase().includes(q) ||
+          info.handle.toLowerCase().includes(q) ||
+          i.filename.toLowerCase().includes(q)
+        );
       });
     }
     if (aspectFilter === 'portrait') {
@@ -305,11 +326,19 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
       return shuffled;
     }
     return base;
-  }, [shortsVideos, creatorFilterKey, aspectFilter, specsMap, shuffleSeed]);
+  }, [shortsVideos, creatorFilterKey, platformFilter, shortsSearch, aspectFilter, specsMap, shuffleSeed]);
 
-  // Filter Gallery Photos by aspect ratio
+  // Filter Gallery Photos by search & aspect ratio
   const filteredPhotos = useMemo(() => {
     let base = galleryPhotos;
+    const q = shortsSearch.trim().toLowerCase();
+    if (q) {
+      base = base.filter(
+        (i) =>
+          getCleanMediaTitle(i).toLowerCase().includes(q) ||
+          i.filename.toLowerCase().includes(q)
+      );
+    }
     if (aspectFilter === 'portrait') {
       base = base.filter((i) => {
         const sp = specsMap[i.id];
@@ -322,7 +351,7 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
       });
     }
     return base;
-  }, [galleryPhotos, aspectFilter, specsMap]);
+  }, [galleryPhotos, shortsSearch, aspectFilter, specsMap]);
 
   useEffect(() => {
     if (activeIndex >= filteredShorts.length && filteredShorts.length > 0) {
@@ -638,20 +667,67 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
                   {shuffleSeed > 0 ? 'Shuffled' : 'Shuffle'}
                 </button>
               )}
+              <select
+                aria-label="Platform Filter"
+                value={platformFilter}
+                onChange={(e) =>
+                  setPlatformFilter(
+                    e.target.value as 'all' | 'youtube' | 'tiktok' | 'instagram' | 'local'
+                  )
+                }
+                className="h-9 rounded-lg border border-[#1E293B] bg-[#111622] px-2.5 text-xs font-medium text-[#F1F5F9]"
+              >
+                <option value="all">All Platforms</option>
+                <option value="youtube">YouTube Shorts</option>
+                <option value="tiktok">TikTok</option>
+                <option value="instagram">Reels</option>
+                <option value="local">Local Clips</option>
+              </select>
             </>
           )}
 
-          {activeTab !== 'channels' && (
-            <select
-              aria-label="Aspect Ratio Filter"
-              value={aspectFilter}
-              onChange={(e) => setAspectFilter(e.target.value as 'all' | 'portrait' | 'landscape')}
-              className="h-9 rounded-lg border border-[#1E293B] bg-[#111622] px-2.5 text-xs font-medium text-[#F1F5F9]"
+          {activeTab === 'photos' && filteredPhotos.length > 0 && (
+            <button
+              type="button"
+              onClick={() => {
+                setLightboxImage(filteredPhotos[0]);
+                setLightboxZoom(1);
+                setSlideshowActive(true);
+              }}
+              className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-[#EC4899] px-3 text-xs font-semibold text-white hover:bg-[#DB2777] whitespace-nowrap shrink-0"
             >
-              <option value="all">All Aspects</option>
-              <option value="portrait">Portrait (9:16)</option>
-              <option value="landscape">Landscape (16:9)</option>
-            </select>
+              <Play size={12} fill="currentColor" />
+              Start Slideshow
+            </button>
+          )}
+
+          {activeTab !== 'channels' && (
+            <>
+              <div className="relative">
+                <Search
+                  size={13}
+                  className="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 text-[#94A3B8]"
+                />
+                <input
+                  type="search"
+                  value={shortsSearch}
+                  onChange={(e) => setShortsSearch(e.target.value)}
+                  placeholder={activeTab === 'photos' ? 'Search photos...' : 'Search clips or creator...'}
+                  aria-label={activeTab === 'photos' ? 'Search gallery photos' : 'Search shorts'}
+                  className="h-9 w-44 rounded-lg border border-[#1E293B] bg-[#111622] pr-2.5 pl-8 text-xs text-[#F1F5F9] placeholder:text-[#94A3B8]/60"
+                />
+              </div>
+              <select
+                aria-label="Aspect Ratio Filter"
+                value={aspectFilter}
+                onChange={(e) => setAspectFilter(e.target.value as 'all' | 'portrait' | 'landscape')}
+                className="h-9 rounded-lg border border-[#1E293B] bg-[#111622] px-2.5 text-xs font-medium text-[#F1F5F9]"
+              >
+                <option value="all">All Aspects</option>
+                <option value="portrait">Portrait (9:16)</option>
+                <option value="landscape">Landscape (16:9)</option>
+              </select>
+            </>
           )}
 
           {onRefresh && (

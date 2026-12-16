@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { Film, Loader2, Play, Tv, User, Users, X } from 'lucide-react';
+import { Film, Loader2, Play, Search, Shuffle, Tv, User, Users, X } from 'lucide-react';
 import { ActorProfileSummary, MediaItem } from '../types/omnigrid';
 import { fetchActorProfile } from '../services/bridge-mega';
 import { getCleanMediaTitle, isTvEpisode, parseTvEpisodeInfo } from '../utils/format';
@@ -25,9 +25,14 @@ export const ActorPageModal: React.FC<ActorPageModalProps> = ({
   const [serverProfile, setServerProfile] = useState<ActorProfileSummary | null>(null);
   const [loading, setLoading] = useState(false);
   const [portraitFailed, setPortraitFailed] = useState(false);
+  const [filmQuery, setFilmQuery] = useState('');
+  const [kindFilter, setKindFilter] = useState<'all' | 'movies' | 'tv'>('all');
+  const [sortMode, setSortMode] = useState<'newest' | 'oldest' | 'title'>('newest');
 
   useEffect(() => {
     setPortraitFailed(false);
+    setFilmQuery('');
+    setKindFilter('all');
     if (!actorName) {
       setServerProfile(null);
       return;
@@ -170,6 +175,45 @@ export const ActorPageModal: React.FC<ActorPageModalProps> = ({
     };
   }, [localProfile, serverProfile]);
 
+  const playableActorItems = useMemo(() => {
+    if (!profile) return [];
+    const results: MediaItem[] = [];
+    for (const mov of profile.movies) {
+      const it = itemMap.get(mov.id);
+      if (it) results.push(it);
+    }
+    for (const sg of profile.seriesGroups) {
+      const ep = sg.episodeIds.map((id) => itemMap.get(id)).find((x): x is MediaItem => Boolean(x));
+      if (ep) results.push(ep);
+    }
+    return results;
+  }, [profile, itemMap]);
+
+  const filteredMovies = useMemo(() => {
+    if (!profile || kindFilter === 'tv') return [];
+    const q = filmQuery.trim().toLowerCase();
+    const list = profile.movies.filter((m) => !q || m.title.toLowerCase().includes(q));
+    return [...list].sort((a, b) => {
+      if (sortMode === 'title') return a.title.localeCompare(b.title);
+      const ya = Number(a.year) || 0;
+      const yb = Number(b.year) || 0;
+      return sortMode === 'oldest' ? ya - yb : yb - ya;
+    });
+  }, [profile, kindFilter, filmQuery, sortMode]);
+
+  const filteredSeries = useMemo(() => {
+    if (!profile || kindFilter === 'movies') return [];
+    const q = filmQuery.trim().toLowerCase();
+    const list = profile.seriesGroups.filter((s) => !q || s.seriesName.toLowerCase().includes(q));
+    return [...list].sort((a, b) => {
+      if (sortMode === 'title') return a.seriesName.localeCompare(b.seriesName);
+      const ya = Number(a.year) || 0;
+      const yb = Number(b.year) || 0;
+      if (ya !== yb) return sortMode === 'oldest' ? ya - yb : yb - ya;
+      return b.episodeCount - a.episodeCount;
+    });
+  }, [profile, kindFilter, filmQuery, sortMode]);
+
   if (!actorName) return null;
 
   return (
@@ -231,14 +275,31 @@ export const ActorPageModal: React.FC<ActorPageModalProps> = ({
               </div>
             </div>
 
-            <button
-              type="button"
-              onClick={onClose}
-              aria-label="Close Cast & Crew Page"
-              className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-[#1E293B] bg-[#111622] text-[#94A3B8] hover:text-white"
-            >
-              <X size={16} />
-            </button>
+            <div className="flex items-center gap-2">
+              {playableActorItems.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const pick =
+                      playableActorItems[Math.floor(Math.random() * playableActorItems.length)];
+                    onPlayVideo(pick);
+                    onClose();
+                  }}
+                  className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-[#2563EB] px-3.5 text-xs font-semibold text-white hover:bg-[#1D4ED8] whitespace-nowrap shrink-0"
+                >
+                  <Shuffle size={14} />
+                  Play Random
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={onClose}
+                aria-label="Close Cast & Crew Page"
+                className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-[#1E293B] bg-[#111622] text-[#94A3B8] hover:text-white"
+              >
+                <X size={16} />
+              </button>
+            </div>
           </div>
         </div>
 
@@ -259,15 +320,66 @@ export const ActorPageModal: React.FC<ActorPageModalProps> = ({
                 </div>
               </section>
 
+              {(profile.movies.length > 0 || profile.seriesGroups.length > 0) && (
+                <div className="flex flex-wrap items-center justify-between gap-2.5">
+                  <div className="flex items-center gap-1 rounded-lg border border-[#1E293B] bg-[#111622] p-1 text-xs">
+                    {([
+                      ['all', `All (${profile.movies.length + profile.seriesGroups.length})`],
+                      ['movies', `Movies (${profile.movies.length})`],
+                      ['tv', `TV (${profile.seriesGroups.length})`],
+                    ] as const).map(([key, label]) => (
+                      <button
+                        key={key}
+                        type="button"
+                        onClick={() => setKindFilter(key)}
+                        className={`rounded-md px-2.5 py-1 font-semibold transition-colors whitespace-nowrap ${
+                          kindFilter === key
+                            ? 'bg-[#2563EB] text-white'
+                            : 'text-[#94A3B8] hover:text-white'
+                        }`}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <div className="relative">
+                      <Search
+                        size={13}
+                        className="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 text-[#64748B]"
+                      />
+                      <input
+                        type="text"
+                        value={filmQuery}
+                        onChange={(e) => setFilmQuery(e.target.value)}
+                        placeholder="Filter filmography..."
+                        aria-label="Filter actor filmography"
+                        className="h-8 w-44 rounded-lg border border-[#1E293B] bg-[#111622] pl-8 pr-2.5 text-xs text-white placeholder:text-[#64748B]"
+                      />
+                    </div>
+                    <select
+                      value={sortMode}
+                      onChange={(e) => setSortMode(e.target.value as typeof sortMode)}
+                      aria-label="Sort actor filmography"
+                      className="h-8 rounded-lg border border-[#1E293B] bg-[#111622] px-2.5 text-xs text-white"
+                    >
+                      <option value="newest">Newest First</option>
+                      <option value="oldest">Oldest First</option>
+                      <option value="title">Title A–Z</option>
+                    </select>
+                  </div>
+                </div>
+              )}
+
               {/* Movies */}
-              {profile.movies.length > 0 && (
+              {filteredMovies.length > 0 && (
                 <section className="space-y-3">
                   <h3 className="flex items-center gap-2 font-display text-sm font-semibold text-[#F1F5F9]">
                     <Film size={15} className="text-[#38BDF8]" />
-                    Movies in Your Library ({profile.movies.length})
+                    Movies in Your Library ({filteredMovies.length})
                   </h3>
                   <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5">
-                    {profile.movies.map((mov) => {
+                    {filteredMovies.map((mov) => {
                       const item = itemMap.get(mov.id);
                       return (
                         <div
@@ -320,14 +432,14 @@ export const ActorPageModal: React.FC<ActorPageModalProps> = ({
               )}
 
               {/* TV Series */}
-              {profile.seriesGroups.length > 0 && (
+              {filteredSeries.length > 0 && (
                 <section className="space-y-3">
                   <h3 className="flex items-center gap-2 font-display text-sm font-semibold text-[#F1F5F9]">
                     <Tv size={15} className="text-[#38BDF8]" />
-                    TV Series ({profile.seriesGroups.length})
+                    TV Series ({filteredSeries.length})
                   </h3>
                   <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
-                    {profile.seriesGroups.map((sg) => {
+                    {filteredSeries.map((sg) => {
                       const firstEpisode = sg.episodeIds
                         .map((id) => itemMap.get(id))
                         .find((x): x is MediaItem => Boolean(x));

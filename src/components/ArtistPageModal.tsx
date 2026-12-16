@@ -6,6 +6,8 @@ import {
   Music,
   Play,
   Radio,
+  Search,
+  Shuffle,
   Sparkles,
   UserCheck,
   Users,
@@ -47,8 +49,11 @@ export const ArtistPageModal: React.FC<ArtistPageModalProps> = ({
 }) => {
   const [serverProfile, setServerProfile] = useState<ArtistProfileSummary | null>(null);
   const [loading, setLoading] = useState(false);
+  const [discographyQuery, setDiscographyQuery] = useState('');
+  const [albumSort, setAlbumSort] = useState<'newest' | 'oldest' | 'title' | 'tracks'>('newest');
 
   useEffect(() => {
+    setDiscographyQuery('');
     if (!artistName) {
       setServerProfile(null);
       return;
@@ -233,7 +238,46 @@ export const ArtistPageModal: React.FC<ArtistPageModalProps> = ({
     [profile, itemMap]
   );
 
+  const allArtistTracks = useMemo(() => {
+    if (!artistName) return [];
+    const lower = artistName.trim().toLowerCase();
+    return allItems.filter((item) => {
+      if (item.kind !== 'music' && item.kind !== 'audiobook') return false;
+      const entryArtist = (item.artist || '').trim();
+      const entryAlbumArtist = (item.albumArtist || '').trim();
+      return (
+        entryArtist.toLowerCase() === lower ||
+        entryAlbumArtist.toLowerCase() === lower ||
+        splitArtistCollabTokens(entryArtist).some((p) => p === lower) ||
+        splitArtistCollabTokens(entryAlbumArtist).some((p) => p === lower)
+      );
+    });
+  }, [artistName, allItems]);
+
+  const filteredAlbums = useMemo(() => {
+    if (!profile) return [];
+    const q = discographyQuery.trim().toLowerCase();
+    const list = profile.albums.filter((a) => !q || a.album.toLowerCase().includes(q));
+    return [...list].sort((a, b) => {
+      if (albumSort === 'title') return a.album.localeCompare(b.album);
+      if (albumSort === 'tracks') return b.trackIds.length - a.trackIds.length;
+      const ya = Number(a.year) || 0;
+      const yb = Number(b.year) || 0;
+      return albumSort === 'oldest' ? ya - yb : yb - ya;
+    });
+  }, [profile, discographyQuery, albumSort]);
+
   if (!artistName) return null;
+
+  const handleShuffleDiscography = () => {
+    const source = allArtistTracks.length > 0 ? [...allArtistTracks] : [...topTracks];
+    if (source.length === 0) return;
+    for (let i = source.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [source[i], source[j]] = [source[j], source[i]];
+    }
+    onPlayTrack(source[0], source);
+  };
 
   const handleStartArtistRadio = () => {
     if (!profile) return;
@@ -307,7 +351,7 @@ export const ArtistPageModal: React.FC<ArtistPageModalProps> = ({
               </div>
             </div>
 
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               {topTracks.length > 0 && (
                 <>
                   <button
@@ -316,6 +360,13 @@ export const ArtistPageModal: React.FC<ArtistPageModalProps> = ({
                     className="inline-flex items-center gap-1.5 rounded-lg bg-[#06B6D4] px-4 py-2 text-xs font-semibold text-[#04141A] hover:bg-[#22D3EE]"
                   >
                     <Play size={14} fill="currentColor" /> Play Artist
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleShuffleDiscography}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-[#06B6D4]/40 bg-[#06B6D4]/15 px-3.5 py-2 text-xs font-semibold text-[#67E8F9] hover:bg-[#06B6D4]/25"
+                  >
+                    <Shuffle size={14} /> Shuffle All
                   </button>
                   <button
                     type="button"
@@ -399,11 +450,41 @@ export const ArtistPageModal: React.FC<ArtistPageModalProps> = ({
               {/* Discography */}
               {profile.albums.length > 0 && (
                 <div>
-                  <h3 className="mb-3 flex items-center gap-2 font-display text-sm font-semibold text-[#F1F5F9]">
-                    <Disc3 size={15} className="text-[#06B6D4]" /> Albums & Releases ({profile.albums.length})
-                  </h3>
+                  <div className="mb-3 flex flex-wrap items-center justify-between gap-2.5">
+                    <h3 className="flex items-center gap-2 font-display text-sm font-semibold text-[#F1F5F9]">
+                      <Disc3 size={15} className="text-[#06B6D4]" /> Albums &amp; Releases (
+                      {filteredAlbums.length})
+                    </h3>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <div className="relative">
+                        <Search
+                          size={12}
+                          className="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 text-[#64748B]"
+                        />
+                        <input
+                          type="text"
+                          value={discographyQuery}
+                          onChange={(e) => setDiscographyQuery(e.target.value)}
+                          placeholder="Filter releases..."
+                          aria-label="Filter artist discography"
+                          className="h-7 w-40 rounded-lg border border-[#1E293B] bg-[#111622] pl-7 pr-2 text-xs text-white placeholder:text-[#64748B]"
+                        />
+                      </div>
+                      <select
+                        value={albumSort}
+                        onChange={(e) => setAlbumSort(e.target.value as typeof albumSort)}
+                        aria-label="Sort artist discography"
+                        className="h-7 rounded-lg border border-[#1E293B] bg-[#111622] px-2 text-xs text-white"
+                      >
+                        <option value="newest">Newest Year</option>
+                        <option value="oldest">Oldest Year</option>
+                        <option value="title">Title A–Z</option>
+                        <option value="tracks">Most Tracks</option>
+                      </select>
+                    </div>
+                  </div>
                   <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4">
-                    {profile.albums.map((alb) => {
+                    {filteredAlbums.map((alb) => {
                       const firstTrack = itemMap.get(alb.trackIds[0]);
                       return (
                         <button

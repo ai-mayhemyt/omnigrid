@@ -204,6 +204,9 @@ export const RadioView: React.FC<RadioViewProps> = ({
   // Mega Radio State (ICY live, Presets 1-12, Directory, Schedules, History)
   const [liveIcy, setLiveIcy] = useState<RadioIcyNowPlaying | null>(null);
   const [historyList, setHistoryList] = useState<RadioHistoryEntry[]>([]);
+  const [historySearch, setHistorySearch] = useState('');
+  const [copiedHistory, setCopiedHistory] = useState(false);
+  const m3uImportRef = React.useRef<HTMLInputElement | null>(null);
   const [presets, setPresets] = useState<RadioPresetSlot[]>([]);
   const [schedules, setSchedules] = useState<RadioShowSchedule[]>([]);
   const [dirQuery, setDirQuery] = useState('');
@@ -235,6 +238,95 @@ export const RadioView: React.FC<RadioViewProps> = ({
       }
     });
   }, [activeStation?.id, activeStation?.url]);
+
+  const filteredHistory = useMemo(() => {
+    const q = historySearch.trim().toLowerCase();
+    if (!q) return historyList;
+    return historyList.filter(
+      (h) =>
+        h.streamTitle.toLowerCase().includes(q) ||
+        h.stationName.toLowerCase().includes(q) ||
+        (h.artist || '').toLowerCase().includes(q)
+    );
+  }, [historyList, historySearch]);
+
+  const handleExportStationsM3u = () => {
+    if (stations.length === 0) return;
+    const lines = ['#EXTM3U'];
+    for (const s of stations) {
+      const attrs = [
+        s.favicon ? `tvg-logo="${s.favicon.replace(/"/g, '')}"` : '',
+        s.tags ? `group-title="${s.tags.replace(/"/g, '')}"` : '',
+      ]
+        .filter(Boolean)
+        .join(' ');
+      lines.push(`#EXTINF:-1${attrs ? ` ${attrs}` : ''},${s.name}`);
+      lines.push(s.url);
+    }
+    const blob = new Blob([`${lines.join('\n')}\n`], { type: 'audio/x-mpegurl;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'omnigrid-radio-stations.m3u';
+    a.click();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    setRecNotice(`Exported ${stations.length} radio station${stations.length === 1 ? '' : 's'} to M3U.`);
+  };
+
+  const handleImportStationsM3u = async (file: File) => {
+    try {
+      const text = await file.text();
+      const lines = text.split(/\r?\n/).map((l) => l.trim());
+      const existing = new Set(stations.map((s) => s.url.trim().toLowerCase()));
+      let pendingTitle = '';
+      let pendingTags = '';
+      let pendingLogo = '';
+      let added = 0;
+
+      for (const line of lines) {
+        if (!line) continue;
+        if (line.startsWith('#EXTINF:')) {
+          const commaIdx = line.indexOf(',');
+          const headerPart = commaIdx >= 0 ? line.slice(0, commaIdx) : line;
+          pendingTitle = commaIdx >= 0 ? line.slice(commaIdx + 1).trim() : '';
+          const grpMatch = headerPart.match(/group-title="([^"]*)"/i);
+          const logoMatch = headerPart.match(/tvg-logo="([^"]*)"/i);
+          pendingTags = grpMatch?.[1]?.trim() || '';
+          pendingLogo = logoMatch?.[1]?.trim() || '';
+          continue;
+        }
+        if (line.startsWith('#')) continue;
+        if (/^https?:\/\//i.test(line)) {
+          if (!existing.has(line.toLowerCase())) {
+            existing.add(line.toLowerCase());
+            let fallbackName = 'Imported Station';
+            try {
+              fallbackName = new URL(line).hostname.replace(/^www\./, '');
+            } catch {
+              // ignore
+            }
+            onAddCustomStation({
+              name: pendingTitle || fallbackName,
+              url: line,
+              tags: pendingTags || 'Imported M3U',
+              favicon: pendingLogo || undefined,
+            });
+            added += 1;
+          }
+          pendingTitle = '';
+          pendingTags = '';
+          pendingLogo = '';
+        }
+      }
+      setRecNotice(
+        added > 0
+          ? `Imported ${added} new radio station${added === 1 ? '' : 's'} from ${file.name}.`
+          : `No new stations found in ${file.name}.`
+      );
+    } catch {
+      setRecNotice('Unable to read M3U playlist file.');
+    }
+  };
 
   const activeRecording = activeStation
     ? recordings.find((r) => r.stationId === activeStation.id && r.status === 'recording')
@@ -917,13 +1009,51 @@ export const RadioView: React.FC<RadioViewProps> = ({
           </div>
         </section>
       ) : radioTab === 'history' ? (
-        <section className="space-y-2 rounded-2xl border border-[#1E293B] bg-[#111622] p-5">
+        <section className="space-y-3 rounded-2xl border border-[#1E293B] bg-[#111622] p-5">
+          {historyList.length > 0 && (
+            <div className="flex flex-wrap items-center justify-between gap-2 pb-1">
+              <div className="relative min-w-[200px] flex-1 max-w-md">
+                <Search
+                  size={13}
+                  className="pointer-events-none absolute top-1/2 left-3 -translate-y-1/2 text-[#64748B]"
+                />
+                <input
+                  type="search"
+                  value={historySearch}
+                  onChange={(e) => setHistorySearch(e.target.value)}
+                  placeholder="Search heard tracks, artists, or stations..."
+                  aria-label="Search heard tracks"
+                  className="h-8 w-full rounded-lg border border-[#1E293B] bg-[#0A0D14] pr-3 pl-8 text-xs text-white placeholder:text-[#64748B]"
+                />
+              </div>
+              <button
+                type="button"
+                disabled={filteredHistory.length === 0}
+                onClick={() => {
+                  const text = filteredHistory
+                    .map((h) => `${h.streamTitle} (${h.stationName} · ${new Date(h.heardAt).toLocaleTimeString()})`)
+                    .join('\n');
+                  navigator.clipboard?.writeText(text).catch(() => {});
+                  setCopiedHistory(true);
+                  window.setTimeout(() => setCopiedHistory(false), 2000);
+                }}
+                className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[#1E293B] bg-[#0A0D14] px-3 text-xs font-medium text-[#CBD5E1] hover:border-[#F59E0B] hover:text-white disabled:opacity-40 whitespace-nowrap shrink-0"
+              >
+                {copiedHistory ? <Check size={12} className="text-emerald-400" /> : <Copy size={12} />}
+                {copiedHistory ? 'Copied Tracklist' : `Copy Tracklist (${filteredHistory.length})`}
+              </button>
+            </div>
+          )}
           {historyList.length === 0 ? (
             <p className="py-8 text-center text-xs text-[#64748B]">
               No ICY tracks logged yet. Tune any station and tap Refresh ICY.
             </p>
+          ) : filteredHistory.length === 0 ? (
+            <p className="py-8 text-center text-xs text-[#64748B]">
+              No logged tracks match "{historySearch}".
+            </p>
           ) : (
-            historyList.map((h) => (
+            filteredHistory.map((h) => (
               <div
                 key={h.id}
                 className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#1E293B] bg-[#0A0D14] px-4 py-2.5 text-xs"
@@ -1012,8 +1142,37 @@ export const RadioView: React.FC<RadioViewProps> = ({
                   <Shuffle size={12} className="text-[#F59E0B]" />
                   Random Tune
                 </button>
+                <button
+                  type="button"
+                  onClick={handleExportStationsM3u}
+                  title="Export all saved stations to an .m3u playlist file"
+                  className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[#1E293B] bg-[#111622] px-3 text-xs font-medium text-[#CBD5E1] hover:border-[#F59E0B] hover:text-white whitespace-nowrap shrink-0"
+                >
+                  <Download size={12} />
+                  Export M3U
+                </button>
               </>
             )}
+            <input
+              ref={m3uImportRef}
+              type="file"
+              accept=".m3u,.m3u8"
+              className="hidden"
+              onChange={(e) => {
+                const f = e.target.files?.[0];
+                if (f) void handleImportStationsM3u(f);
+                e.target.value = '';
+              }}
+            />
+            <button
+              type="button"
+              onClick={() => m3uImportRef.current?.click()}
+              title="Import radio stations from a local .m3u file"
+              className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[#1E293B] bg-[#111622] px-3 text-xs font-medium text-[#CBD5E1] hover:border-[#F59E0B] hover:text-white whitespace-nowrap shrink-0"
+            >
+              <Upload size={12} />
+              Import M3U
+            </button>
             {hiddenCount > 0 && onRestoreHiddenPresets && (
               <button
                 type="button"

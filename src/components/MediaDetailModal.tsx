@@ -4,10 +4,12 @@ import {
   BookOpen,
   BookmarkPlus,
   Check,
+  ChevronDown,
   Copy,
   Cpu,
   Download,
   Edit3,
+  FileText,
   Film,
   FolderPlus,
   HardDriveDownload,
@@ -116,6 +118,8 @@ export const MediaDetailModal: React.FC<MediaDetailModalProps> = ({
   const [showTrailer, setShowTrailer] = useState(false);
   const [copiedStreamUrl, setCopiedStreamUrl] = useState(false);
   const [selectedSeasonFilter, setSelectedSeasonFilter] = useState<number | 'all'>('all');
+  const [showTechSpecs, setShowTechSpecs] = useState(false);
+  const [copiedSpecs, setCopiedSpecs] = useState(false);
 
   useEffect(() => {
     setLogoFailed(false);
@@ -126,6 +130,8 @@ export const MediaDetailModal: React.FC<MediaDetailModalProps> = ({
     setWatchlistAdded(false);
     setShowTrailer(false);
     setSelectedSeasonFilter('all');
+    setShowTechSpecs(false);
+    setCopiedSpecs(false);
 
     if (!item) return;
     setIdentifyQuery(getCleanMediaTitle(item));
@@ -779,33 +785,181 @@ export const MediaDetailModal: React.FC<MediaDetailModalProps> = ({
               )}
             </div>
 
-            {probeInfo?.available && (
-              <p className="font-mono-data text-[11px] text-[#94A3B8]">
-                Media Info ·{' '}
-                {[
-                  probeInfo.videoCodec
-                    ? `Video ${probeInfo.videoCodec.toUpperCase()}${probeInfo.pixelFormat ? ` (${probeInfo.pixelFormat})` : ''}`
-                    : null,
-                  probeInfo.width && probeInfo.height
-                    ? `${probeInfo.width}×${probeInfo.height}`
-                    : null,
-                  probeInfo.audioCodec ? `Audio ${probeInfo.audioCodec.toUpperCase()}` : null,
-                  probeInfo.bitrateKbps ? `${probeInfo.bitrateKbps} kbps` : null,
-                  probeInfo.introChapter
-                    ? 'Intro Chapter Detected'
-                    : probeInfo.chapters && probeInfo.chapters.length > 0
-                    ? `${probeInfo.chapters.length} Chapters`
-                    : null,
-                  probeInfo.remuxOnly
-                    ? 'Recommended: Direct Stream Remux'
-                    : probeInfo.needsTranscode
-                    ? 'Recommended: HLS Transcode 720p'
-                    : 'Direct Play Ready',
-                ]
-                  .filter(Boolean)
-                  .join(' · ')}
-              </p>
-            )}
+            <div className="space-y-2.5 pt-1">
+              <div className="flex flex-wrap items-center gap-3">
+                {probeInfo?.available && (
+                  <p className="font-mono-data text-[11px] text-[#94A3B8] tabular-nums">
+                    Media Info ·{' '}
+                    {[
+                      probeInfo.videoCodec
+                        ? `Video ${probeInfo.videoCodec.toUpperCase()}${probeInfo.pixelFormat ? ` (${probeInfo.pixelFormat})` : ''}`
+                        : null,
+                      probeInfo.width && probeInfo.height
+                        ? `${probeInfo.width}×${probeInfo.height}`
+                        : null,
+                      probeInfo.fps ? `${probeInfo.fps} fps` : null,
+                      probeInfo.audioCodec ? `Audio ${probeInfo.audioCodec.toUpperCase()}` : null,
+                      probeInfo.bitrateKbps ? `${probeInfo.bitrateKbps} kbps` : null,
+                      probeInfo.introChapter
+                        ? 'Intro Chapter Detected'
+                        : probeInfo.chapters && probeInfo.chapters.length > 0
+                        ? `${probeInfo.chapters.length} Chapters`
+                        : null,
+                      probeInfo.remuxOnly
+                        ? 'Recommended: Direct Stream Remux'
+                        : probeInfo.needsTranscode
+                        ? 'Recommended: HLS Transcode 720p'
+                        : 'Direct Play Ready',
+                    ]
+                      .filter(Boolean)
+                      .join(' · ')}
+                  </p>
+                )}
+
+                <button
+                  type="button"
+                  onClick={() => setShowTechSpecs((v) => !v)}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-white/15 bg-black/45 px-3 py-1 text-[11px] font-medium text-[#CBD5E1] transition-colors hover:border-[#38BDF8]/50 hover:text-white whitespace-nowrap shrink-0"
+                >
+                  <FileText size={12} className="text-[#38BDF8]" />
+                  {showTechSpecs ? 'Hide File & Track Specs' : 'Inspect File & Tracks'}
+                  <ChevronDown
+                    size={12}
+                    className={`transition-transform ${showTechSpecs ? 'rotate-180' : ''}`}
+                  />
+                </button>
+              </div>
+
+              {showTechSpecs && (
+                <div className="rounded-xl border border-[#1E293B] bg-[#0B0F18]/90 p-4 text-xs shadow-xl backdrop-blur-md">
+                  <div className="mb-3 flex flex-wrap items-center justify-between gap-2 border-b border-[#1E293B] pb-2.5">
+                    <span className="font-semibold text-[#F1F5F9]">
+                      File &amp; Stream Technical Breakdown
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const lines = [
+                          `Title: ${getCleanMediaTitle(item)}`,
+                          `File: ${item.relativePath || item.filename}`,
+                          `Container: ${probeInfo?.container || item.extension.replace('.', '').toUpperCase()}`,
+                          `Size: ${formatBytes(item.sizeBytes)}`,
+                          runtimeLabel ? `Runtime: ${runtimeLabel}` : '',
+                          probeInfo?.videoCodec
+                            ? `Video: ${probeInfo.videoCodec.toUpperCase()} ${probeInfo.width || '?'}x${probeInfo.height || '?'} ${probeInfo.fps ? `@ ${probeInfo.fps} fps` : ''} ${probeInfo.pixelFormat ? `(${probeInfo.pixelFormat})` : ''}`
+                            : '',
+                          probeInfo?.bitrateKbps ? `Bitrate: ${probeInfo.bitrateKbps} kbps` : '',
+                          probeInfo?.audioTracks?.length
+                            ? `Audio Tracks: ${probeInfo.audioTracks
+                                .map(
+                                  (a) =>
+                                    `#${a.streamIndex} ${a.language.toUpperCase()} ${a.codec.toUpperCase()} ${a.channels}ch${a.title ? ` (${a.title})` : ''}`
+                                )
+                                .join(' | ')}`
+                            : '',
+                          probeInfo?.subtitleTracks?.length
+                            ? `Subtitles: ${probeInfo.subtitleTracks
+                                .map(
+                                  (s) =>
+                                    `#${s.streamIndex} ${s.language.toUpperCase()} ${s.codec.toUpperCase()}${s.title ? ` (${s.title})` : ''}`
+                                )
+                                .join(' | ')}`
+                            : '',
+                        ]
+                          .filter(Boolean)
+                          .join('\n');
+                        navigator.clipboard?.writeText(lines).catch(() => {});
+                        setCopiedSpecs(true);
+                        window.setTimeout(() => setCopiedSpecs(false), 2000);
+                      }}
+                      className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] font-medium transition-colors whitespace-nowrap shrink-0 ${
+                        copiedSpecs
+                          ? 'border-emerald-400/50 bg-emerald-500/20 text-emerald-200'
+                          : 'border-[#1E293B] bg-[#111622] text-[#CBD5E1] hover:border-[#38BDF8] hover:text-white'
+                      }`}
+                    >
+                      {copiedSpecs ? <Check size={12} /> : <Copy size={12} />}
+                      {copiedSpecs ? 'Copied Specs' : 'Copy Technical Specs'}
+                    </button>
+                  </div>
+
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4 font-mono-data text-[11px] tabular-nums">
+                    <div>
+                      <p className="text-[#64748B]">Relative Path</p>
+                      <p className="mt-0.5 break-all text-[#E2E8F0]">
+                        {item.relativePath || item.filename}
+                      </p>
+                    </div>
+                    <div>
+                      <p className="text-[#64748B]">Container &amp; Size</p>
+                      <p className="mt-0.5 text-[#E2E8F0]">
+                        {(probeInfo?.container || item.extension.replace('.', '')).toUpperCase()} ·{' '}
+                        {formatBytes(item.sizeBytes)}
+                      </p>
+                    </div>
+                    <div>
+                      <p className="text-[#64748B]">Video Stream</p>
+                      <p className="mt-0.5 text-[#E2E8F0]">
+                        {probeInfo?.videoCodec
+                          ? `${probeInfo.videoCodec.toUpperCase()} · ${probeInfo.width || '?'}×${probeInfo.height || '?'}${probeInfo.fps ? ` · ${probeInfo.fps} fps` : ''}${probeInfo.pixelFormat ? ` · ${probeInfo.pixelFormat}` : ''}`
+                          : 'Not probed (browser native)'}
+                      </p>
+                    </div>
+                    <div>
+                      <p className="text-[#64748B]">Bitrate &amp; Play Mode</p>
+                      <p className="mt-0.5 text-[#E2E8F0]">
+                        {probeInfo?.bitrateKbps ? `${probeInfo.bitrateKbps} kbps` : 'Variable'} ·{' '}
+                        {probeInfo?.remuxOnly
+                          ? 'Remux Suggested'
+                          : probeInfo?.needsTranscode
+                          ? 'HLS Transcode Suggested'
+                          : 'Direct Play'}
+                      </p>
+                    </div>
+                  </div>
+
+                  {probeInfo?.audioTracks && probeInfo.audioTracks.length > 0 && (
+                    <div className="mt-3 border-t border-[#1E293B] pt-2.5">
+                      <p className="mb-1.5 text-[11px] font-semibold text-[#94A3B8]">
+                        Audio Streams ({probeInfo.audioTracks.length})
+                      </p>
+                      <div className="flex flex-wrap gap-2 font-mono-data text-[11px] text-[#CBD5E1] tabular-nums">
+                        {probeInfo.audioTracks.map((trk) => (
+                          <span
+                            key={`aud_${trk.streamIndex}`}
+                            className="rounded-md border border-[#1E293B] bg-[#111622] px-2 py-1"
+                          >
+                            #{trk.streamIndex} · {trk.language.toUpperCase()} ·{' '}
+                            {trk.codec.toUpperCase()} · {trk.channels}ch
+                            {trk.title ? ` · ${trk.title}` : ''}
+                          </span>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {probeInfo?.subtitleTracks && probeInfo.subtitleTracks.length > 0 && (
+                    <div className="mt-3 border-t border-[#1E293B] pt-2.5">
+                      <p className="mb-1.5 text-[11px] font-semibold text-[#94A3B8]">
+                        Embedded Subtitles ({probeInfo.subtitleTracks.length})
+                      </p>
+                      <div className="flex flex-wrap gap-2 font-mono-data text-[11px] text-[#CBD5E1] tabular-nums">
+                        {probeInfo.subtitleTracks.map((sub) => (
+                          <span
+                            key={`sub_${sub.streamIndex}`}
+                            className="rounded-md border border-[#1E293B] bg-[#111622] px-2 py-1"
+                          >
+                            #{sub.streamIndex} · {sub.language.toUpperCase()} ·{' '}
+                            {sub.codec.toUpperCase()} · {sub.textBased ? 'Text' : 'Bitmap'}
+                            {sub.title ? ` · ${sub.title}` : ''}
+                          </span>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
           </div>
         </div>
       </div>

@@ -14,6 +14,7 @@ import {
   Headphones,
   Home,
   Inbox,
+  Keyboard,
   Layers,
   LayoutGrid,
   Menu,
@@ -434,6 +435,7 @@ export default function App() {
   const [showCalendarModal, setShowCalendarModal] = useState(false);
   const [showRouletteModal, setShowRouletteModal] = useState(false);
   const [showRequestsModal, setShowRequestsModal] = useState(false);
+  const [showGlobalShortcuts, setShowGlobalShortcuts] = useState(false);
   const [localDeviceId] = useState<string>(() => {
     const existing = localStorage.getItem(STORAGE_KEYS.DEVICE_ID);
     if (existing) return existing;
@@ -2081,6 +2083,64 @@ export default function App() {
     startTrack(queue[prevIdx], queue);
   }, [audioSession, startTrack]);
 
+  useEffect(() => {
+    const onGlobalHotkey = (e: KeyboardEvent) => {
+      if (activeVideo) return;
+      const target = e.target as HTMLElement | null;
+      if (
+        target instanceof HTMLInputElement ||
+        target instanceof HTMLTextAreaElement ||
+        target instanceof HTMLSelectElement ||
+        target?.isContentEditable
+      ) {
+        return;
+      }
+      if (e.key === '?' || (e.key === '/' && e.shiftKey)) {
+        e.preventDefault();
+        setShowGlobalShortcuts((v) => !v);
+        return;
+      }
+      if (e.key === 'Escape' && showGlobalShortcuts) {
+        e.preventDefault();
+        setShowGlobalShortcuts(false);
+        return;
+      }
+      if (e.altKey && !e.ctrlKey && !e.metaKey) {
+        const lower = e.key.toLowerCase();
+        if (lower === 'p') {
+          e.preventDefault();
+          toggleAudioPlay();
+        } else if (lower === 'm') {
+          e.preventDefault();
+          setAudioMuted((m) => !m);
+        } else if (e.key === 'ArrowRight') {
+          e.preventDefault();
+          handleNextTrack();
+        } else if (e.key === 'ArrowLeft') {
+          e.preventDefault();
+          handlePrevTrack();
+        } else if (e.key === '1') {
+          e.preventDefault();
+          setActivePillar('home');
+        } else if (e.key === '2') {
+          e.preventDefault();
+          setActivePillar('movies');
+        } else if (e.key === '3') {
+          e.preventDefault();
+          setActivePillar('tv');
+        } else if (e.key === '4') {
+          e.preventDefault();
+          setActivePillar('music');
+        } else if (e.key === '5') {
+          e.preventDefault();
+          setActivePillar('livetv');
+        }
+      }
+    };
+    window.addEventListener('keydown', onGlobalHotkey);
+    return () => window.removeEventListener('keydown', onGlobalHotkey);
+  }, [activeVideo, showGlobalShortcuts, toggleAudioPlay, handleNextTrack, handlePrevTrack]);
+
   const handleSeekAudio = useCallback((timeSec: number) => {
     const el = audioRef.current;
     if (!el) return;
@@ -3340,6 +3400,16 @@ export default function App() {
 
             <button
               type="button"
+              onClick={() => setShowGlobalShortcuts(true)}
+              title="Keyboard Shortcuts (?)"
+              aria-label="Keyboard Shortcuts"
+              className="hidden sm:flex h-9 w-9 items-center justify-center rounded-full border border-[#1E293B] bg-[#111622] text-[#CBD5E1] hover:border-[#38BDF8] hover:text-white shrink-0"
+            >
+              <Keyboard size={15} />
+            </button>
+
+            <button
+              type="button"
               onClick={() => setShowQrBackup(true)}
               title="QR Connect & Backup"
               aria-label="QR Connect & Backup"
@@ -4507,6 +4577,72 @@ export default function App() {
           setActivePillar('grab');
         }}
       />
+
+      {showGlobalShortcuts && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4 backdrop-blur-sm"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Global Keyboard Shortcuts"
+          onClick={() => setShowGlobalShortcuts(false)}
+        >
+          <div
+            className="w-full max-w-lg rounded-2xl border border-[#1E293B] bg-[#0B0F18] p-6 shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="mb-4 flex items-center justify-between border-b border-[#1E293B] pb-3">
+              <div className="flex items-center gap-2.5">
+                <Keyboard size={17} className="text-[#38BDF8]" />
+                <div>
+                  <h2 className="font-display text-base font-bold text-[#F1F5F9]">
+                    Keyboard Shortcuts
+                  </h2>
+                  <p className="text-xs text-[#94A3B8]">
+                    Quick navigation and persistent audio controls across OmniGrid
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowGlobalShortcuts(false)}
+                aria-label="Close Keyboard Shortcuts"
+                className="flex h-8 w-8 items-center justify-center rounded-lg border border-[#1E293B] bg-[#111622] text-[#94A3B8] hover:text-white"
+              >
+                <X size={15} />
+              </button>
+            </div>
+
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 text-xs">
+              {(
+                [
+                  ['Ctrl / Cmd + K', 'Global Search'],
+                  ['?', 'Toggle This Guide'],
+                  ['Alt + P', 'Play / Pause Audio'],
+                  ['Alt + M', 'Mute / Unmute Audio'],
+                  ['Alt + Right', 'Next Track'],
+                  ['Alt + Left', 'Previous Track'],
+                  ['Alt + 1', 'Home Hub'],
+                  ['Alt + 2', 'Movies'],
+                  ['Alt + 3', 'TV Shows'],
+                  ['Alt + 4', 'Music & Radio'],
+                  ['Alt + 5', 'Live TV & DVR'],
+                  ['Space / K (Video)', 'Theater Play / Pause'],
+                ] as const
+              ).map(([combo, desc]) => (
+                <div
+                  key={combo}
+                  className="flex items-center justify-between gap-2 rounded-lg border border-[#1E293B] bg-[#111622] px-3 py-2"
+                >
+                  <span className="text-[#CBD5E1]">{desc}</span>
+                  <kbd className="rounded border border-[#334155] bg-[#07090F] px-2 py-0.5 font-mono-data text-[11px] font-semibold text-[#38BDF8] whitespace-nowrap shrink-0">
+                    {combo}
+                  </kbd>
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>
+      )}
 
       <OfflineIndicator />
     </div>

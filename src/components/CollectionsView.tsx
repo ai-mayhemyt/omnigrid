@@ -98,12 +98,47 @@ function evaluateSmartRules(
       const y = Number(item.year || 0);
       const target = Number(val);
       if (rule.operator === 'gte') return y >= target;
-      if (rule.operator === 'lte') return y <= target;
+      if (rule.operator === 'lte') return y > 0 && y <= target;
       return String(item.year || '') === val;
     }
     return item.title.toLowerCase().includes(val);
   });
 }
+
+const SMART_STARTER_PRESETS: Array<{
+  label: string;
+  name: string;
+  description: string;
+  rules: SmartCollectionRule[];
+}> = [
+  {
+    label: 'Unwatched Under 100m',
+    name: 'Quick Watch (Under 100m)',
+    description: 'Unwatched titles with runtime 100 minutes or less.',
+    rules: [
+      { field: 'unwatched', operator: 'is', value: 'true' },
+      { field: 'maxDurationMin', operator: 'lte', value: '100' },
+    ],
+  },
+  {
+    label: 'Added Last 14 Days',
+    name: 'Fresh Additions (14d)',
+    description: 'Media added or modified within the last two weeks.',
+    rules: [{ field: 'recentDays', operator: 'lte', value: '14' }],
+  },
+  {
+    label: 'Classic Cinema (<2000)',
+    name: 'Classic Vault (Pre-2000)',
+    description: 'Released before the year 2000.',
+    rules: [{ field: 'year', operator: 'lte', value: '1999' }],
+  },
+  {
+    label: 'Recent Decade (2020+)',
+    name: '2020s Releases',
+    description: 'Titles released in 2020 or later.',
+    rules: [{ field: 'year', operator: 'gte', value: '2020' }],
+  },
+];
 
 export const CollectionsView: React.FC<CollectionsViewProps> = ({
   collections,
@@ -140,6 +175,7 @@ export const CollectionsView: React.FC<CollectionsViewProps> = ({
   const [watchYear, setWatchYear] = useState('');
   const [collectionShareUrl, setCollectionShareUrl] = useState<string | null>(null);
   const [copiedColShare, setCopiedColShare] = useState(false);
+  const [cloningCol, setCloningCol] = useState(false);
   const [collectionFilter, setCollectionFilter] = useState('');
   const [savedGenreKey, setSavedGenreKey] = useState<string | null>(null);
 
@@ -349,6 +385,23 @@ export const CollectionsView: React.FC<CollectionsViewProps> = ({
 
           {newKind === 'smart' && (
             <div className="space-y-2.5 border-t border-[#1E293B] pt-3">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="text-[11px] font-medium text-[#94A3B8]">Quick Templates:</span>
+                {SMART_STARTER_PRESETS.map((preset) => (
+                  <button
+                    key={preset.label}
+                    type="button"
+                    onClick={() => {
+                      setNewName(preset.name);
+                      setNewDesc(preset.description);
+                      setSmartRules(preset.rules.map((r) => ({ ...r })));
+                    }}
+                    className="rounded-md border border-[#1E293B] bg-[#07090F] px-2.5 py-1 text-[11px] font-medium text-[#CBD5E1] hover:border-[#F59E0B] hover:text-[#FCD34D]"
+                  >
+                    + {preset.label}
+                  </button>
+                ))}
+              </div>
               <div className="flex items-center justify-between">
                 <span className="text-xs font-semibold text-[#94A3B8]">
                   Multi-Rule Filter (all rules must match)
@@ -369,15 +422,25 @@ export const CollectionsView: React.FC<CollectionsViewProps> = ({
               {smartRules.map((rule, rIdx) => (
                 <div key={rIdx} className="grid gap-2.5 sm:grid-cols-12">
                   <select
-                    value={rule.field}
+                    value={rule.field === 'year' && rule.operator === 'lte' ? 'year_lte' : rule.field}
                     onChange={(e) => {
-                      const f = e.target.value as SmartCollectionRule['field'];
+                      const rawVal = e.target.value;
+                      const f = (rawVal === 'year_lte' ? 'year' : rawVal) as SmartCollectionRule['field'];
                       setSmartRules((prev) =>
                         prev.map((x, idx) =>
                           idx === rIdx
                             ? {
                                 field: f,
-                                operator: f === 'year' ? 'gte' : f === 'maxDurationMin' ? 'lte' : f === 'minDurationMin' ? 'gte' : 'contains',
+                                operator:
+                                  rawVal === 'year_lte'
+                                    ? 'lte'
+                                    : f === 'year'
+                                    ? 'gte'
+                                    : f === 'maxDurationMin'
+                                    ? 'lte'
+                                    : f === 'minDurationMin'
+                                    ? 'gte'
+                                    : 'contains',
                                 value: f === 'unwatched' ? 'true' : x.value,
                               }
                             : x
@@ -389,6 +452,7 @@ export const CollectionsView: React.FC<CollectionsViewProps> = ({
                     <option value="genre">Genre contains</option>
                     <option value="sourceLibrary">Library equals (movies, tv, music, comics, gallery)</option>
                     <option value="year">Release Year (&gt;=)</option>
+                    <option value="year_lte">Release Year (&lt;=)</option>
                     <option value="unwatched">Unwatched status</option>
                     <option value="recentDays">Added in last N days</option>
                     <option value="maxDurationMin">Max Runtime (min)</option>
@@ -650,6 +714,28 @@ export const CollectionsView: React.FC<CollectionsViewProps> = ({
                         </button>
                       </>
                     )}
+                    <button
+                      type="button"
+                      disabled={cloningCol}
+                      onClick={async () => {
+                        setCloningCol(true);
+                        try {
+                          await onSaveCollection({
+                            name: `${activeCollection.name} (Copy)`,
+                            description: activeCollection.description,
+                            kind: activeCollection.kind,
+                            itemIds: activeCollection.kind === 'manual' ? [...(activeCollection.itemIds || [])] : [],
+                            rules: activeCollection.kind === 'smart' ? [...(activeCollection.rules || [])] : [],
+                          });
+                        } finally {
+                          setCloningCol(false);
+                        }
+                      }}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-[#1E293B] bg-[#0A0D14] px-3 py-1.5 text-xs font-medium text-[#CBD5E1] hover:border-[#2563EB] hover:text-white disabled:opacity-50 whitespace-nowrap shrink-0"
+                    >
+                      <Copy size={12} />
+                      {cloningCol ? 'Cloning...' : 'Clone'}
+                    </button>
                     <button
                       type="button"
                       onClick={async () => {

@@ -8,14 +8,17 @@ import {
   Film,
   FolderOpen,
   FolderSearch,
+  HardDrive,
   Headphones,
   Info,
   Layers,
   Music2,
   Play,
   Radio,
+  RotateCcw,
   Server,
   Shuffle,
+  SlidersHorizontal,
   Smartphone,
   Sparkles,
   Tv,
@@ -76,6 +79,24 @@ interface HomeHubProps {
   onOpenLocalFiles: () => void;
 }
 
+const HOME_SECTIONS_STORAGE_KEY = 'omnigrid_home_sections_v1';
+
+const HUB_SECTION_OPTIONS = [
+  { id: 'myMedia', label: 'My Media Tiles' },
+  { id: 'recentlyAdded', label: 'Recently Added' },
+  { id: 'continueWatching', label: 'Continue Watching' },
+  { id: 'suggested', label: 'Suggested For You' },
+  { id: 'movies', label: 'Movies Rail' },
+  { id: 'tv', label: 'TV Shows Rail' },
+  { id: 'livetv', label: 'Live TV Rail' },
+  { id: 'youtube', label: 'YouTube Rail' },
+  { id: 'shorts', label: 'Shorts Feed' },
+  { id: 'music', label: 'Music Rail' },
+  { id: 'comics', label: 'Comics Rail' },
+  { id: 'books', label: 'Books & Audio' },
+  { id: 'radio', label: 'Live Radio' },
+] as const;
+
 export const HomeHub: React.FC<HomeHubProps> = React.memo(({
   connectedServer,
   hasServerMedia,
@@ -103,6 +124,34 @@ export const HomeHub: React.FC<HomeHubProps> = React.memo(({
   onOpenDetail,
   onOpenLocalFiles,
 }) => {
+  const [hiddenSections, setHiddenSections] = useState<Record<string, boolean>>(() => {
+    try {
+      const raw = localStorage.getItem(HOME_SECTIONS_STORAGE_KEY);
+      if (!raw) return {};
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === 'object' ? parsed : {};
+    } catch {
+      return {};
+    }
+  });
+  const [showHubCustomizer, setShowHubCustomizer] = useState(false);
+  const [showStorageSummary, setShowStorageSummary] = useState(false);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(HOME_SECTIONS_STORAGE_KEY, JSON.stringify(hiddenSections));
+    } catch {
+      // ignore storage quota errors
+    }
+  }, [hiddenSections]);
+
+  const isHubSectionVisible = (sectionId: string) => hiddenSections[sectionId] !== true;
+  const toggleHubSection = (sectionId: string) => {
+    setHiddenSections((prev) => ({
+      ...prev,
+      [sectionId]: prev[sectionId] ? false : true,
+    }));
+  };
   const { movies, tvShows, youtubeVideos } = useMemo(
     () => splitCinemaCategories(cinemaItems, youtubeFolderHint),
     [cinemaItems, youtubeFolderHint]
@@ -125,6 +174,23 @@ export const HomeHub: React.FC<HomeHubProps> = React.memo(({
     () => shortsItems.filter((i) => i.mediaType === 'image'),
     [shortsItems]
   );
+
+  const storageBreakdown = useMemo(() => {
+    const sumBytes = (arr: MediaItem[]) =>
+      arr.reduce((acc, item) => acc + (Number(item.sizeBytes) || 0), 0);
+    const categories = [
+      { label: 'Movies', count: movies.length, bytes: sumBytes(movies), color: '#2563EB' },
+      { label: 'TV Episodes', count: tvShows.length, bytes: sumBytes(tvShows), color: '#3B82F6' },
+      { label: 'YouTube', count: youtubeVideos.length, bytes: sumBytes(youtubeVideos), color: '#EF4444' },
+      { label: 'Shorts & Gallery', count: shortsItems.length, bytes: sumBytes(shortsItems), color: '#EC4899' },
+      { label: 'Music', count: musicItems.length, bytes: sumBytes(musicItems), color: '#06B6D4' },
+      { label: 'Comics', count: comics.length, bytes: sumBytes(comics), color: '#A855F7' },
+      { label: 'Books & Audio', count: booksAndAudio.length, bytes: sumBytes(booksAndAudio), color: '#8B5CF6' },
+    ];
+    const totalBytes = categories.reduce((acc, c) => acc + c.bytes, 0);
+    const totalFiles = categories.reduce((acc, c) => acc + c.count, 0);
+    return { categories, totalBytes, totalFiles };
+  }, [movies, tvShows, youtubeVideos, shortsItems, musicItems, comics, booksAndAudio]);
 
   const musicAlbums = useMemo(() => groupMusicByAlbum(musicItems), [musicItems]);
   const recentMusicAlbums = useMemo(
@@ -744,75 +810,184 @@ export const HomeHub: React.FC<HomeHubProps> = React.memo(({
         </div>
       </section>
 
-      {/* Jellyfin-Style "My Media" Libraries Row */}
+      {/* Jellyfin-Style "My Media" Libraries Row + Hub Customizer & Storage Drawer */}
       <section className="space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <h2 className="font-display text-lg font-semibold tracking-tight text-[#F1F5F9] md:text-xl">
             My Media
           </h2>
-          <button
-            type="button"
-            onClick={() => onNavigate('settings')}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-[#1E293B] bg-[#111622] px-3 py-1.5 text-xs font-medium text-[#38BDF8] hover:border-[#2563EB] hover:text-white whitespace-nowrap shrink-0"
-          >
-            <FolderSearch size={13} />
-            Add / Auto-Detect Libraries
-          </button>
-        </div>
-
-        {visibleMyMediaLibraries.length > 0 ? (
-          <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5">
-            {visibleMyMediaLibraries.map((lib) => (
-              <button
-                key={lib.id}
-                type="button"
-                onClick={() => onNavigate(lib.id)}
-                className={`group relative overflow-hidden rounded-xl border border-[#1E293B] bg-gradient-to-br ${lib.gradient} p-4 text-left transition-all hover:-translate-y-0.5 hover:border-[#334155]`}
-              >
-                {lib.previewSrc && (
-                  <>
-                    <img
-                      src={lib.previewSrc}
-                      alt=""
-                      loading="lazy"
-                      referrerPolicy="no-referrer"
-                      className="pointer-events-none absolute inset-0 h-full w-full object-cover opacity-25 transition-opacity duration-300 group-hover:opacity-40"
-                    />
-                    <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-[#0A0D14]/95 via-[#0A0D14]/60 to-[#0A0D14]/35" />
-                  </>
-                )}
-                <div
-                  className="relative z-10 flex h-10 w-10 items-center justify-center rounded-lg bg-black/45 backdrop-blur-sm"
-                  style={{ color: lib.accent }}
-                >
-                  {lib.icon}
-                </div>
-                <div className="relative z-10 mt-4">
-                  <p className="font-display text-sm font-semibold text-[#F1F5F9]">{lib.label}</p>
-                  <p className="font-mono-data mt-0.5 text-xs text-[#CBD5E1]">
-                    {lib.count} {lib.unit}
-                  </p>
-                </div>
-              </button>
-            ))}
-          </div>
-        ) : (
-          <div className="flex flex-col justify-between gap-3 rounded-xl border border-dashed border-[#1E293B] bg-[#111622]/60 p-5 sm:flex-row sm:items-center">
-            <p className="text-xs text-[#94A3B8]">
-              Empty libraries stay hidden by default. Run Auto-Detect Libraries or toggle any library On in Settings.
-            </p>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setShowStorageSummary((v) => !v)}
+              className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                showStorageSummary
+                  ? 'border-[#38BDF8] bg-[#38BDF8]/15 text-white'
+                  : 'border-[#1E293B] bg-[#111622] text-[#CBD5E1] hover:border-[#334155] hover:text-white'
+              }`}
+            >
+              <HardDrive size={13} className="text-[#38BDF8]" />
+              Storage · {formatBytes(storageBreakdown.totalBytes)}
+            </button>
+            <button
+              type="button"
+              onClick={() => setShowHubCustomizer((v) => !v)}
+              className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                showHubCustomizer
+                  ? 'border-[#38BDF8] bg-[#38BDF8]/15 text-white'
+                  : 'border-[#1E293B] bg-[#111622] text-[#CBD5E1] hover:border-[#334155] hover:text-white'
+              }`}
+            >
+              <SlidersHorizontal size={13} />
+              Customize Hub
+            </button>
             <button
               type="button"
               onClick={() => onNavigate('settings')}
-              className="rounded-lg bg-[#2563EB] px-4 py-2 text-xs font-semibold text-white hover:bg-[#1D4ED8] whitespace-nowrap shrink-0"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-[#1E293B] bg-[#111622] px-3 py-1.5 text-xs font-medium text-[#38BDF8] hover:border-[#2563EB] hover:text-white whitespace-nowrap shrink-0"
             >
-              Configure Libraries
+              <FolderSearch size={13} />
+              Add / Auto-Detect Libraries
             </button>
           </div>
+        </div>
+
+        {showStorageSummary && (
+          <div className="rounded-xl border border-[#1E293B] bg-[#0B0F18] p-4">
+            <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+              <p className="text-xs font-semibold text-[#F1F5F9]">
+                Library Storage Breakdown
+              </p>
+              <p className="font-mono-data text-xs text-[#94A3B8] tabular-nums">
+                {storageBreakdown.totalFiles.toLocaleString()} indexed files ·{' '}
+                {formatBytes(storageBreakdown.totalBytes)} total
+              </p>
+            </div>
+            <div className="grid grid-cols-2 gap-3 sm:grid-cols-4 lg:grid-cols-7">
+              {storageBreakdown.categories.map((cat) => {
+                const pct =
+                  storageBreakdown.totalBytes > 0
+                    ? Math.round((cat.bytes / storageBreakdown.totalBytes) * 100)
+                    : 0;
+                return (
+                  <div
+                    key={cat.label}
+                    className="rounded-lg border border-[#1E293B] bg-[#111622] p-2.5"
+                  >
+                    <p className="truncate text-[11px] font-medium text-[#CBD5E1]">{cat.label}</p>
+                    <p className="mt-1 font-mono-data text-xs font-semibold text-white tabular-nums">
+                      {formatBytes(cat.bytes)}
+                    </p>
+                    <p className="font-mono-data text-[10px] text-[#64748B] tabular-nums">
+                      {cat.count} files · {pct}%
+                    </p>
+                    <div className="mt-1.5 h-1 w-full overflow-hidden rounded-full bg-[#07090F]">
+                      <div
+                        className="h-full rounded-full"
+                        style={{ width: `${pct}%`, backgroundColor: cat.color }}
+                      />
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
+        {showHubCustomizer && (
+          <div className="rounded-xl border border-[#1E293B] bg-[#0B0F18] p-4">
+            <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+              <p className="text-xs font-semibold text-[#F1F5F9]">
+                Show or Hide Home Hub Shelves
+              </p>
+              <button
+                type="button"
+                onClick={() => setHiddenSections({})}
+                className="inline-flex items-center gap-1 rounded-lg border border-[#1E293B] bg-[#111622] px-2.5 py-1 text-[11px] font-medium text-[#CBD5E1] hover:text-white"
+              >
+                <RotateCcw size={11} />
+                Reset Default Layout
+              </button>
+            </div>
+            <div className="flex flex-wrap gap-2">
+              {HUB_SECTION_OPTIONS.map((sec) => {
+                const active = isHubSectionVisible(sec.id);
+                return (
+                  <button
+                    key={sec.id}
+                    type="button"
+                    onClick={() => toggleHubSection(sec.id)}
+                    className={`rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
+                      active
+                        ? 'border-[#2563EB]/60 bg-[#2563EB]/20 text-white'
+                        : 'border-[#1E293B] bg-[#111622] text-[#64748B] hover:text-[#CBD5E1]'
+                    }`}
+                  >
+                    {active ? '✓ ' : '+ '}
+                    {sec.label}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
+        {isHubSectionVisible('myMedia') && (
+          visibleMyMediaLibraries.length > 0 ? (
+            <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5">
+              {visibleMyMediaLibraries.map((lib) => (
+                <button
+                  key={lib.id}
+                  type="button"
+                  onClick={() => onNavigate(lib.id)}
+                  className={`group relative overflow-hidden rounded-xl border border-[#1E293B] bg-gradient-to-br ${lib.gradient} p-4 text-left transition-all hover:-translate-y-0.5 hover:border-[#334155]`}
+                >
+                  {lib.previewSrc && (
+                    <>
+                      <img
+                        src={lib.previewSrc}
+                        alt=""
+                        loading="lazy"
+                        referrerPolicy="no-referrer"
+                        className="pointer-events-none absolute inset-0 h-full w-full object-cover opacity-25 transition-opacity duration-300 group-hover:opacity-40"
+                      />
+                      <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-[#0A0D14]/95 via-[#0A0D14]/60 to-[#0A0D14]/35" />
+                    </>
+                  )}
+                  <div
+                    className="relative z-10 flex h-10 w-10 items-center justify-center rounded-lg bg-black/45 backdrop-blur-sm"
+                    style={{ color: lib.accent }}
+                  >
+                    {lib.icon}
+                  </div>
+                  <div className="relative z-10 mt-4">
+                    <p className="font-display text-sm font-semibold text-[#F1F5F9]">{lib.label}</p>
+                    <p className="font-mono-data mt-0.5 text-xs text-[#CBD5E1]">
+                      {lib.count} {lib.unit}
+                    </p>
+                  </div>
+                </button>
+              ))}
+            </div>
+          ) : (
+            <div className="flex flex-col justify-between gap-3 rounded-xl border border-dashed border-[#1E293B] bg-[#111622]/60 p-5 sm:flex-row sm:items-center">
+              <p className="text-xs text-[#94A3B8]">
+                Empty libraries stay hidden by default. Run Auto-Detect Libraries or toggle any library On in Settings.
+              </p>
+              <button
+                type="button"
+                onClick={() => onNavigate('settings')}
+                className="rounded-lg bg-[#2563EB] px-4 py-2 text-xs font-semibold text-white hover:bg-[#1D4ED8] whitespace-nowrap shrink-0"
+              >
+                Configure Libraries
+              </button>
+            </div>
+          )
         )}
       </section>
 
       {/* Recently Added Across All Libraries (Excludes Live TV) */}
+      {isHubSectionVisible('recentlyAdded') && (
       <StreamingRail
         title="Recently Added"
         subtitle="Newest movies, TV shows, YouTube downloads, albums, comics & books (Live TV excluded)"
@@ -936,9 +1111,10 @@ export const HomeHub: React.FC<HomeHubProps> = React.memo(({
               '#2563EB'
             )}
       </StreamingRail>
+      )}
 
       {/* Continue Watching & Listening Swimlane */}
-      {resumableItems.length > 0 && (
+      {isHubSectionVisible('continueWatching') && resumableItems.length > 0 && (
         <StreamingRail title="Continue Watching & Listening">
           {resumableItems.map((prog) => {
             const matchedItem = allPlayableMap.get(prog.itemId);
@@ -989,7 +1165,7 @@ export const HomeHub: React.FC<HomeHubProps> = React.memo(({
       )}
 
       {/* Suggested For You Rail (Upper Jellyfin/Netflix-Style Landscape Showcase with ClearLogos) */}
-      {suggestedEntries.length > 0 && (
+      {isHubSectionVisible('suggested') && suggestedEntries.length > 0 && (
         <StreamingRail
           title="Suggested For You"
           subtitle="Featured picks & wide showcase thumbnails with film logos"
@@ -1066,7 +1242,7 @@ export const HomeHub: React.FC<HomeHubProps> = React.memo(({
       )}
 
       {/* 1. Movies Rail */}
-      {isLibShown('movies') && (
+      {isLibShown('movies') && isHubSectionVisible('movies') && (
       <StreamingRail
         title="Movies"
         actionLabel="All Movies"
@@ -1121,7 +1297,7 @@ export const HomeHub: React.FC<HomeHubProps> = React.memo(({
       )}
 
       {/* 2. TV Shows Rail (Jellyfin-Style Series Cards) */}
-      {isLibShown('tv') && (
+      {isLibShown('tv') && isHubSectionVisible('tv') && (
       <StreamingRail
         title="TV Shows"
         subtitle={`${tvSeriesGroups.length} ${tvSeriesGroups.length === 1 ? 'series' : 'series'} · ${tvShows.length} episodes`}
@@ -1183,7 +1359,7 @@ export const HomeHub: React.FC<HomeHubProps> = React.memo(({
       )}
 
       {/* 3. Live TV & EPG Rail */}
-      {isLibShown('livetv') && (
+      {isLibShown('livetv') && isHubSectionVisible('livetv') && (
       <StreamingRail
         title="Live TV & On Now"
         subtitle="M3U IPTV tuners, XMLTV EPG guide & HLS streaming"
@@ -1250,7 +1426,7 @@ export const HomeHub: React.FC<HomeHubProps> = React.memo(({
       )}
 
       {/* 4. YouTube Channels & Folder Rail */}
-      {isLibShown('youtube') && (
+      {isLibShown('youtube') && isHubSectionVisible('youtube') && (
       <StreamingRail
         title="YouTube Channels & Live"
         subtitle={`Sourced from "${youtubeFolderHint}" folder & enriched with live YouTube profiles`}
@@ -1370,7 +1546,7 @@ export const HomeHub: React.FC<HomeHubProps> = React.memo(({
       )}
 
       {/* 4b. Shorts Video Feed Rail (Separated from Gallery Photos) */}
-      {isLibShown('shorts') && (
+      {isLibShown('shorts') && isHubSectionVisible('shorts') && (
       <StreamingRail
         title="Shorts & TikTok Feed"
         subtitle={`${shortsVideosOnly.length} vertical 9:16 videos${galleryPhotosOnly.length > 0 ? ` · ${galleryPhotosOnly.length} gallery photos in Gallery tab` : ''}`}
@@ -1413,7 +1589,7 @@ export const HomeHub: React.FC<HomeHubProps> = React.memo(({
       )}
 
       {/* 5. Music Rail (Grouped by Album & Release Type) */}
-      {isLibShown('music') && (
+      {isLibShown('music') && isHubSectionVisible('music') && (
       <StreamingRail
         title="Music"
         subtitle={`${musicAlbums.length} releases · ${musicItems.length} tracks`}
@@ -1485,7 +1661,7 @@ export const HomeHub: React.FC<HomeHubProps> = React.memo(({
       )}
 
       {/* 6. Comics Rail */}
-      {isLibShown('comics') && (
+      {isLibShown('comics') && isHubSectionVisible('comics') && (
       <StreamingRail
         title="Comics"
         actionLabel="All Comics"
@@ -1528,7 +1704,7 @@ export const HomeHub: React.FC<HomeHubProps> = React.memo(({
       )}
 
       {/* 7. Books & Audiobooks Rail */}
-      {isLibShown('books') && (
+      {isLibShown('books') && isHubSectionVisible('books') && (
       <StreamingRail
         title="Books & Audiobooks"
         actionLabel="All Books"
@@ -1575,7 +1751,7 @@ export const HomeHub: React.FC<HomeHubProps> = React.memo(({
       )}
 
       {/* 8. Live Radio Rail */}
-      {isLibShown('radio') && (
+      {isLibShown('radio') && isHubSectionVisible('radio') && (
       <StreamingRail
         title="Live Radio"
         subtitle="Dynamic ICY track art & CarPlay MediaSession sync"

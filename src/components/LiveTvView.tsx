@@ -30,6 +30,7 @@ import {
   Repeat,
   Rewind,
   Search,
+  Shuffle,
   Star,
   Trash2,
   Tv,
@@ -465,6 +466,23 @@ export const LiveTvView: React.FC<LiveTvViewProps> = ({
     setPrefs(next);
   };
 
+  const channelEpgSummary = useMemo(() => {
+    const map = new Map<
+      string,
+      { current?: LiveTvProgram; next?: LiveTvProgram; upcoming: LiveTvProgram[] }
+    >();
+    if (programs.length === 0) return map;
+
+    for (const ch of channels) {
+      const list = matchChannelPrograms(ch, programs);
+      const current = list.find((p) => p.startMs <= nowMs && p.stopMs > nowMs);
+      const upcoming = list.filter((p) => p.startMs >= nowMs);
+      const next = upcoming.find((p) => !current || p.startMs >= current.stopMs);
+      map.set(ch.id, { current, next, upcoming: list.slice(0, 6) });
+    }
+    return map;
+  }, [channels, programs, nowMs]);
+
   const filteredChannels = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return channels
@@ -473,19 +491,36 @@ export const LiveTvView: React.FC<LiveTvViewProps> = ({
         if (favoritesOnly && !favoriteSet.has(c.id)) return false;
         if (groupFilter !== 'All' && (c.group || 'General') !== groupFilter) return false;
         if (!q) return true;
+        const epg = channelEpgSummary.get(c.id);
+        const matchesEpg = Boolean(
+          epg &&
+            ((epg.current?.title || '').toLowerCase().includes(q) ||
+              epg.upcoming.some((u) => u.title.toLowerCase().includes(q)))
+        );
         return (
           c.name.toLowerCase().includes(q) ||
           (c.group || '').toLowerCase().includes(q) ||
-          (c.number || '').toLowerCase().includes(q)
+          (c.number || '').toLowerCase().includes(q) ||
+          matchesEpg
         );
       })
       .sort((a, b) => Number(favoriteSet.has(b.id)) - Number(favoriteSet.has(a.id)));
-  }, [channels, groupFilter, searchQuery, favoritesOnly, showHiddenChannels, favoriteSet, hiddenSet]);
+  }, [channels, groupFilter, searchQuery, favoritesOnly, showHiddenChannels, favoriteSet, hiddenSet, channelEpgSummary]);
 
   const surfChannels = filteredChannels.length > 0 ? filteredChannels : channels;
   const activeChannelIndex = activeChannel
     ? surfChannels.findIndex((c) => c.id === activeChannel.id)
     : -1;
+
+  const handleRandomSurf = () => {
+    if (surfChannels.length === 0) return;
+    const pool =
+      surfChannels.length > 1 && activeChannel
+        ? surfChannels.filter((c) => c.id !== activeChannel.id)
+        : surfChannels;
+    const pick = pool[Math.floor(Math.random() * pool.length)];
+    if (pick) selectChannel(pick);
+  };
 
   useEffect(() => {
     const video = videoRef.current;
@@ -580,23 +615,6 @@ export const LiveTvView: React.FC<LiveTvViewProps> = ({
     v.currentTime = target;
     setBehindLiveSec(Math.max(0, Math.round(end - target)));
   };
-
-  const channelEpgSummary = useMemo(() => {
-    const map = new Map<
-      string,
-      { current?: LiveTvProgram; next?: LiveTvProgram; upcoming: LiveTvProgram[] }
-    >();
-    if (programs.length === 0) return map;
-
-    for (const ch of channels) {
-      const list = matchChannelPrograms(ch, programs);
-      const current = list.find((p) => p.startMs <= nowMs && p.stopMs > nowMs);
-      const upcoming = list.filter((p) => p.startMs >= nowMs);
-      const next = upcoming.find((p) => !current || p.startMs >= current.stopMs);
-      map.set(ch.id, { current, next, upcoming: list.slice(0, 6) });
-    }
-    return map;
-  }, [channels, programs, nowMs]);
 
   const drawerChannels = useMemo(() => {
     const q = drawerSearch.trim().toLowerCase();
@@ -991,7 +1009,7 @@ export const LiveTvView: React.FC<LiveTvViewProps> = ({
                 type="search"
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder="Filter channels or numbers..."
+                placeholder="Filter channels, numbers, or shows..."
                 className="h-9 w-full rounded-lg border border-[#1E293B] bg-[#111622] pr-3 pl-9 text-xs text-[#F1F5F9] placeholder:text-[#94A3B8]/60"
               />
             </div>
@@ -1028,6 +1046,17 @@ export const LiveTvView: React.FC<LiveTvViewProps> = ({
               <Activity size={13} className={checkingHealth ? 'animate-pulse text-cyan-400' : 'text-cyan-400'} />
               {checkingHealth ? 'Probing...' : 'Check Stream Health'}
             </button>
+            {surfChannels.length > 1 && (
+              <button
+                type="button"
+                onClick={handleRandomSurf}
+                title="Tune a random channel from the current list"
+                className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-[#1E293B] bg-[#111622] px-3 text-xs font-medium text-[#CBD5E1] hover:border-[#2563EB] hover:text-white whitespace-nowrap shrink-0"
+              >
+                <Shuffle size={13} className="text-[#38BDF8]" />
+                Random Surf
+              </button>
+            )}
           </div>
 
           <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar">
@@ -2261,6 +2290,16 @@ export const LiveTvView: React.FC<LiveTvViewProps> = ({
                   >
                     Next
                     <ChevronRight size={14} />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleRandomSurf}
+                    aria-label="Tune Random Channel"
+                    title="Tune Random Channel"
+                    className="inline-flex h-7 items-center gap-1 rounded-md px-2 text-[#38BDF8] hover:bg-[#1E293B] hover:text-white"
+                  >
+                    <Shuffle size={13} />
+                    Surf
                   </button>
                 </div>
               )}

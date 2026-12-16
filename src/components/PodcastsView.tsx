@@ -2,6 +2,7 @@ import React, { useMemo, useState } from 'react';
 import {
   Bookmark,
   Check,
+  Download,
   DownloadCloud,
   Pause,
   Play,
@@ -10,6 +11,7 @@ import {
   RefreshCw,
   Search,
   Trash2,
+  Upload,
   Zap,
 } from 'lucide-react';
 import {
@@ -106,8 +108,10 @@ export const PodcastsView: React.FC<PodcastsViewProps> = ({
   });
   const [busy, setBusy] = useState(false);
   const [refreshingAll, setRefreshingAll] = useState(false);
+  const [importingOpml, setImportingOpml] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [grabStatus, setGrabStatus] = useState<string | null>(null);
+  const opmlInputRef = React.useRef<HTMLInputElement | null>(null);
 
   const activeFeed = feeds.find((f) => f.id === selectedId) || feeds[0] || null;
 
@@ -233,6 +237,73 @@ export const PodcastsView: React.FC<PodcastsViewProps> = ({
     }
   };
 
+  const handleExportOpml = () => {
+    if (feeds.length === 0) return;
+    const escapeAttr = (v: string) =>
+      v.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    const outlines = feeds
+      .map(
+        (f) =>
+          `      <outline type="rss" text="${escapeAttr(f.title)}" title="${escapeAttr(f.title)}" xmlUrl="${escapeAttr(f.feedUrl)}" />`
+      )
+      .join('\n');
+    const xml = `<?xml version="1.0" encoding="UTF-8"?>\n<opml version="2.0">\n  <head>\n    <title>OmniGrid Podcast Subscriptions</title>\n    <dateCreated>${new Date().toUTCString()}</dateCreated>\n  </head>\n  <body>\n${outlines}\n  </body>\n</opml>\n`;
+    const blob = new Blob([xml], { type: 'text/x-opml+xml;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'omnigrid-podcasts.opml';
+    a.click();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    setGrabStatus(`Exported ${feeds.length} podcast subscription${feeds.length === 1 ? '' : 's'} to OPML.`);
+  };
+
+  const handleImportOpmlFile = async (file: File) => {
+    setImportingOpml(true);
+    setError(null);
+    setGrabStatus(null);
+    try {
+      const text = await file.text();
+      const doc = new DOMParser().parseFromString(text, 'text/xml');
+      const outlines = Array.from(doc.querySelectorAll('outline'));
+      const urls = Array.from(
+        new Set(
+          outlines
+            .map((el) => (el.getAttribute('xmlUrl') || el.getAttribute('xmlurl') || '').trim())
+            .filter((u) => /^https?:\/\//i.test(u))
+        )
+      );
+      if (urls.length === 0) {
+        setError('No RSS feed URLs (xmlUrl) found in that OPML file.');
+        return;
+      }
+      const existing = new Set(feeds.map((f) => f.feedUrl.trim().toLowerCase()));
+      let added = 0;
+      let latest = feeds;
+      for (const u of urls) {
+        if (existing.has(u.toLowerCase())) continue;
+        try {
+          latest = await subscribePodcastFeed(u);
+          existing.add(u.toLowerCase());
+          added += 1;
+        } catch {
+          // continue importing remaining feeds cleanly
+        }
+      }
+      onFeedsChange(latest);
+      if (latest[0] && !selectedId) setSelectedId(latest[0].id);
+      setGrabStatus(
+        added > 0
+          ? `Imported ${added} new podcast feed${added === 1 ? '' : 's'} from ${file.name}.`
+          : `All ${urls.length} feed${urls.length === 1 ? '' : 's'} in ${file.name} are already subscribed.`
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to parse OPML file.');
+    } finally {
+      setImportingOpml(false);
+    }
+  };
+
   return (
     <div className="space-y-6 pb-10">
       <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
@@ -246,6 +317,36 @@ export const PodcastsView: React.FC<PodcastsViewProps> = ({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          <input
+            ref={opmlInputRef}
+            type="file"
+            accept=".opml,.xml"
+            className="hidden"
+            onChange={(e) => {
+              const f = e.target.files?.[0];
+              if (f) void handleImportOpmlFile(f);
+              e.target.value = '';
+            }}
+          />
+          <button
+            type="button"
+            disabled={importingOpml || busy}
+            onClick={() => opmlInputRef.current?.click()}
+            className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-[#1E293B] bg-[#111622] px-3 text-xs font-medium text-[#CBD5E1] hover:border-[#06B6D4] hover:text-white disabled:opacity-50 whitespace-nowrap shrink-0"
+          >
+            <Upload size={13} />
+            {importingOpml ? 'Importing...' : 'Import OPML'}
+          </button>
+          {feeds.length > 0 && (
+            <button
+              type="button"
+              onClick={handleExportOpml}
+              className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-[#1E293B] bg-[#111622] px-3 text-xs font-medium text-[#CBD5E1] hover:border-[#06B6D4] hover:text-white whitespace-nowrap shrink-0"
+            >
+              <Download size={13} />
+              Export OPML
+            </button>
+          )}
           {feeds.length > 0 && (
             <button
               type="button"
