@@ -352,6 +352,28 @@ export interface ServerDirectoryConfig {
   liveTvM3uUrl: string;
   liveTvEpgUrl: string;
   bridgeUrl?: string;
+  bridgeToken?: string;
+  bridgeSettings?: {
+    serverUrl?: string;
+    token?: string;
+    useRelay?: boolean;
+    autoConnect?: boolean;
+    radioPollIntervalSec?: number;
+    youtubeFolderName?: string;
+  };
+  clientPreferences?: {
+    themePreset?: OmniGridThemePreset;
+    uiDensity?: UiDensityPreset;
+    biasLighting?: boolean;
+    hoverPreviews?: boolean;
+    screensaverMinutes?: number;
+    tvMode?: boolean;
+    notificationsEnabled?: boolean;
+    mobileNavMiddleTabs?: PillarId[];
+    shortsDiscoverEnabled?: boolean;
+  };
+  ytFolderChannelOverrides?: Record<string, string>;
+  ytVideoChannelOverrides?: Record<string, string>;
   transcoding?: TranscodingConfig;
   plugins?: PluginConfig[];
   radioStations?: RadioStation[];
@@ -362,6 +384,7 @@ export interface ServerDirectoryConfig {
 export interface ServerConfigResponse {
   config: ServerDirectoryConfig;
   bridgeConfigured?: boolean;
+  hasBridgeToken?: boolean;
   platform: string;
   homedir: string;
   cwd: string;
@@ -1272,6 +1295,8 @@ export interface ShortsFeedVideo {
   publishedAt?: string;
   thumbnailUrl: string;
   url: string;
+  streamUrl?: string;
+  embedUrl?: string;
   viewsText?: string;
   platform: 'youtube' | 'tiktok' | 'instagram' | string;
 }

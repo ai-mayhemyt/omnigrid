@@ -198,6 +198,31 @@ interface StoredYouTubeChannelPref {
   updatedAt?: string;
 }
 
+interface StoredShortsCreatorFeed {
+  id: string;
+  platform: 'youtube' | 'tiktok' | 'instagram' | string;
+  channelId?: string;
+  handle: string;
+  title: string;
+  url: string;
+  avatarUrl?: string;
+  bannerUrl?: string;
+  subscriberText?: string;
+  description?: string;
+  shorts?: Array<{
+    videoId: string;
+    title: string;
+    publishedAt?: string;
+    thumbnailUrl: string;
+    url: string;
+    streamUrl?: string;
+    embedUrl?: string;
+    viewsText?: string;
+    platform: string;
+  }>;
+  updatedAt?: string;
+}
+
 interface ExtraStateFile {
   profiles: StoredProfile[];
   profileStates: Record<string, StoredProfileState>;
@@ -208,6 +233,7 @@ interface ExtraStateFile {
   dvrSeriesPasses: StoredDvrSeriesPass[];
   introMarkers: Record<string, StoredIntroMarker>;
   youtubeChannels: StoredYouTubeChannelPref[];
+  shortsCreatorFeeds?: StoredShortsCreatorFeed[];
   autoGrabSeenIds: Record<string, number>;
 }
 
@@ -503,6 +529,7 @@ export function registerOmniGridFeatureRoutes(ctx: FeatureRoutesContext) {
       dvrSeriesPasses: [],
       introMarkers: {},
       youtubeChannels: [],
+      shortsCreatorFeeds: [],
       autoGrabSeenIds: {},
     };
     try {
@@ -544,6 +571,9 @@ export function registerOmniGridFeatureRoutes(ctx: FeatureRoutesContext) {
         introMarkers:
           parsed.introMarkers && typeof parsed.introMarkers === 'object' ? parsed.introMarkers : {},
         youtubeChannels: Array.isArray(parsed.youtubeChannels) ? parsed.youtubeChannels : [],
+        shortsCreatorFeeds: Array.isArray(parsed.shortsCreatorFeeds)
+          ? parsed.shortsCreatorFeeds
+          : [],
         autoGrabSeenIds:
           parsed.autoGrabSeenIds && typeof parsed.autoGrabSeenIds === 'object'
             ? parsed.autoGrabSeenIds
@@ -2358,6 +2388,39 @@ export function registerOmniGridFeatureRoutes(ctx: FeatureRoutesContext) {
       }));
     saveExtraState();
     res.json({ ok: true, channels: extraState.youtubeChannels });
+  });
+
+  app.get('/api/shorts/feeds', (_req: Request, res: Response) => {
+    res.json({ feeds: extraState.shortsCreatorFeeds || [] });
+  });
+
+  app.put('/api/shorts/feeds', (req: Request, res: Response) => {
+    const list = Array.isArray((req.body as { feeds?: unknown[] })?.feeds)
+      ? (req.body as { feeds: StoredShortsCreatorFeed[] }).feeds
+      : null;
+    if (!list) {
+      res.status(400).json({ error: 'feeds array is required.' });
+      return;
+    }
+    extraState.shortsCreatorFeeds = list
+      .filter((f) => f && typeof f.id === 'string' && f.id.trim().length > 0)
+      .slice(0, 120)
+      .map((f) => ({
+        id: String(f.id).trim(),
+        platform: String(f.platform || 'youtube').trim(),
+        channelId: f.channelId ? String(f.channelId).trim() : undefined,
+        handle: String(f.handle || '').trim(),
+        title: String(f.title || 'Creator Feed').trim().slice(0, 120),
+        url: String(f.url || '').trim(),
+        avatarUrl: f.avatarUrl ? String(f.avatarUrl).trim() : undefined,
+        bannerUrl: f.bannerUrl ? String(f.bannerUrl).trim() : undefined,
+        subscriberText: f.subscriberText ? String(f.subscriberText).trim() : undefined,
+        description: f.description ? String(f.description).slice(0, 400) : undefined,
+        shorts: Array.isArray(f.shorts) ? f.shorts.slice(0, 30) : [],
+        updatedAt: f.updatedAt || new Date().toISOString(),
+      }));
+    saveExtraState();
+    res.json({ ok: true, feeds: extraState.shortsCreatorFeeds });
   });
 
   // ============================================================================

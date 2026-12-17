@@ -10,6 +10,7 @@ import {
   Film,
   Folder,
   FolderOpen,
+  Link2,
   ListPlus,
   Music,
   Play,
@@ -33,7 +34,7 @@ import {
   YouTubeChannel,
   YouTubeVideo,
 } from '../types/omnigrid';
-import { grabMedia } from '../services/bridge';
+import { grabMedia, searchYouTubeChannels, YouTubeChannelSearchMatch } from '../services/bridge';
 import {
   extractYouTubeVideoId,
   formatBytes,
@@ -53,12 +54,17 @@ interface YouTubeViewProps {
   connectedServer: BridgeVerifyResponse | null;
   onAddChannel: (channel: YouTubeChannel) => void;
   onUpdateChannel?: (channelId: string, patch: Partial<YouTubeChannel>) => void;
+  onReplaceChannel?: (oldChannelId: string, newChannel: YouTubeChannel) => void;
   onRemoveChannel: (channelId: string) => void;
   onRefreshChannel: (channel: YouTubeChannel) => Promise<void>;
   onGoToSettings: () => void;
   onOpenLocalVideos: () => void;
   onPlayDownloadedVideo: (item: MediaItem) => void;
   onRefreshCatalog: () => void;
+  folderChannelOverrides?: Record<string, string>;
+  videoChannelOverrides?: Record<string, string>;
+  onAssignFolderChannel?: (folderName: string, channelId: string | null) => void;
+  onAssignVideoChannel?: (videoId: string, channelId: string | null) => void;
   requestedChannelQuery?: string | null;
   onClearRequestedChannel?: () => void;
 }
@@ -122,12 +128,17 @@ export const YouTubeView: React.FC<YouTubeViewProps> = ({
   connectedServer,
   onAddChannel,
   onUpdateChannel,
+  onReplaceChannel,
   onRemoveChannel,
   onRefreshChannel,
   onGoToSettings,
   onOpenLocalVideos,
   onPlayDownloadedVideo,
   onRefreshCatalog,
+  folderChannelOverrides = {},
+  videoChannelOverrides = {},
+  onAssignFolderChannel,
+  onAssignVideoChannel,
   requestedChannelQuery,
   onClearRequestedChannel,
 }) => {
@@ -147,6 +158,18 @@ export const YouTubeView: React.FC<YouTubeViewProps> = ({
   const [syncingFollowed, setSyncingFollowed] = useState(false);
   const [addError, setAddError] = useState<string | null>(null);
   const [refreshingId, setRefreshingId] = useState<string | null>(null);
+
+  const [linkingTarget, setLinkingTarget] = useState<
+    | { kind: 'folder'; folderName: string; currentChannelId?: string | null }
+    | { kind: 'video'; item: MediaItem; currentChannelId?: string | null }
+    | { kind: 'channel'; channel: YouTubeChannel; currentChannelId?: string | null }
+    | null
+  >(null);
+  const [linkQuery, setLinkQuery] = useState('');
+  const [linkFetching, setLinkFetching] = useState(false);
+  const [searchingYt, setSearchingYt] = useState(false);
+  const [ytSearchResults, setYtSearchResults] = useState<YouTubeChannelSearchMatch[]>([]);
+  const [linkError, setLinkError] = useState<string | null>(null);
 
   const [liveUrlInput, setLiveUrlInput] = useState('');
   const [recentSearch, setRecentSearch] = useState('');
@@ -220,17 +243,49 @@ export const YouTubeView: React.FC<YouTubeViewProps> = ({
     [downloadedVideos, youtubeFolderHint]
   );
 
-  // Pair folder groups with enriched YouTubeChannel profiles
+  const channelById = useMemo(
+    () => new Map(channels.map((c) => [c.channelId, c])),
+    [channels]
+  );
+
+  // Pair folder groups with manually overridden or auto-matched YouTubeChannel profiles
   const folderChannelPairs = useMemo(() => {
     const matchedChannelIds = new Set<string>();
     const pairs = folderGroups.map((group) => {
-      const matched = matchFolderToChannel(group.channelName, channels);
+      const folderKey = group.channelName.trim().toLowerCase();
+      const overrideId = folderChannelOverrides[folderKey];
+      let matched: YouTubeChannel | undefined;
+      if (overrideId === '__unlinked__') {
+        matched = undefined;
+      } else if (overrideId) {
+        matched = channelById.get(overrideId) || matchFolderToChannel(group.channelName, channels);
+      } else {
+        matched = matchFolderToChannel(group.channelName, channels);
+      }
       if (matched) matchedChannelIds.add(matched.channelId);
-      return { group, channel: matched || null };
+      return { group, channel: matched || null, isManualOverride: Boolean(overrideId) };
     });
     const extraFollowedChannels = channels.filter((c) => !matchedChannelIds.has(c.channelId));
     return { pairs, extraFollowedChannels };
-  }, [folderGroups, channels]);
+  }, [folderGroups, channels, channelById, folderChannelOverrides]);
+
+  const folderChannelByVideoId = useMemo(() => {
+    const map = new Map<string, YouTubeChannel>();
+    for (const pair of folderChannelPairs.pairs) {
+      if (!pair.channel) continue;
+      for (const vid of pair.group.videos) {
+        map.set(vid.id, pair.channel);
+      }
+    }
+    return map;
+  }, [folderChannelPairs]);
+
+  const resolveVideoChannel = (item: MediaItem): YouTubeChannel | null => {
+    const vidOverride = videoChannelOverrides[item.id];
+    if (vidOverride === '__unlinked__') return null;
+    if (vidOverride) return channelById.get(vidOverride) || null;
+    return folderChannelByVideoId.get(item.id) || null;
+  };
 
   // Automatically enrich newly discovered YouTube folder subfolders with real YouTube channel data
   useEffect(() => {
@@ -238,6 +293,7 @@ export const YouTubeView: React.FC<YouTubeViewProps> = ({
     const missing = folderGroups.filter((g) => {
       const lower = g.channelName.trim().toLowerCase();
       if (GENERIC_FOLDER_NAMES.has(lower)) return false;
+      if (folderChannelOverrides[lower]) return false;
       if (attemptedFolderSyncRef.current.has(lower)) return false;
       return !matchFolderToChannel(g.channelName, channels);
     });
@@ -269,7 +325,7 @@ export const YouTubeView: React.FC<YouTubeViewProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [folderGroups, channels, onAddChannel]);
+  }, [folderGroups, channels, folderChannelOverrides, onAddChannel]);
 
   const selectedChannel = useMemo(
     () => channels.find((c) => c.channelId === selectedChannelId) || null,
@@ -386,18 +442,141 @@ export const YouTubeView: React.FC<YouTubeViewProps> = ({
 
   const channelDownloadedVideos = useMemo(() => {
     if (!selectedChannel) return [];
-    const matchedPair = folderChannelPairs.pairs.find(
-      (p) => p.channel?.channelId === selectedChannel.channelId
-    );
-    if (matchedPair) return matchedPair.group.videos;
-
+    const seen = new Set<string>();
+    const out: MediaItem[] = [];
     const titleLower = selectedChannel.title.toLowerCase();
     const handleLower = selectedChannel.handle.toLowerCase();
-    return downloadedVideos.filter((v) => {
+
+    for (const v of downloadedVideos) {
+      const vidOverride = videoChannelOverrides[v.id];
+      if (vidOverride) {
+        if (vidOverride === selectedChannel.channelId && !seen.has(v.id)) {
+          seen.add(v.id);
+          out.push(v);
+        }
+        continue;
+      }
+
+      const folderMatched = folderChannelByVideoId.get(v.id);
+      if (folderMatched) {
+        if (folderMatched.channelId === selectedChannel.channelId && !seen.has(v.id)) {
+          seen.add(v.id);
+          out.push(v);
+        }
+        continue;
+      }
+
       const p = (v.relativePath || v.filename).toLowerCase();
-      return p.includes(titleLower) || (handleLower && p.includes(handleLower));
-    });
-  }, [selectedChannel, folderChannelPairs, downloadedVideos]);
+      if (
+        (p.includes(titleLower) || (handleLower && p.includes(handleLower))) &&
+        !seen.has(v.id)
+      ) {
+        seen.add(v.id);
+        out.push(v);
+      }
+    }
+
+    return out;
+  }, [selectedChannel, downloadedVideos, videoChannelOverrides, folderChannelByVideoId]);
+
+  const selectedChannelFolderName = useMemo(() => {
+    if (!selectedChannel) return null;
+    return (
+      folderChannelPairs.pairs.find((p) => p.channel?.channelId === selectedChannel.channelId)?.group
+        .channelName || null
+    );
+  }, [selectedChannel, folderChannelPairs]);
+
+  const openLinkModal = (
+    target:
+      | { kind: 'folder'; folderName: string; currentChannelId?: string | null }
+      | { kind: 'video'; item: MediaItem; currentChannelId?: string | null }
+      | { kind: 'channel'; channel: YouTubeChannel; currentChannelId?: string | null }
+  ) => {
+    setLinkQuery('');
+    setLinkError(null);
+    setYtSearchResults([]);
+    setLinkingTarget(target);
+  };
+
+  const applyChannelLink = (channelId: string | null) => {
+    if (!linkingTarget) return;
+    if (linkingTarget.kind === 'folder') {
+      onAssignFolderChannel?.(linkingTarget.folderName, channelId);
+      if (channelId && channelId !== '__unlinked__') {
+        setSelectedFolderOnly(null);
+      }
+    } else if (linkingTarget.kind === 'video') {
+      onAssignVideoChannel?.(linkingTarget.item.id, channelId);
+    } else if (linkingTarget.kind === 'channel' && channelId) {
+      const targetCh = channelById.get(channelId);
+      if (targetCh) {
+        onReplaceChannel?.(linkingTarget.channel.channelId, targetCh);
+        if (selectedChannelId === linkingTarget.channel.channelId) {
+          setSelectedChannelId(targetCh.channelId);
+        }
+      }
+    }
+    setLinkingTarget(null);
+    setLinkQuery('');
+    setYtSearchResults([]);
+    setLinkError(null);
+  };
+
+  const handleSearchYouTubeMatches = async (overrideQuery?: string) => {
+    const clean = (overrideQuery ?? linkQuery).trim();
+    if (!clean) return;
+    setSearchingYt(true);
+    setLinkError(null);
+    try {
+      const matches = await searchYouTubeChannels(clean);
+      setYtSearchResults(matches);
+      if (matches.length === 0) {
+        setLinkError('No matching YouTube channels found. Try pasting the exact UC... Channel ID or @handle.');
+      }
+    } catch (err) {
+      setLinkError(err instanceof Error ? err.message : 'YouTube channel search failed.');
+    } finally {
+      setSearchingYt(false);
+    }
+  };
+
+  const resolveAndLinkChannelQuery = async (rawQuery: string) => {
+    const clean = rawQuery.trim();
+    if (!clean || !linkingTarget) return;
+    setLinkFetching(true);
+    setLinkError(null);
+    try {
+      const res = await fetch(`/api/youtube/channel?q=${encodeURIComponent(clean)}&refresh=1`);
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.error || `Channel lookup failed (${res.status})`);
+      }
+      const ch: YouTubeChannel = { ...(data as YouTubeChannel), isFollowing: true };
+      if (linkingTarget.kind === 'channel') {
+        onReplaceChannel?.(linkingTarget.channel.channelId, ch);
+        if (selectedChannelId === linkingTarget.channel.channelId) {
+          setSelectedChannelId(ch.channelId);
+        }
+        setLinkingTarget(null);
+        setLinkQuery('');
+        setYtSearchResults([]);
+        setLinkError(null);
+      } else {
+        onAddChannel(ch);
+        applyChannelLink(ch.channelId);
+      }
+    } catch (err) {
+      setLinkError(err instanceof Error ? err.message : 'Unable to locate YouTube channel.');
+    } finally {
+      setLinkFetching(false);
+    }
+  };
+
+  const handleFetchAndLinkChannel = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await resolveAndLinkChannelQuery(linkQuery);
+  };
 
   const fetchAndAddChannel = async (query: string) => {
     const clean = query.trim();
@@ -846,36 +1025,81 @@ export const YouTubeView: React.FC<YouTubeViewProps> = ({
                 </div>
               ) : (
                 <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
-                  {recentDownloadedVideos.map((item) => (
-                    <button
-                      key={item.id}
-                      type="button"
-                      onClick={() => onPlayDownloadedVideo(item)}
-                      className="group text-left"
-                    >
-                      <div className="relative overflow-hidden rounded-xl border border-[#1E293B] bg-[#111622]">
-                        <MediaArtwork
-                          src={item.artworkUrl}
-                          alt={item.title}
-                          kind="cinema"
-                          aspectClass="aspect-video"
-                          className="transition-transform duration-300 group-hover:scale-105"
-                        />
-                        <div className="absolute inset-0 flex items-center justify-center bg-black/0 transition-colors group-hover:bg-black/45">
-                          <div className="flex h-11 w-11 items-center justify-center rounded-full bg-[#EF4444] text-white opacity-0 shadow-xl transition-opacity group-hover:opacity-100">
-                            <Play size={18} fill="currentColor" />
+                  {recentDownloadedVideos.map((item) => {
+                    const resolvedCh = resolveVideoChannel(item);
+                    const hasManualOverride = Boolean(videoChannelOverrides[item.id]);
+                    return (
+                      <div key={item.id} className="group flex flex-col justify-between text-left">
+                        <button
+                          type="button"
+                          onClick={() => onPlayDownloadedVideo(item)}
+                          className="w-full text-left"
+                        >
+                          <div className="relative overflow-hidden rounded-xl border border-[#1E293B] bg-[#111622]">
+                            <MediaArtwork
+                              src={item.artworkUrl}
+                              alt={item.title}
+                              kind="cinema"
+                              aspectClass="aspect-video"
+                              className="transition-transform duration-300 group-hover:scale-105"
+                            />
+                            <div className="absolute inset-0 flex items-center justify-center bg-black/0 transition-colors group-hover:bg-black/45">
+                              <div className="flex h-11 w-11 items-center justify-center rounded-full bg-[#EF4444] text-white opacity-0 shadow-xl transition-opacity group-hover:opacity-100">
+                                <Play size={18} fill="currentColor" />
+                              </div>
+                            </div>
                           </div>
-                        </div>
+                          <p className="mt-2 line-clamp-2 text-sm font-medium text-[#F1F5F9] group-hover:text-white">
+                            {getCleanMediaTitle(item)}
+                          </p>
+                          <p className="font-mono-data truncate text-xs text-[#94A3B8]">
+                            {resolvedCh ? `${resolvedCh.title} · ` : item.artist ? `${item.artist} · ` : ''}
+                            {item.extension.replace('.', '').toUpperCase()} · {formatBytes(item.sizeBytes)}
+                          </p>
+                        </button>
+
+                        {onAssignVideoChannel && (
+                          <div className="mt-1.5 flex items-center justify-between gap-2">
+                            {resolvedCh ? (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setSelectedFolderOnly(null);
+                                  setSelectedChannelId(resolvedCh.channelId);
+                                  setChannelSubTab('downloaded');
+                                }}
+                                className="min-w-0 truncate text-[11px] font-medium text-[#38BDF8] hover:underline"
+                              >
+                                {resolvedCh.handle || resolvedCh.title}
+                                {hasManualOverride ? ' (Linked)' : ''}
+                              </button>
+                            ) : (
+                              <span className="truncate text-[11px] text-[#64748B]">
+                                Unlinked video
+                              </span>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setLinkQuery('');
+                                setLinkError(null);
+                                setLinkingTarget({
+                                  kind: 'video',
+                                  item,
+                                  currentChannelId:
+                                    videoChannelOverrides[item.id] ?? resolvedCh?.channelId ?? null,
+                                });
+                              }}
+                              className="inline-flex min-h-[28px] shrink-0 items-center gap-1 rounded border border-[#1E293B] bg-[#111622] px-2 py-0.5 text-[11px] font-medium text-[#CBD5E1] hover:border-[#EF4444]/60 hover:text-white whitespace-nowrap"
+                            >
+                              <Link2 size={11} />
+                              {resolvedCh ? 'Change Channel' : 'Link Channel'}
+                            </button>
+                          </div>
+                        )}
                       </div>
-                      <p className="mt-2 line-clamp-2 text-sm font-medium text-[#F1F5F9] group-hover:text-white">
-                        {getCleanMediaTitle(item)}
-                      </p>
-                      <p className="font-mono-data truncate text-xs text-[#94A3B8]">
-                        {item.artist ? `${item.artist} · ` : ''}
-                        {item.extension.replace('.', '').toUpperCase()} · {formatBytes(item.sizeBytes)}
-                      </p>
-                    </button>
-                  ))}
+                    );
+                  })}
                 </div>
               )}
             </div>
@@ -987,6 +1211,7 @@ export const YouTubeView: React.FC<YouTubeViewProps> = ({
                             key={`folder_${group.channelName}_${channel.channelId}`}
                             channel={channel}
                             downloadedCount={group.videos.length}
+                            folderName={group.channelName}
                             isRefreshing={refreshingId === channel.channelId}
                             onSelect={() => {
                               setSelectedFolderOnly(null);
@@ -999,6 +1224,28 @@ export const YouTubeView: React.FC<YouTubeViewProps> = ({
                                   : 'videos'
                               );
                             }}
+                            onRelinkFolder={() => {
+                              if (onAssignFolderChannel) {
+                                openLinkModal({
+                                  kind: 'folder',
+                                  folderName: group.channelName,
+                                  currentChannelId: channel.channelId,
+                                });
+                              } else {
+                                openLinkModal({
+                                  kind: 'channel',
+                                  channel,
+                                  currentChannelId: channel.channelId,
+                                });
+                              }
+                            }}
+                            onChangeChannelId={() =>
+                              openLinkModal({
+                                kind: 'channel',
+                                channel,
+                                currentChannelId: channel.channelId,
+                              })
+                            }
                             onRefresh={async () => {
                               setRefreshingId(channel.channelId);
                               await onRefreshChannel(channel);
@@ -1061,7 +1308,7 @@ export const YouTubeView: React.FC<YouTubeViewProps> = ({
                               </div>
                             </div>
                           </button>
-                          <div className="flex items-center justify-between border-t border-[#1E293B] px-4 py-2.5">
+                          <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[#1E293B] px-4 py-2.5">
                             <button
                               type="button"
                               disabled={addingChannel}
@@ -1069,15 +1316,38 @@ export const YouTubeView: React.FC<YouTubeViewProps> = ({
                               className="inline-flex items-center gap-1.5 text-xs font-medium text-[#EF4444] hover:underline"
                             >
                               <RefreshCw size={12} />
-                              Match YouTube Channel
+                              Auto-Match
                             </button>
-                            <button
-                              type="button"
-                              onClick={() => setSelectedFolderOnly(group)}
-                              className="text-xs text-[#94A3B8] hover:text-white"
-                            >
-                              Open Folder
-                            </button>
+                            <div className="flex items-center gap-3">
+                              {onAssignFolderChannel && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setLinkQuery('');
+                                    setLinkError(null);
+                                    setLinkingTarget({
+                                      kind: 'folder',
+                                      folderName: group.channelName,
+                                      currentChannelId:
+                                        folderChannelOverrides[
+                                          group.channelName.trim().toLowerCase()
+                                        ] ?? null,
+                                    });
+                                  }}
+                                  className="inline-flex items-center gap-1 text-xs font-medium text-[#38BDF8] hover:underline"
+                                >
+                                  <Link2 size={12} />
+                                  Link Channel
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => setSelectedFolderOnly(group)}
+                                className="text-xs text-[#94A3B8] hover:text-white"
+                              >
+                                Open Folder
+                              </button>
+                            </div>
                           </div>
                         </div>
                       );
@@ -1102,6 +1372,13 @@ export const YouTubeView: React.FC<YouTubeViewProps> = ({
                           setSelectedChannelId(ch.channelId);
                           setChannelSubTab(ch.isLive ? 'live' : 'videos');
                         }}
+                        onChangeChannelId={() =>
+                          openLinkModal({
+                            kind: 'channel',
+                            channel: ch,
+                            currentChannelId: ch.channelId,
+                          })
+                        }
                         onRefresh={async () => {
                           setRefreshingId(ch.channelId);
                           await onRefreshChannel(ch);
@@ -1666,15 +1943,38 @@ export const YouTubeView: React.FC<YouTubeViewProps> = ({
               <ArrowLeft size={16} />
               Back to Channels
             </button>
-            <button
-              type="button"
-              disabled={addingChannel}
-              onClick={() => fetchAndAddChannel(selectedFolderOnly.channelName)}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-[#EF4444] px-4 py-2 text-xs font-semibold text-white hover:bg-[#DC2626]"
-            >
-              <RefreshCw size={13} className={addingChannel ? 'animate-spin' : ''} />
-              Fetch YouTube Channel Data
-            </button>
+            <div className="flex flex-wrap items-center gap-2">
+              {onAssignFolderChannel && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setLinkQuery('');
+                    setLinkError(null);
+                    setLinkingTarget({
+                      kind: 'folder',
+                      folderName: selectedFolderOnly.channelName,
+                      currentChannelId:
+                        folderChannelOverrides[
+                          selectedFolderOnly.channelName.trim().toLowerCase()
+                        ] ?? null,
+                    });
+                  }}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-[#1E293B] bg-[#111622] px-3.5 py-2 text-xs font-semibold text-[#F1F5F9] hover:border-[#38BDF8]"
+                >
+                  <Link2 size={13} />
+                  Connect Specific Channel
+                </button>
+              )}
+              <button
+                type="button"
+                disabled={addingChannel}
+                onClick={() => fetchAndAddChannel(selectedFolderOnly.channelName)}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-[#EF4444] px-4 py-2 text-xs font-semibold text-white hover:bg-[#DC2626]"
+              >
+                <RefreshCw size={13} className={addingChannel ? 'animate-spin' : ''} />
+                Fetch YouTube Channel Data
+              </button>
+            </div>
           </div>
 
           <div className="rounded-2xl border border-[#1E293B] bg-[#111622] p-6">
@@ -1688,27 +1988,46 @@ export const YouTubeView: React.FC<YouTubeViewProps> = ({
 
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
             {selectedFolderOnly.videos.map((item) => (
-              <button
-                key={item.id}
-                type="button"
-                onClick={() => onPlayDownloadedVideo(item)}
-                className="group text-left"
-              >
-                <div className="relative overflow-hidden rounded-xl border border-[#1E293B] bg-[#111622]">
-                  <MediaArtwork
-                    src={item.artworkUrl}
-                    alt={item.title}
-                    kind="cinema"
-                    aspectClass="aspect-video"
-                  />
-                </div>
-                <p className="mt-2 truncate text-sm font-medium text-[#F1F5F9]">
-                  {getCleanMediaTitle(item)}
-                </p>
-                <p className="font-mono-data truncate text-xs text-[#94A3B8]">
-                  {formatBytes(item.sizeBytes)}
-                </p>
-              </button>
+              <div key={item.id} className="group flex flex-col justify-between text-left">
+                <button
+                  type="button"
+                  onClick={() => onPlayDownloadedVideo(item)}
+                  className="w-full text-left"
+                >
+                  <div className="relative overflow-hidden rounded-xl border border-[#1E293B] bg-[#111622]">
+                    <MediaArtwork
+                      src={item.artworkUrl}
+                      alt={item.title}
+                      kind="cinema"
+                      aspectClass="aspect-video"
+                    />
+                  </div>
+                  <p className="mt-2 truncate text-sm font-medium text-[#F1F5F9]">
+                    {getCleanMediaTitle(item)}
+                  </p>
+                  <p className="font-mono-data truncate text-xs text-[#94A3B8]">
+                    {formatBytes(item.sizeBytes)}
+                  </p>
+                </button>
+                {onAssignVideoChannel && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setLinkQuery('');
+                      setLinkError(null);
+                      setLinkingTarget({
+                        kind: 'video',
+                        item,
+                        currentChannelId: videoChannelOverrides[item.id] ?? null,
+                      });
+                    }}
+                    className="mt-1.5 inline-flex w-fit items-center gap-1 rounded border border-[#1E293B] bg-[#111622] px-2 py-1 text-[11px] font-medium text-[#CBD5E1] hover:border-[#EF4444]/60 hover:text-white"
+                  >
+                    <Link2 size={11} />
+                    Link Video to Channel
+                  </button>
+                )}
+              </div>
             ))}
           </div>
         </div>
@@ -1787,6 +2106,36 @@ export const YouTubeView: React.FC<YouTubeViewProps> = ({
                     </button>
                   </>
                 )}
+                {selectedChannelFolderName && onAssignFolderChannel && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      openLinkModal({
+                        kind: 'folder',
+                        folderName: selectedChannelFolderName,
+                        currentChannelId: selectedChannel.channelId,
+                      })
+                    }
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-[#1E293B] bg-[#111622] px-3 py-1.5 text-xs font-medium text-[#CBD5E1] hover:border-[#38BDF8] hover:text-white whitespace-nowrap shrink-0"
+                  >
+                    <Link2 size={13} />
+                    Folder: {selectedChannelFolderName}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() =>
+                    openLinkModal({
+                      kind: 'channel',
+                      channel: selectedChannel,
+                      currentChannelId: selectedChannel.channelId,
+                    })
+                  }
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-[#1E293B] bg-[#111622] px-3 py-1.5 text-xs font-medium text-[#38BDF8] hover:border-[#38BDF8] hover:text-white whitespace-nowrap shrink-0"
+                >
+                  <Link2 size={13} />
+                  Fix / Change Channel ID
+                </button>
                 <button
                   type="button"
                   onClick={async () => {
@@ -1907,32 +2256,51 @@ export const YouTubeView: React.FC<YouTubeViewProps> = ({
                   </div>
                 ) : (
                   channelDownloadedVideos.map((item) => (
-                    <button
-                      key={item.id}
-                      type="button"
-                      onClick={() => onPlayDownloadedVideo(item)}
-                      className="group text-left"
-                    >
-                      <div className="relative overflow-hidden rounded-xl border border-[#1E293B] bg-[#111622]">
-                        <MediaArtwork
-                          src={item.artworkUrl}
-                          alt={item.title}
-                          kind="cinema"
-                          aspectClass="aspect-video"
-                        />
-                        <div className="absolute inset-0 flex items-center justify-center bg-black/0 transition-colors group-hover:bg-black/45">
-                          <div className="flex h-11 w-11 items-center justify-center rounded-full bg-white text-[#0A0D14] opacity-0 shadow-xl transition-opacity group-hover:opacity-100">
-                            <Play size={18} fill="currentColor" />
+                    <div key={item.id} className="group flex flex-col justify-between text-left">
+                      <button
+                        type="button"
+                        onClick={() => onPlayDownloadedVideo(item)}
+                        className="w-full text-left"
+                      >
+                        <div className="relative overflow-hidden rounded-xl border border-[#1E293B] bg-[#111622]">
+                          <MediaArtwork
+                            src={item.artworkUrl}
+                            alt={item.title}
+                            kind="cinema"
+                            aspectClass="aspect-video"
+                          />
+                          <div className="absolute inset-0 flex items-center justify-center bg-black/0 transition-colors group-hover:bg-black/45">
+                            <div className="flex h-11 w-11 items-center justify-center rounded-full bg-white text-[#0A0D14] opacity-0 shadow-xl transition-opacity group-hover:opacity-100">
+                              <Play size={18} fill="currentColor" />
+                            </div>
                           </div>
                         </div>
-                      </div>
-                      <p className="mt-2 truncate text-sm font-medium text-[#F1F5F9]">
-                        {getCleanMediaTitle(item)}
-                      </p>
-                      <p className="font-mono-data truncate text-xs text-[#94A3B8]">
-                        {formatBytes(item.sizeBytes)}
-                      </p>
-                    </button>
+                        <p className="mt-2 truncate text-sm font-medium text-[#F1F5F9]">
+                          {getCleanMediaTitle(item)}
+                        </p>
+                        <p className="font-mono-data truncate text-xs text-[#94A3B8]">
+                          {formatBytes(item.sizeBytes)}
+                        </p>
+                      </button>
+                      {onAssignVideoChannel && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setLinkQuery('');
+                            setLinkError(null);
+                            setLinkingTarget({
+                              kind: 'video',
+                              item,
+                              currentChannelId: selectedChannel.channelId,
+                            });
+                          }}
+                          className="mt-1.5 inline-flex w-fit items-center gap-1 rounded border border-[#1E293B] bg-[#111622] px-2 py-0.5 text-[11px] font-medium text-[#CBD5E1] hover:border-[#EF4444]/60 hover:text-white"
+                        >
+                          <Link2 size={11} />
+                          Change Channel
+                        </button>
+                      )}
+                    </div>
                   ))
                 )}
               </div>
@@ -2319,6 +2687,217 @@ export const YouTubeView: React.FC<YouTubeViewProps> = ({
           </div>
         </div>
       )}
+
+      {/* Manual YouTube Channel Link / Reassign Modal */}
+      {linkingTarget && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4 backdrop-blur-sm"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Connect or Change YouTube Channel"
+        >
+          <div className="w-full max-w-xl space-y-4 rounded-2xl border border-[#1E293B] bg-[#0B0F17] p-5 shadow-2xl">
+            <div className="flex items-start justify-between gap-3">
+              <div className="min-w-0">
+                <p className="text-xs font-semibold uppercase tracking-wider text-[#EF4444]">
+                  {linkingTarget.kind === 'folder'
+                    ? 'Connect Folder to YouTube Channel'
+                    : linkingTarget.kind === 'channel'
+                      ? 'Fix / Replace YouTube Channel ID'
+                      : 'Assign Video to YouTube Channel'}
+                </p>
+                <h2 className="truncate font-display text-lg font-bold text-white">
+                  {linkingTarget.kind === 'folder'
+                    ? linkingTarget.folderName
+                    : linkingTarget.kind === 'channel'
+                      ? linkingTarget.channel.title
+                      : getCleanMediaTitle(linkingTarget.item)}
+                </h2>
+                {linkingTarget.kind === 'channel' && (
+                  <p className="mt-0.5 truncate font-mono-data text-[11px] text-[#94A3B8]">
+                    Current ID: {linkingTarget.channel.channelId}
+                    {linkingTarget.channel.handle ? ` · ${linkingTarget.channel.handle}` : ''}
+                  </p>
+                )}
+              </div>
+              <button
+                type="button"
+                onClick={() => setLinkingTarget(null)}
+                aria-label="Close"
+                className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-[#1E293B] bg-[#111622] text-[#94A3B8] hover:text-white"
+              >
+                <X size={15} />
+              </button>
+            </div>
+
+            <form
+              onSubmit={(e) => void handleFetchAndLinkChannel(e)}
+              className="flex flex-col gap-2 sm:flex-row"
+            >
+              <input
+                type="text"
+                value={linkQuery}
+                onChange={(e) => setLinkQuery(e.target.value)}
+                placeholder="Paste UC... Channel ID, @handle, URL, or name to search..."
+                className="h-10 min-w-0 flex-1 rounded-lg border border-[#1E293B] bg-[#111622] px-3 text-xs sm:text-sm text-[#F1F5F9] placeholder:text-[#94A3B8]/60"
+              />
+              <div className="flex shrink-0 items-center gap-2">
+                <button
+                  type="button"
+                  disabled={searchingYt || !linkQuery.trim()}
+                  onClick={() => void handleSearchYouTubeMatches()}
+                  className="inline-flex h-10 shrink-0 items-center gap-1.5 rounded-lg border border-[#1E293B] bg-[#111622] px-3 text-xs font-semibold text-[#F1F5F9] hover:border-[#38BDF8] disabled:opacity-50 whitespace-nowrap"
+                >
+                  <Search size={13} />
+                  {searchingYt ? 'Searching...' : 'Search'}
+                </button>
+                <button
+                  type="submit"
+                  disabled={linkFetching || !linkQuery.trim()}
+                  className="inline-flex h-10 shrink-0 items-center gap-1.5 rounded-lg bg-[#EF4444] px-3.5 text-xs font-semibold text-white hover:bg-[#DC2626] disabled:opacity-50 whitespace-nowrap"
+                >
+                  <Plus size={14} />
+                  {linkFetching ? 'Linking...' : 'Fetch & Link'}
+                </button>
+              </div>
+            </form>
+
+            {linkError && (
+              <div className="flex items-center gap-2 rounded-lg border border-red-500/30 bg-red-950/25 px-3 py-2 text-xs text-red-200">
+                <AlertCircle size={14} className="shrink-0 text-red-400" />
+                <span>{linkError}</span>
+              </div>
+            )}
+
+            <div className="max-h-72 space-y-2 overflow-y-auto pr-1">
+              {ytSearchResults.length > 0 && (
+                <div className="space-y-1.5 pb-2">
+                  <p className="text-[11px] font-semibold uppercase tracking-wider text-[#38BDF8]">
+                    YouTube Channel Matches ({ytSearchResults.length})
+                  </p>
+                  {ytSearchResults.map((m) => (
+                    <button
+                      key={`yt_match_${m.channelId}`}
+                      type="button"
+                      disabled={linkFetching}
+                      onClick={() => void resolveAndLinkChannelQuery(m.channelId)}
+                      className="flex w-full items-center justify-between gap-3 rounded-xl border border-[#38BDF8]/30 bg-[#0F172A] p-2.5 text-left transition-colors hover:border-[#38BDF8]"
+                    >
+                      <div className="flex min-w-0 items-center gap-3">
+                        {m.avatarUrl ? (
+                          <img
+                            src={m.avatarUrl}
+                            alt={m.title}
+                            referrerPolicy="no-referrer"
+                            className="h-9 w-9 shrink-0 rounded-full object-cover"
+                          />
+                        ) : (
+                          <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-[#1E293B] text-xs font-bold text-white">
+                            {m.title.charAt(0).toUpperCase()}
+                          </div>
+                        )}
+                        <div className="min-w-0">
+                          <p className="truncate text-sm font-semibold text-white">{m.title}</p>
+                          <p className="truncate font-mono-data text-[11px] text-[#94A3B8]">
+                            {[m.handle, m.subscriberText, m.channelId].filter(Boolean).join(' · ')}
+                          </p>
+                        </div>
+                      </div>
+                      <span className="shrink-0 rounded-md bg-[#38BDF8]/15 px-2.5 py-1 text-[11px] font-semibold text-[#38BDF8]">
+                        Select
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              )}
+
+              {sortedChannels.length > 0 && (
+                <p className="text-[11px] font-semibold uppercase tracking-wider text-[#64748B]">
+                  Saved Channels
+                </p>
+              )}
+              {sortedChannels
+                .filter((ch) => {
+                  const q = linkQuery.trim().toLowerCase();
+                  if (!q) return true;
+                  return (
+                    ch.title.toLowerCase().includes(q) ||
+                    ch.handle.toLowerCase().includes(q) ||
+                    ch.channelId.toLowerCase().includes(q)
+                  );
+                })
+                .map((ch) => {
+                  const isCurrent = linkingTarget.currentChannelId === ch.channelId;
+                  return (
+                    <button
+                      key={ch.channelId}
+                      type="button"
+                      onClick={() => applyChannelLink(ch.channelId)}
+                      className={`flex w-full items-center justify-between gap-3 rounded-xl border p-2.5 text-left transition-colors ${
+                        isCurrent
+                          ? 'border-[#EF4444]/60 bg-[#EF4444]/15'
+                          : 'border-[#1E293B] bg-[#111622] hover:border-[#38BDF8]/50'
+                      }`}
+                    >
+                      <div className="flex min-w-0 items-center gap-3">
+                        <img
+                          src={ch.avatarUrl}
+                          alt={ch.title}
+                          referrerPolicy="no-referrer"
+                          className="h-9 w-9 shrink-0 rounded-full object-cover"
+                        />
+                        <div className="min-w-0">
+                          <p className="truncate text-sm font-semibold text-white">{ch.title}</p>
+                          <p className="truncate font-mono-data text-[11px] text-[#94A3B8]">
+                            {ch.handle} · {ch.channelId}
+                          </p>
+                        </div>
+                      </div>
+                      {isCurrent && (
+                        <span className="inline-flex shrink-0 items-center gap-1 text-xs font-semibold text-[#EF4444]">
+                          <Check size={14} />
+                          Linked
+                        </span>
+                      )}
+                    </button>
+                  );
+                })}
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[#1E293B] pt-3">
+              {linkingTarget.kind !== 'channel' ? (
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => applyChannelLink('__unlinked__')}
+                    className="rounded-lg border border-[#1E293B] bg-[#111622] px-3 py-1.5 text-xs font-medium text-red-300 hover:border-red-500/40"
+                  >
+                    Unlink Channel
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => applyChannelLink(null)}
+                    className="rounded-lg border border-[#1E293B] bg-[#111622] px-3 py-1.5 text-xs font-medium text-[#94A3B8] hover:text-white"
+                  >
+                    Reset to Auto-Match
+                  </button>
+                </div>
+              ) : (
+                <p className="font-mono-data text-[11px] text-[#64748B]">
+                  Tip: Paste a YouTube channel&apos;s UC... ID to replace mismatched info.
+                </p>
+              )}
+              <button
+                type="button"
+                onClick={() => setLinkingTarget(null)}
+                className="rounded-lg border border-[#1E293B] bg-[#111622] px-3.5 py-1.5 text-xs font-medium text-white hover:bg-[#161D2D]"
+              >
+                Cancel
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };
@@ -2326,8 +2905,11 @@ export const YouTubeView: React.FC<YouTubeViewProps> = ({
 interface ChannelProfileCardProps {
   channel: YouTubeChannel;
   downloadedCount: number;
+  folderName?: string;
   isRefreshing: boolean;
   onSelect: () => void;
+  onRelinkFolder?: () => void;
+  onChangeChannelId?: () => void;
   onRefresh: () => void;
   onToggleFavorite?: () => void;
   onToggleFollow?: () => void;
@@ -2338,8 +2920,11 @@ interface ChannelProfileCardProps {
 const ChannelProfileCard: React.FC<ChannelProfileCardProps> = ({
   channel,
   downloadedCount,
+  folderName,
   isRefreshing,
   onSelect,
+  onRelinkFolder,
+  onChangeChannelId,
   onRefresh,
   onToggleFavorite,
   onToggleFollow,
@@ -2444,10 +3029,31 @@ const ChannelProfileCard: React.FC<ChannelProfileCardProps> = ({
       </div>
 
       <div className="flex items-center gap-3">
+        {folderName && onRelinkFolder ? (
+          <button
+            type="button"
+            onClick={onRelinkFolder}
+            title={`Change YouTube channel linked to folder "${folderName}"`}
+            className="inline-flex items-center gap-1 text-xs text-[#38BDF8] hover:underline whitespace-nowrap"
+          >
+            <Link2 size={12} />
+            Relink
+          </button>
+        ) : onChangeChannelId ? (
+          <button
+            type="button"
+            onClick={onChangeChannelId}
+            title="Fix or manually enter a different YouTube Channel ID"
+            className="inline-flex items-center gap-1 text-xs text-[#38BDF8] hover:underline whitespace-nowrap"
+          >
+            <Link2 size={12} />
+            Fix ID
+          </button>
+        ) : null}
         <button
           type="button"
           onClick={onRefresh}
-          className="inline-flex items-center gap-1 text-xs text-[#94A3B8] hover:text-white"
+          className="inline-flex items-center gap-1 text-xs text-[#94A3B8] hover:text-white whitespace-nowrap"
         >
           <RefreshCw size={12} className={isRefreshing ? 'animate-spin' : ''} />
           Sync

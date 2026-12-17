@@ -9,6 +9,8 @@ import {
   HardDrive,
   HeartPulse,
   KeyRound,
+  Link2,
+  Palette,
   Plus,
   Puzzle,
   RefreshCw,
@@ -63,23 +65,43 @@ import {
   runRetentionRulesNow,
 } from '../services/bridge-mega';
 import { formatBytes, formatDuration } from '../utils/format';
+import { SettingsView, SettingsViewProps } from './SettingsView';
+
+export type AdminTab =
+  | 'overview'
+  | 'libraries'
+  | 'integrations'
+  | 'appearance'
+  | 'transcoding'
+  | 'plugins'
+  | 'tasks'
+  | 'health';
 
 interface AdminDashboardViewProps {
   onServerCatalogUpdated: (catalog: ServerCatalogResponse) => void;
   onRescanAll: () => Promise<void>;
   onTranscodingSaved: (tc: TranscodingConfig) => void;
   onSendToGrabber?: (query: string) => void;
+  activeTab?: AdminTab;
+  onTabChange?: (tab: AdminTab) => void;
+  settingsProps?: Omit<SettingsViewProps, 'visibleSection'>;
 }
-
-type AdminTab = 'overview' | 'transcoding' | 'plugins' | 'tasks' | 'health';
 
 export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
   onServerCatalogUpdated,
   onRescanAll,
   onTranscodingSaved,
   onSendToGrabber,
+  activeTab,
+  onTabChange,
+  settingsProps,
 }) => {
-  const [tab, setTab] = useState<AdminTab>('overview');
+  const [internalTab, setInternalTab] = useState<AdminTab>(activeTab || 'overview');
+  const tab = activeTab ?? internalTab;
+  const setTab = (next: AdminTab) => {
+    setInternalTab(next);
+    onTabChange?.(next);
+  };
   const [overview, setOverview] = useState<AdminOverviewResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -397,23 +419,28 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
   return (
     <div className="space-y-6 pb-12">
       {/* Header & Tabs */}
-      <div className="flex flex-col gap-4 sm:flex-row sm:items-end sm:justify-between">
+      <div className="flex flex-col gap-4">
         <div>
-          <h1 className="font-display text-2xl font-bold text-[#F1F5F9]">Admin Dashboard</h1>
+          <h1 className="font-display text-2xl font-bold text-[#F1F5F9]">
+            Server Dashboard &amp; Settings
+          </h1>
           <p className="text-xs text-[#94A3B8]">
-            Manage FFmpeg hardware/software transcoding, active client streams, metadata scrapers,
-            and server plugins.
+            Manage media folders, MediaGrabber bridge keys, Live TV feeds, mobile bar layout,
+            FFmpeg transcoding, plugins, and server health in one place.
           </p>
         </div>
 
-        <div className="flex items-center gap-1 rounded-lg border border-[#1E293B] bg-[#111622] p-1">
+        <div className="flex items-center gap-1 overflow-x-auto no-scrollbar rounded-lg border border-[#1E293B] bg-[#111622] p-1">
           {(
             [
               { id: 'overview', label: 'Overview', icon: <Activity size={14} /> },
+              { id: 'libraries', label: 'Libraries & Folders', icon: <HardDrive size={14} /> },
+              { id: 'integrations', label: 'Integrations & Bridge', icon: <Link2 size={14} /> },
+              { id: 'appearance', label: 'Appearance & Mobile Bar', icon: <Palette size={14} /> },
               { id: 'transcoding', label: 'Transcoding', icon: <Sliders size={14} /> },
               { id: 'plugins', label: 'Plugins', icon: <Puzzle size={14} /> },
-              { id: 'tasks', label: 'Metadata Tasks', icon: <Wrench size={14} /> },
-              { id: 'health', label: 'Health & Auto-Watch', icon: <HeartPulse size={14} /> },
+              { id: 'tasks', label: 'Tasks', icon: <Wrench size={14} /> },
+              { id: 'health', label: 'Health & Cleanup', icon: <HeartPulse size={14} /> },
             ] as const
           ).map((t) => (
             <button
@@ -1956,6 +1983,17 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
             )}
           </section>
         </div>
+      )}
+
+      {/* CONSOLIDATED ADMIN SETTINGS TABS */}
+      {tab === 'libraries' && settingsProps && (
+        <SettingsView {...settingsProps} visibleSection="libraries" />
+      )}
+      {tab === 'integrations' && settingsProps && (
+        <SettingsView {...settingsProps} visibleSection="integrations" />
+      )}
+      {tab === 'appearance' && settingsProps && (
+        <SettingsView {...settingsProps} visibleSection="appearance" />
       )}
     </div>
   );

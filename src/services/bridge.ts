@@ -28,6 +28,7 @@ import {
   ServerConfigResponse,
   ServerDirectoryConfig,
   ShortsCreatorFeed,
+  ShortsFeedVideo,
   TranscodeQuality,
   TranscodeTestResponse,
   TranscodingConfig,
@@ -186,7 +187,11 @@ async function bridgeFetch<T>(
   return (await response.json()) as T;
 }
 
-export async function saveServerBridgeConfig(url: string, token?: string): Promise<void> {
+export async function saveServerBridgeConfig(
+  url: string,
+  token?: string,
+  options?: { clearToken?: boolean; bridgeSettings?: Partial<BridgeSettings> }
+): Promise<void> {
   try {
     await fetch('/api/admin/bridge', {
       method: 'POST',
@@ -194,6 +199,8 @@ export async function saveServerBridgeConfig(url: string, token?: string): Promi
       body: JSON.stringify({
         url: normalizeServerUrl(url),
         ...(token !== undefined && token.trim() ? { token: token.trim() } : {}),
+        ...(options?.clearToken ? { clearToken: true } : {}),
+        ...(options?.bridgeSettings ? { bridgeSettings: options.bridgeSettings } : {}),
       }),
     });
   } catch {
@@ -208,12 +215,12 @@ export async function fetchServerConfig(): Promise<ServerConfigResponse> {
 }
 
 export async function saveServerConfig(
-  config: Partial<ServerDirectoryConfig>
+  config: Partial<ServerDirectoryConfig> & { clearBridgeToken?: boolean; skipScan?: boolean }
 ): Promise<{
   ok: boolean;
   config: ServerDirectoryConfig;
   configPath?: string;
-  catalog: ServerCatalogResponse;
+  catalog: ServerCatalogResponse | null;
 }> {
   const res = await fetch('/api/server/config', {
     method: 'POST',
@@ -234,7 +241,7 @@ export async function saveServerConfig(
     ok: boolean;
     config: ServerDirectoryConfig;
     configPath?: string;
-    catalog: ServerCatalogResponse;
+    catalog: ServerCatalogResponse | null;
   };
 }
 
@@ -1476,6 +1483,64 @@ export async function fetchShortsCreatorFeed(
   return data;
 }
 
+export async function fetchServerShortsFeeds(): Promise<ShortsCreatorFeed[]> {
+  try {
+    const res = await fetch('/api/shorts/feeds');
+    if (!res.ok) return [];
+    const data = (await res.json()) as { feeds?: ShortsCreatorFeed[] };
+    return Array.isArray(data.feeds) ? data.feeds : [];
+  } catch {
+    return [];
+  }
+}
+
+export async function syncServerShortsFeeds(feeds: ShortsCreatorFeed[]): Promise<void> {
+  try {
+    await fetch('/api/shorts/feeds', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ feeds }),
+    });
+  } catch {
+    // Offline fallback stays in localStorage
+  }
+}
+
+export async function resolveOnlineShortUrl(url: string): Promise<{
+  video: ShortsFeedVideo;
+  creatorName: string;
+  creatorHandle: string;
+}> {
+  const res = await fetch(`/api/shorts/resolve-url?url=${encodeURIComponent(url.trim())}`);
+  const data = (await res.json().catch(() => ({}))) as Partial<ShortsFeedVideo> & {
+    video?: ShortsFeedVideo;
+    creatorName?: string;
+    creatorHandle?: string;
+    error?: string;
+  };
+  const resolvedVideo: ShortsFeedVideo | null =
+    data.video ||
+    (data.videoId && data.url
+      ? {
+          videoId: data.videoId,
+          title: data.title || 'Online Short',
+          thumbnailUrl: data.thumbnailUrl || '',
+          url: data.url,
+          platform: data.platform || 'gallery',
+          streamUrl: data.streamUrl,
+          embedUrl: data.embedUrl,
+        }
+      : null);
+  if (!res.ok || !resolvedVideo) {
+    throw new Error(data.error || `Could not resolve Short/Reel URL (${res.status})`);
+  }
+  return {
+    video: resolvedVideo,
+    creatorName: data.creatorName || 'Social Creator',
+    creatorHandle: data.creatorHandle || '@creator',
+  };
+}
+
 export async function fetchServerYouTubeChannels(): Promise<YouTubeChannel[]> {
   try {
     const res = await fetch('/api/youtube/channels');
@@ -1513,4 +1578,53 @@ export async function syncServerYouTubeChannels(channels: YouTubeChannel[]): Pro
     // Offline fallback stays in localStorage
   }
 }
+
+export interface YouTubeChannelSearchMatch {
+  channelId: string;
+  title: string;
+  handle: string;
+  avatarUrl: string;
+  subscriberText?: string;
+  description?: string;
+  url: string;
+}
+
+export async function searchYouTubeChannels(query: string): Promise<YouTubeChannelSearchMatch[]> {
+  const q = query.trim();
+  if (!q) return [];
+  const res = await fetch(`/api/youtube/search?q=${encodeURIComponent(q)}`);
+  if (!res.ok) return [];
+  const data = (await res.json()) as { results?: YouTubeChannelSearchMatch[] };
+  return Array.isArray(data.results) ? data.results : [];
+}
+
+export interface DiscoveredShortItem {
+  videoId: string;
+  title: string;
+  publishedAt?: string;
+  thumbnailUrl: string;
+  url: string;
+  streamUrl?: string;
+  embedUrl?: string;
+  viewsText?: string;
+  platform: 'youtube' | 'tiktok' | 'instagram';
+  creatorName: string;
+  creatorHandle: string;
+  creatorAvatarUrl?: string;
+  channelId?: string;
+  channelUrl?: string;
+}
+
+export async function fetchDiscoverShorts(
+  platform: 'all' | 'youtube' | 'tiktok' | 'instagram' = 'all',
+  refresh = false
+): Promise<DiscoveredShortItem[]> {
+  const params = new URLSearchParams({ platform });
+  if (refresh) params.set('refresh', '1');
+  const res = await fetch(`/api/shorts/discover?${params.toString()}`);
+  if (!res.ok) return [];
+  const data = (await res.json()) as { items?: DiscoveredShortItem[] };
+  return Array.isArray(data.items) ? data.items : [];
+}
+
 
