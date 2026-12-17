@@ -170,7 +170,7 @@ type UnifiedShortEntry =
       topic?: string;
     };
 
-export const ShortsView: React.FC<ShortsViewProps> = ({
+export const ShortsView: React.FC<ShortsViewProps> = React.memo(({
   items,
   hasGalleryDir,
   youtubeShortsCount = 0,
@@ -204,6 +204,8 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
 
   const [activeTab, setActiveTab] = useState<ShortsSectionTab>('shorts');
   const [shortsLayout, setShortsLayout] = useState<'feed' | 'grid'>('feed');
+  const [gridVisibleCount, setGridVisibleCount] = useState(60);
+  const [photosVisibleCount, setPhotosVisibleCount] = useState(80);
   const [aspectFilter, setAspectFilter] = useState<'all' | 'portrait' | 'landscape'>('all');
   const [sourceFilter, setSourceFilter] = useState<ShortsSourceFilter>('all');
   const [shortsSearch, setShortsSearch] = useState('');
@@ -211,6 +213,11 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
     'all' | 'youtube' | 'tiktok' | 'instagram' | 'reddit' | 'vimeo' | 'rss' | 'local'
   >('all');
   const [creatorFilterKey, setCreatorFilterKey] = useState<string | null>(null);
+
+  useEffect(() => {
+    setGridVisibleCount(60);
+    setPhotosVisibleCount(80);
+  }, [shortsSearch, platformFilter, sourceFilter, aspectFilter, creatorFilterKey, activeTab]);
   const [likedIds, setLikedIds] = useState<string[]>(() => {
     if (Array.isArray(shortsPreferences?.likedIds)) return shortsPreferences.likedIds;
     try {
@@ -2054,6 +2061,18 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
               >
                 {filteredShorts.map((entry, idx) => {
                   const isActive = idx === activeIndex;
+                  if (Math.abs(idx - activeIndex) > 2) {
+                    return (
+                      <div
+                        key={entry.uid}
+                        data-index={idx}
+                        ref={(el) => {
+                          slideRefs.current[idx] = el;
+                        }}
+                        className="h-full w-full snap-start shrink-0"
+                      />
+                    );
+                  }
                   const isLiked = likedSet.has(entry.uid);
                   const creator = entry.creator;
                   const badge = getPlatformBadge(creator);
@@ -2616,8 +2635,9 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
             </div>
           ) : (
             /* 9:16 Unified Shorts Grid (Local + Online YouTube Shorts) */
+            <>
             <div className="grid grid-cols-2 gap-3.5 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5">
-              {filteredShorts.map((entry, idx) => {
+              {filteredShorts.slice(0, gridVisibleCount).map((entry, idx) => {
                 const creator = entry.creator;
                 const badge = getPlatformBadge(creator);
                 const isLiked = likedSet.has(entry.uid);
@@ -2651,7 +2671,7 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
                             </div>
                           )}
                           <span
-                            className={`absolute top-2 left-2 inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-semibold backdrop-blur-sm ${badge.cls}`}
+                            className={`absolute top-2 left-2 inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-semibold ${badge.cls}`}
                           >
                             <Play size={10} fill="currentColor" />
                             {entry.isDiscovered ? `Unlisted · ${badge.label}` : badge.label}
@@ -2715,10 +2735,10 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
                           e.stopPropagation();
                           toggleLikeShort(entry.uid);
                         }}
-                        className={`absolute top-2 right-2 flex h-9 w-9 items-center justify-center rounded-full backdrop-blur-md transition-colors ${
+                        className={`absolute top-2 right-2 flex h-9 w-9 items-center justify-center rounded-full transition-colors ${
                           isLiked
                             ? 'bg-[#EC4899] text-white'
-                            : 'bg-black/75 text-[#CBD5E1] hover:bg-[#EC4899] hover:text-white'
+                            : 'bg-black/80 text-[#CBD5E1] hover:bg-[#EC4899] hover:text-white'
                         }`}
                       >
                         <Heart size={13} fill={isLiked ? 'currentColor' : 'none'} />
@@ -2731,7 +2751,7 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
                 const cleanTitle = entry.title;
                 const thumbSrc = item.thumbUrl || item.artworkUrl;
                 return (
-                  <div key={entry.uid} className="group relative text-left">
+                  <div key={entry.uid} className="cv-auto group relative text-left">
                     <button
                       type="button"
                       onClick={() => {
@@ -2756,7 +2776,7 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
                           </div>
                         )}
 
-                        <span className={`absolute top-2 left-2 inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-semibold backdrop-blur-sm ${badge.cls}`}>
+                        <span className={`absolute top-2 left-2 inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-semibold ${badge.cls}`}>
                           <Play size={10} fill="currentColor" />
                           {badge.label}
                         </span>
@@ -2785,10 +2805,10 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
                         e.stopPropagation();
                         toggleLikeShort(entry.uid);
                       }}
-                      className={`absolute top-2 right-2 flex h-9 w-9 items-center justify-center rounded-full backdrop-blur-md transition-colors ${
+                      className={`absolute top-2 right-2 flex h-9 w-9 items-center justify-center rounded-full transition-colors ${
                         isLiked
                           ? 'bg-[#EC4899] text-white'
-                          : 'bg-black/75 text-[#CBD5E1] hover:bg-[#EC4899] hover:text-white'
+                          : 'bg-black/80 text-[#CBD5E1] hover:bg-[#EC4899] hover:text-white'
                       }`}
                     >
                       <Heart size={13} fill={isLiked ? 'currentColor' : 'none'} />
@@ -2802,7 +2822,7 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
                           e.stopPropagation();
                           onEditMetadata(item);
                         }}
-                        className="absolute top-12 right-2 flex h-9 w-9 items-center justify-center rounded-full bg-black/75 text-[#CBD5E1] opacity-90 backdrop-blur-md transition-opacity hover:bg-[#EC4899] hover:text-white sm:opacity-0 sm:group-hover:opacity-100"
+                        className="absolute top-12 right-2 flex h-9 w-9 items-center justify-center rounded-full bg-black/80 text-[#CBD5E1] opacity-90 transition-opacity hover:bg-[#EC4899] hover:text-white sm:opacity-0 sm:group-hover:opacity-100"
                       >
                         <Edit3 size={13} />
                       </button>
@@ -2811,6 +2831,18 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
                 );
               })}
             </div>
+            {filteredShorts.length > gridVisibleCount && (
+              <div className="mt-5 flex justify-center">
+                <button
+                  type="button"
+                  onClick={() => setGridVisibleCount((n) => n + 60)}
+                  className="rounded-xl border border-[#1E293B] bg-[#111622] px-5 py-2.5 text-xs font-semibold text-[#F1F5F9] hover:border-[#EC4899]/60 hover:bg-[#161D2D]"
+                >
+                  Show More ({filteredShorts.length - gridVisibleCount} remaining)
+                </button>
+              </div>
+            )}
+            </>
           )}
         </div>
       )}
@@ -3430,11 +3462,12 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
             </button>
           </div>
         ) : (
+          <>
           <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5">
-            {filteredPhotos.map((item) => {
+            {filteredPhotos.slice(0, photosVisibleCount).map((item) => {
               const cleanTitle = getCleanMediaTitle(item);
               return (
-                <div key={item.id} className="group relative text-left">
+                <div key={item.id} className="cv-auto group relative text-left">
                   <button
                     type="button"
                     onClick={() => setLightboxImage(item)}
@@ -3445,6 +3478,7 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
                         src={item.artworkUrl || item.streamUrl}
                         alt={cleanTitle}
                         loading="lazy"
+                        decoding="async"
                         referrerPolicy="no-referrer"
                         className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-105"
                       />
@@ -3461,7 +3495,7 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
                       e.stopPropagation();
                       void handleInspectSpecs(item);
                     }}
-                    className="absolute top-2 right-2 flex h-8 w-8 items-center justify-center rounded-full bg-black/75 text-[#CBD5E1] opacity-90 backdrop-blur-md transition-opacity hover:bg-[#EC4899] hover:text-white sm:opacity-0 sm:group-hover:opacity-100"
+                    className="absolute top-2 right-2 flex h-8 w-8 items-center justify-center rounded-full bg-black/80 text-[#CBD5E1] opacity-90 transition-opacity hover:bg-[#EC4899] hover:text-white sm:opacity-0 sm:group-hover:opacity-100"
                   >
                     <Activity size={13} />
                   </button>
@@ -3469,6 +3503,18 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
               );
             })}
           </div>
+          {filteredPhotos.length > photosVisibleCount && (
+            <div className="mt-5 flex justify-center">
+              <button
+                type="button"
+                onClick={() => setPhotosVisibleCount((n) => n + 80)}
+                className="rounded-xl border border-[#1E293B] bg-[#111622] px-5 py-2.5 text-xs font-semibold text-[#F1F5F9] hover:border-[#EC4899]/60 hover:bg-[#161D2D]"
+              >
+                Show More ({filteredPhotos.length - photosVisibleCount} remaining)
+              </button>
+            </div>
+          )}
+          </>
         )
       )}
 
@@ -3790,4 +3836,4 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
       )}
     </div>
   );
-};
+});

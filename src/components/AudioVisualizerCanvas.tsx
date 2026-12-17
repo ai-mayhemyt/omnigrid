@@ -156,14 +156,26 @@ export const AudioVisualizerCanvas: React.FC<AudioVisualizerCanvasProps> = ({
         }
       }
 
-      if (isPlaying && !prefersReducedMotion) {
+      if (isPlaying && !prefersReducedMotion && !document.hidden) {
         rafId = window.requestAnimationFrame(drawFrame);
       }
     };
 
+    const onVisibilityChange = () => {
+      if (!document.hidden && isPlaying && !prefersReducedMotion) {
+        if (rafId) window.cancelAnimationFrame(rafId);
+        rafId = window.requestAnimationFrame(drawFrame);
+      } else if (document.hidden && rafId) {
+        window.cancelAnimationFrame(rafId);
+        rafId = 0;
+      }
+    };
+
+    document.addEventListener('visibilitychange', onVisibilityChange);
     drawFrame();
 
     return () => {
+      document.removeEventListener('visibilitychange', onVisibilityChange);
       if (rafId) window.cancelAnimationFrame(rafId);
     };
   }, [analyserRef, isPlaying, mode, accentColor, secondaryColor]);

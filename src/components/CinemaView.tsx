@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
   Check,
@@ -50,7 +50,7 @@ interface CinemaViewProps {
   onRefreshMetadata?: () => void;
 }
 
-export const CinemaView: React.FC<CinemaViewProps> = ({
+export const CinemaView: React.FC<CinemaViewProps> = React.memo(({
   mode = 'all',
   titleOverride,
   items,
@@ -67,6 +67,7 @@ export const CinemaView: React.FC<CinemaViewProps> = ({
   onRefreshMetadata,
 }) => {
   const [hoveredId, setHoveredId] = useState<string | null>(null);
+  const hoverTimerRef = useRef<number | null>(null);
   const [search, setSearch] = useState('');
   const [watchFilter, setWatchFilter] = useState<'all' | 'unwatched' | 'in_progress' | 'watched'>('all');
   const [selectedGenre, setSelectedGenre] = useState<string>('all');
@@ -78,10 +79,21 @@ export const CinemaView: React.FC<CinemaViewProps> = ({
   const [thumbLayout, setThumbLayout] = useState<'poster' | 'landscape'>(
     mode === 'movies' ? 'poster' : mode === 'tv' ? 'poster' : 'landscape'
   );
+  const [gridVisibleCount, setGridVisibleCount] = useState(60);
   const [selectedSeriesKey, setSelectedSeriesKey] = useState<string | null>(null);
   const [selectedSeasonNum, setSelectedSeasonNum] = useState<number | null>(null);
   const [selectedBoxsetKey, setSelectedBoxsetKey] = useState<string | null>(null);
   const [logoFailed, setLogoFailed] = useState(false);
+
+  useEffect(() => {
+    setGridVisibleCount(60);
+  }, [search, watchFilter, selectedGenre, selectedEra, minRating, sortBy, mode, viewMode]);
+
+  useEffect(() => {
+    return () => {
+      if (hoverTimerRef.current) window.clearTimeout(hoverTimerRef.current);
+    };
+  }, []);
 
   const availableGenres = useMemo(() => {
     const set = new Set<string>();
@@ -336,9 +348,19 @@ export const CinemaView: React.FC<CinemaViewProps> = ({
     return (
       <div
         key={item.id}
-        onMouseEnter={() => hoverPreviews && setHoveredId(item.id)}
-        onMouseLeave={() => setHoveredId((prev) => (prev === item.id ? null : prev))}
-        className={`group relative ${widthClass} shrink-0 text-left`}
+        onMouseEnter={() => {
+          if (!hoverPreviews) return;
+          if (hoverTimerRef.current) window.clearTimeout(hoverTimerRef.current);
+          hoverTimerRef.current = window.setTimeout(() => setHoveredId(item.id), 350);
+        }}
+        onMouseLeave={() => {
+          if (hoverTimerRef.current) {
+            window.clearTimeout(hoverTimerRef.current);
+            hoverTimerRef.current = null;
+          }
+          setHoveredId((prev) => (prev === item.id ? null : prev));
+        }}
+        className={`cv-auto group relative ${widthClass} shrink-0 text-left`}
       >
         <button
           type="button"
@@ -1429,11 +1451,22 @@ export const CinemaView: React.FC<CinemaViewProps> = ({
                 : 'grid grid-cols-2 gap-5 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5'
             }
           >
-            {filteredItems.map((item) => renderVideoCard(item))}
+            {filteredItems.slice(0, gridVisibleCount).map((item) => renderVideoCard(item))}
           </div>
+          {filteredItems.length > gridVisibleCount && (
+            <div className="flex justify-center pt-2">
+              <button
+                type="button"
+                onClick={() => setGridVisibleCount((n) => n + 60)}
+                className="rounded-xl border border-[#1E293B] bg-[#111622] px-5 py-2.5 text-xs font-semibold text-[#F1F5F9] hover:border-[#2563EB]/60 hover:bg-[#161D2D]"
+              >
+                Show More ({filteredItems.length - gridVisibleCount} remaining)
+              </button>
+            </div>
+          )}
         </div>
       )}
     </div>
   );
-};
+});
 

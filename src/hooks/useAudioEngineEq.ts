@@ -251,6 +251,7 @@ export function useAudioEngineEq(
 
     const buf = new Uint8Array(analyserRef.current.fftSize);
     let silentTicks = 0;
+    let isBoosting = false;
     const baseRate = el.playbackRate <= 1.7 ? el.playbackRate : 1;
 
     const timer = window.setInterval(() => {
@@ -264,18 +265,20 @@ export function useAudioEngineEq(
       const rms = Math.sqrt(sum / buf.length);
       if (rms < 0.014) {
         silentTicks++;
-        if (silentTicks >= 3) {
+        if (silentTicks >= 3 && !isBoosting) {
           audioRef.current.playbackRate = 1.85;
+          isBoosting = true;
           setSilenceBoosting(true);
         }
       } else {
         silentTicks = 0;
-        if (audioRef.current.playbackRate > 1.7) {
+        if (audioRef.current.playbackRate > 1.7 || isBoosting) {
           audioRef.current.playbackRate = baseRate;
+          isBoosting = false;
           setSilenceBoosting(false);
         }
       }
-    }, 180);
+    }, 220);
 
     return () => {
       window.clearInterval(timer);
@@ -284,7 +287,7 @@ export function useAudioEngineEq(
       }
       setSilenceBoosting(false);
     };
-  }, [audioRef, activeDeckKey, eqSettings.silenceSkip, isPlaying, silenceBoosting]);
+  }, [audioRef, activeDeckKey, eqSettings.silenceSkip, isPlaying]);
 
   // Sleep timer tick
   useEffect(() => {

@@ -60,39 +60,71 @@ export function useTvGamepadNav(enabled: boolean) {
       }
     };
 
-    // Poll standard Gamepad API (Xbox / PlayStation / 8BitDo / Bluetooth controllers)
+    // Poll standard Gamepad API only while a controller is connected
     let lastActionAt = 0;
-    const rafTimer = window.setInterval(() => {
-      const pads = navigator.getGamepads?.() || [];
-      const pad = pads.find((p) => p && p.connected);
-      if (!pad) return;
-      const now = Date.now();
-      if (now - lastActionAt < 180) return;
+    let rafTimer: number | null = null;
 
-      const axX = pad.axes[0] || 0;
-      const axY = pad.axes[1] || 0;
-      if (pad.buttons[12]?.pressed || axY < -0.65) {
-        lastActionAt = now;
-        moveFocus('up');
-      } else if (pad.buttons[13]?.pressed || axY > 0.65) {
-        lastActionAt = now;
-        moveFocus('down');
-      } else if (pad.buttons[14]?.pressed || axX < -0.65) {
-        lastActionAt = now;
-        moveFocus('left');
-      } else if (pad.buttons[15]?.pressed || axX > 0.65) {
-        lastActionAt = now;
-        moveFocus('right');
-      } else if (pad.buttons[0]?.pressed) {
-        lastActionAt = now;
-        const active = document.activeElement as HTMLElement | null;
-        active?.click();
+    const hasConnectedGamepad = () => {
+      const pads = navigator.getGamepads?.() || [];
+      return pads.some((p) => Boolean(p && p.connected));
+    };
+
+    const startPolling = () => {
+      if (rafTimer !== null) return;
+      rafTimer = window.setInterval(() => {
+        const pads = navigator.getGamepads?.() || [];
+        const pad = pads.find((p) => p && p.connected);
+        if (!pad) {
+          if (rafTimer !== null) {
+            window.clearInterval(rafTimer);
+            rafTimer = null;
+          }
+          return;
+        }
+        const now = Date.now();
+        if (now - lastActionAt < 180) return;
+
+        const axX = pad.axes[0] || 0;
+        const axY = pad.axes[1] || 0;
+        if (pad.buttons[12]?.pressed || axY < -0.65) {
+          lastActionAt = now;
+          moveFocus('up');
+        } else if (pad.buttons[13]?.pressed || axY > 0.65) {
+          lastActionAt = now;
+          moveFocus('down');
+        } else if (pad.buttons[14]?.pressed || axX < -0.65) {
+          lastActionAt = now;
+          moveFocus('left');
+        } else if (pad.buttons[15]?.pressed || axX > 0.65) {
+          lastActionAt = now;
+          moveFocus('right');
+        } else if (pad.buttons[0]?.pressed) {
+          lastActionAt = now;
+          const active = document.activeElement as HTMLElement | null;
+          active?.click();
+        }
+      }, 90);
+    };
+
+    const onGamepadConnected = () => startPolling();
+    const onGamepadDisconnected = () => {
+      if (!hasConnectedGamepad() && rafTimer !== null) {
+        window.clearInterval(rafTimer);
+        rafTimer = null;
       }
-    }, 80);
+    };
+
+    window.addEventListener('gamepadconnected', onGamepadConnected);
+    window.addEventListener('gamepaddisconnected', onGamepadDisconnected);
+    if (hasConnectedGamepad()) {
+      startPolling();
+    }
 
     return () => {
       document.documentElement.classList.remove('tv-mode');
-      window.clearInterval(rafTimer);
+      window.removeEventListener('gamepadconnected', onGamepadConnected);
+      window.removeEventListener('gamepaddisconnected', onGamepadDisconnected);
+      if (rafTimer !== null) window.clearInterval(rafTimer);
     };
   }, [enabled]);
 }

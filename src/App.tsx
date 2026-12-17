@@ -430,7 +430,24 @@ export default function App() {
 
   const [audioSession, setAudioSession] = useState<ActiveAudioSession | null>(null);
   const [isAudioPlaying, setIsAudioPlaying] = useState(false);
-  const [audioCurrentTime, setAudioCurrentTime] = useState(0);
+  const audioTimeRef = useRef(0);
+  const audioTimeListenersRef = useRef<Set<(sec: number) => void>>(new Set());
+  const lastAudioTimeEmitAtRef = useRef(0);
+  const lastAudiobookProgressSavedAtRef = useRef(0);
+  const getAudioTime = useCallback(() => audioTimeRef.current, []);
+  const subscribeAudioTime = useCallback((listener: (sec: number) => void) => {
+    audioTimeListenersRef.current.add(listener);
+    return () => {
+      audioTimeListenersRef.current.delete(listener);
+    };
+  }, []);
+  const emitAudioTime = useCallback((sec: number, force = false) => {
+    audioTimeRef.current = sec;
+    const now = performance.now();
+    if (!force && now - lastAudioTimeEmitAtRef.current < 240) return;
+    lastAudioTimeEmitAtRef.current = now;
+    audioTimeListenersRef.current.forEach((fn) => fn(sec));
+  }, []);
   const [audioDuration, setAudioDuration] = useState(0);
   const [audioVolume, setAudioVolume] = useState(0.9);
   const [audioMuted, setAudioMuted] = useState(false);
@@ -604,16 +621,56 @@ export default function App() {
     localStorage.setItem(STORAGE_KEYS.TV_MODE, String(tvMode));
   }, [tvMode]);
 
-  useEffect(() => {
-    localStorage.setItem(
-      STORAGE_KEYS.YT_FOLDER_OVERRIDES,
-      JSON.stringify(ytFolderChannelOverrides)
-    );
-  }, [ytFolderChannelOverrides]);
+  const pendingStorageWritesRef = useRef<Map<string, () => string>>(new Map());
+  const storageFlushTimersRef = useRef<Map<string, number>>(new Map());
+
+  const scheduleStorageJsonWrite = useCallback((key: string, value: unknown, delayMs = 700) => {
+    pendingStorageWritesRef.current.set(key, () => JSON.stringify(value));
+    const prevTimer = storageFlushTimersRef.current.get(key);
+    if (prevTimer) window.clearTimeout(prevTimer);
+    const timer = window.setTimeout(() => {
+      storageFlushTimersRef.current.delete(key);
+      const serialize = pendingStorageWritesRef.current.get(key);
+      pendingStorageWritesRef.current.delete(key);
+      if (!serialize) return;
+      try {
+        localStorage.setItem(key, serialize());
+      } catch {
+        // Ignore storage quota errors
+      }
+    }, delayMs);
+    storageFlushTimersRef.current.set(key, timer);
+  }, []);
 
   useEffect(() => {
-    localStorage.setItem(STORAGE_KEYS.YT_VIDEO_OVERRIDES, JSON.stringify(ytVideoChannelOverrides));
-  }, [ytVideoChannelOverrides]);
+    const flushPendingWrites = () => {
+      storageFlushTimersRef.current.forEach((timerId) => window.clearTimeout(timerId));
+      storageFlushTimersRef.current.clear();
+      pendingStorageWritesRef.current.forEach((serialize, key) => {
+        try {
+          localStorage.setItem(key, serialize());
+        } catch {
+          // Ignore
+        }
+      });
+      pendingStorageWritesRef.current.clear();
+    };
+    window.addEventListener('pagehide', flushPendingWrites);
+    window.addEventListener('beforeunload', flushPendingWrites);
+    return () => {
+      window.removeEventListener('pagehide', flushPendingWrites);
+      window.removeEventListener('beforeunload', flushPendingWrites);
+      flushPendingWrites();
+    };
+  }, []);
+
+  useEffect(() => {
+    scheduleStorageJsonWrite(STORAGE_KEYS.YT_FOLDER_OVERRIDES, ytFolderChannelOverrides, 500);
+  }, [ytFolderChannelOverrides, scheduleStorageJsonWrite]);
+
+  useEffect(() => {
+    scheduleStorageJsonWrite(STORAGE_KEYS.YT_VIDEO_OVERRIDES, ytVideoChannelOverrides, 500);
+  }, [ytVideoChannelOverrides, scheduleStorageJsonWrite]);
 
   // Ambient Idle Screensaver timer
   useEffect(() => {
@@ -634,51 +691,51 @@ export default function App() {
     };
   }, [screensaverMinutes, activeVideo]);
 
-  // Save settings, progress, custom stations, YouTube & Live TV cache
+  // Save settings, progress, custom stations, YouTube & Live TV cache (debounced to keep main thread responsive)
   useEffect(() => {
-    localStorage.setItem(STORAGE_KEYS.BRIDGE, JSON.stringify(bridgeSettings));
-  }, [bridgeSettings]);
+    scheduleStorageJsonWrite(STORAGE_KEYS.BRIDGE, bridgeSettings, 400);
+  }, [bridgeSettings, scheduleStorageJsonWrite]);
 
   useEffect(() => {
-    localStorage.setItem(STORAGE_KEYS.PROGRESS, JSON.stringify(progressMap));
-  }, [progressMap]);
+    scheduleStorageJsonWrite(STORAGE_KEYS.PROGRESS, progressMap, 900);
+  }, [progressMap, scheduleStorageJsonWrite]);
 
   useEffect(() => {
-    localStorage.setItem(STORAGE_KEYS.READING, JSON.stringify(readingProgressMap));
-  }, [readingProgressMap]);
+    scheduleStorageJsonWrite(STORAGE_KEYS.READING, readingProgressMap, 900);
+  }, [readingProgressMap, scheduleStorageJsonWrite]);
 
   useEffect(() => {
-    localStorage.setItem(STORAGE_KEYS.CUSTOM_RADIO, JSON.stringify(customStations));
-  }, [customStations]);
+    scheduleStorageJsonWrite(STORAGE_KEYS.CUSTOM_RADIO, customStations, 600);
+  }, [customStations, scheduleStorageJsonWrite]);
 
   useEffect(() => {
-    localStorage.setItem(STORAGE_KEYS.HIDDEN_RADIO, JSON.stringify(hiddenRadioIds));
-  }, [hiddenRadioIds]);
+    scheduleStorageJsonWrite(STORAGE_KEYS.HIDDEN_RADIO, hiddenRadioIds, 600);
+  }, [hiddenRadioIds, scheduleStorageJsonWrite]);
 
   useEffect(() => {
-    localStorage.setItem(STORAGE_KEYS.RADIO_LOGOS, JSON.stringify(radioLogoOverrides));
-  }, [radioLogoOverrides]);
+    scheduleStorageJsonWrite(STORAGE_KEYS.RADIO_LOGOS, radioLogoOverrides, 600);
+  }, [radioLogoOverrides, scheduleStorageJsonWrite]);
 
   useEffect(() => {
-    localStorage.setItem(STORAGE_KEYS.YOUTUBE_CHANNELS, JSON.stringify(youtubeChannels));
-  }, [youtubeChannels]);
+    scheduleStorageJsonWrite(STORAGE_KEYS.YOUTUBE_CHANNELS, youtubeChannels, 900);
+  }, [youtubeChannels, scheduleStorageJsonWrite]);
 
   useEffect(() => {
-    localStorage.setItem(STORAGE_KEYS.SHORTS_FEEDS, JSON.stringify(shortsCreatorFeeds));
+    scheduleStorageJsonWrite(STORAGE_KEYS.SHORTS_FEEDS, shortsCreatorFeeds, 700);
     if (!shortsFeedsHydratedRef.current) return;
     const t = window.setTimeout(() => {
       void syncServerShortsFeeds(shortsCreatorFeeds);
     }, 500);
     return () => window.clearTimeout(t);
-  }, [shortsCreatorFeeds]);
+  }, [shortsCreatorFeeds, scheduleStorageJsonWrite]);
 
   useEffect(() => {
-    localStorage.setItem(STORAGE_KEYS.LIVE_TV_CHANNELS, JSON.stringify(liveTvChannels));
-  }, [liveTvChannels]);
+    scheduleStorageJsonWrite(STORAGE_KEYS.LIVE_TV_CHANNELS, liveTvChannels, 900);
+  }, [liveTvChannels, scheduleStorageJsonWrite]);
 
   useEffect(() => {
-    localStorage.setItem(STORAGE_KEYS.LIVE_TV_PROGRAMS, JSON.stringify(liveTvPrograms));
-  }, [liveTvPrograms]);
+    scheduleStorageJsonWrite(STORAGE_KEYS.LIVE_TV_PROGRAMS, liveTvPrograms, 1000);
+  }, [liveTvPrograms, scheduleStorageJsonWrite]);
 
   // Restore saved browser-loaded local media + cached catalogs immediately across restarts
   useEffect(() => {
@@ -2284,7 +2341,7 @@ export default function App() {
         mode: 'radio',
         station,
       });
-      setAudioCurrentTime(0);
+      emitAudioTime(0, true);
       setAudioDuration(0);
 
       const idleEl = activeDeckRef.current === 'A' ? deckBRef.current : deckARef.current;
@@ -2502,8 +2559,8 @@ export default function App() {
     const el = audioRef.current;
     if (!el) return;
     el.currentTime = Math.max(0, timeSec);
-    setAudioCurrentTime(el.currentTime);
-  }, []);
+    emitAudioTime(el.currentTime, true);
+  }, [emitAudioTime]);
 
   const handleSkipDelta = useCallback((deltaSec: number) => {
     const el = audioRef.current;
@@ -2634,7 +2691,7 @@ export default function App() {
         nowPlayingTitle:
           activeVideo?.title || audioSession?.station?.name || audioSession?.item?.title || undefined,
         nowPlayingKind: activeVideo ? 'video' : audioSession?.mode || undefined,
-        positionSec: Math.round(audioCurrentTime),
+        positionSec: Math.round(audioTimeRef.current),
         paused: !(activeVideo || isAudioPlaying),
         volume: audioMuted ? 0 : audioVolume,
       });
@@ -3199,13 +3256,35 @@ export default function App() {
             if (activeDeckRef.current !== deckId) return;
             setIsAudioPlaying(false);
             updateMediaSessionPlaybackState('paused');
+            const el = audioRef.current;
+            if (
+              el &&
+              audioSession?.mode === 'audiobook' &&
+              audioSession.item &&
+              Number.isFinite(el.duration) &&
+              el.duration > 0
+            ) {
+              lastAudiobookProgressSavedAtRef.current = Date.now();
+              handleSaveProgress({
+                itemId: audioSession.item.id,
+                kind: 'audiobook',
+                title: audioSession.item.title,
+                subtitle: audioSession.item.artist || 'Audiobook',
+                artworkUrl: audioSession.item.artworkUrl,
+                positionSec: el.currentTime,
+                durationSec: el.duration,
+                updatedAt: Date.now(),
+              });
+            }
           }}
           onTimeUpdate={(e) => {
             if (activeDeckRef.current !== deckId) return;
             const el = e.currentTarget;
-            setAudioCurrentTime(el.currentTime);
+            emitAudioTime(el.currentTime);
             if (Number.isFinite(el.duration) && el.duration > 0) {
-              setAudioDuration(el.duration);
+              if (Math.abs(audioDuration - el.duration) > 0.5) {
+                setAudioDuration(el.duration);
+              }
               if (audioSession?.mode !== 'radio') {
                 updateMediaSessionPosition(el.duration, el.currentTime, el.playbackRate);
               }
@@ -3236,16 +3315,20 @@ export default function App() {
               Number.isFinite(el.duration) &&
               el.duration > 0
             ) {
-              handleSaveProgress({
-                itemId: audioSession.item.id,
-                kind: 'audiobook',
-                title: audioSession.item.title,
-                subtitle: audioSession.item.artist || 'Audiobook',
-                artworkUrl: audioSession.item.artworkUrl,
-                positionSec: el.currentTime,
-                durationSec: el.duration,
-                updatedAt: Date.now(),
-              });
+              const nowMs = Date.now();
+              if (nowMs - lastAudiobookProgressSavedAtRef.current >= 3000) {
+                lastAudiobookProgressSavedAtRef.current = nowMs;
+                handleSaveProgress({
+                  itemId: audioSession.item.id,
+                  kind: 'audiobook',
+                  title: audioSession.item.title,
+                  subtitle: audioSession.item.artist || 'Audiobook',
+                  artworkUrl: audioSession.item.artworkUrl,
+                  positionSec: el.currentTime,
+                  durationSec: el.duration,
+                  updatedAt: nowMs,
+                });
+              }
             }
           }}
           onEnded={() => {
@@ -4660,7 +4743,8 @@ export default function App() {
         session={audioSession}
         fallbackArtworkUrl={activeAudioFallbackArtwork}
         isPlaying={isAudioPlaying}
-        currentTime={audioCurrentTime}
+        getAudioTime={getAudioTime}
+        subscribeAudioTime={subscribeAudioTime}
         duration={audioDuration}
         volume={audioVolume}
         muted={audioMuted}
@@ -4714,7 +4798,8 @@ export default function App() {
         nowPlaying={radioNowPlaying}
         fallbackArtworkUrl={activeAudioFallbackArtwork}
         isPlaying={isAudioPlaying}
-        currentTime={audioCurrentTime}
+        getAudioTime={getAudioTime}
+        subscribeAudioTime={subscribeAudioTime}
         duration={audioDuration}
         volume={audioVolume}
         muted={audioMuted}

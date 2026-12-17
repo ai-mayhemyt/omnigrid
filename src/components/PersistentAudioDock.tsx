@@ -27,7 +27,9 @@ interface PersistentAudioDockProps {
   nowPlaying: RadioNowPlaying | null;
   fallbackArtworkUrl?: string;
   isPlaying: boolean;
-  currentTime: number;
+  currentTime?: number;
+  getAudioTime?: () => number;
+  subscribeAudioTime?: (listener: (sec: number) => void) => () => void;
   duration: number;
   volume: number;
   muted: boolean;
@@ -57,12 +59,14 @@ interface PersistentAudioDockProps {
   onClose: () => void;
 }
 
-export const PersistentAudioDock: React.FC<PersistentAudioDockProps> = ({
+export const PersistentAudioDock: React.FC<PersistentAudioDockProps> = React.memo(({
   session,
   nowPlaying,
   fallbackArtworkUrl,
   isPlaying,
-  currentTime,
+  currentTime: currentTimeProp = 0,
+  getAudioTime,
+  subscribeAudioTime,
   duration,
   volume,
   muted,
@@ -93,7 +97,21 @@ export const PersistentAudioDock: React.FC<PersistentAudioDockProps> = ({
 }) => {
   const [showRemaining, setShowRemaining] = useState(false);
   const [showQueuePopover, setShowQueuePopover] = useState(false);
+  const [liveTime, setLiveTime] = useState<number>(() =>
+    getAudioTime ? getAudioTime() : currentTimeProp
+  );
   const queueContainerRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!subscribeAudioTime) {
+      setLiveTime(currentTimeProp);
+      return;
+    }
+    if (getAudioTime) setLiveTime(getAudioTime());
+    return subscribeAudioTime(setLiveTime);
+  }, [subscribeAudioTime, getAudioTime, currentTimeProp, session?.item?.id, session?.mode]);
+
+  const currentTime = subscribeAudioTime ? liveTime : currentTimeProp;
 
   useEffect(() => {
     if (!session || session.mode === 'radio' || !session.queue?.length) {
@@ -509,4 +527,4 @@ export const PersistentAudioDock: React.FC<PersistentAudioDockProps> = ({
       </div>
     </div>
   );
-};
+});

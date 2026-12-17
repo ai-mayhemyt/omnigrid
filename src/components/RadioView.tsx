@@ -1289,7 +1289,7 @@ export const RadioView: React.FC<RadioViewProps> = ({
                     }}
                     title={isFav ? 'Remove from Favorites' : 'Favorite Station'}
                     aria-label={isFav ? `Unfavorite ${station.name}` : `Favorite ${station.name}`}
-                    className={`absolute top-2.5 left-2.5 flex h-8 w-8 items-center justify-center rounded-full bg-black/75 backdrop-blur-md transition-opacity ${
+                    className={`absolute top-2.5 left-2.5 flex h-8 w-8 items-center justify-center rounded-full bg-black/80 transition-opacity ${
                       isFav
                         ? 'text-[#F59E0B] opacity-100'
                         : 'text-[#CBD5E1] opacity-85 hover:text-[#F59E0B] sm:opacity-0 sm:group-hover:opacity-100'
@@ -1308,7 +1308,7 @@ export const RadioView: React.FC<RadioViewProps> = ({
                       }}
                       title="Edit Station & Logo"
                       aria-label={`Edit ${station.name}`}
-                      className="flex h-8 w-8 items-center justify-center rounded-full bg-black/75 text-[#CBD5E1] backdrop-blur-md hover:text-[#F59E0B]"
+                      className="flex h-8 w-8 items-center justify-center rounded-full bg-black/80 text-[#CBD5E1] hover:text-[#F59E0B]"
                     >
                       <Edit3 size={13} />
                     </button>
@@ -1320,7 +1320,7 @@ export const RadioView: React.FC<RadioViewProps> = ({
                       }}
                       title="Delete Station"
                       aria-label={`Delete ${station.name}`}
-                      className="flex h-8 w-8 items-center justify-center rounded-full bg-black/75 text-[#CBD5E1] backdrop-blur-md hover:text-red-400"
+                      className="flex h-8 w-8 items-center justify-center rounded-full bg-black/80 text-[#CBD5E1] hover:text-red-400"
                     >
                       <Trash2 size={13} />
                     </button>

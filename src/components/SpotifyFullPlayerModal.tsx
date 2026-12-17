@@ -49,7 +49,9 @@ interface SpotifyFullPlayerModalProps {
   session: ActiveAudioSession | null;
   fallbackArtworkUrl?: string;
   isPlaying: boolean;
-  currentTime: number;
+  currentTime?: number;
+  getAudioTime?: () => number;
+  subscribeAudioTime?: (listener: (sec: number) => void) => () => void;
   duration: number;
   volume: number;
   muted: boolean;
@@ -89,12 +91,14 @@ interface SpotifyFullPlayerModalProps {
   onOpenAudioControls?: () => void;
 }
 
-export const SpotifyFullPlayerModal: React.FC<SpotifyFullPlayerModalProps> = ({
+export const SpotifyFullPlayerModal: React.FC<SpotifyFullPlayerModalProps> = React.memo(({
   isOpen,
   session,
   fallbackArtworkUrl,
   isPlaying,
-  currentTime,
+  currentTime: currentTimeProp = 0,
+  getAudioTime,
+  subscribeAudioTime,
   duration,
   volume,
   muted,
@@ -141,7 +145,22 @@ export const SpotifyFullPlayerModal: React.FC<SpotifyFullPlayerModalProps> = ({
   const [chapters, setChapters] = useState<MediaChapter[]>([]);
   const [bookmarks, setBookmarks] = useState<MediaBookmark[]>([]);
   const [lyricsAutoScroll, setLyricsAutoScroll] = useState(true);
+  const [liveTime, setLiveTime] = useState<number>(() =>
+    getAudioTime ? getAudioTime() : currentTimeProp
+  );
   const lyricRowRefs = useRef<Map<number, HTMLButtonElement>>(new Map());
+
+  useEffect(() => {
+    if (!isOpen) return;
+    if (!subscribeAudioTime) {
+      setLiveTime(currentTimeProp);
+      return;
+    }
+    if (getAudioTime) setLiveTime(getAudioTime());
+    return subscribeAudioTime(setLiveTime);
+  }, [isOpen, subscribeAudioTime, getAudioTime, currentTimeProp, session?.item?.id]);
+
+  const currentTime = subscribeAudioTime ? liveTime : currentTimeProp;
 
   const trackId = session?.item?.id;
   const trackIsLocal = session?.item?.isLocal;
@@ -1201,4 +1220,4 @@ export const SpotifyFullPlayerModal: React.FC<SpotifyFullPlayerModalProps> = ({
       )}
     </div>
   );
-};
+});

@@ -104,7 +104,7 @@ function normalizeName(val: string): string {
   return normalizeChannelToken(val);
 }
 
-export const YouTubeView: React.FC<YouTubeViewProps> = ({
+export const YouTubeView: React.FC<YouTubeViewProps> = React.memo(({
   channels,
   downloadedVideos,
   youtubeFolderHint,
@@ -165,7 +165,12 @@ export const YouTubeView: React.FC<YouTubeViewProps> = ({
   const [liveUrlInput, setLiveUrlInput] = useState('');
   const [recentSearch, setRecentSearch] = useState('');
   const [recentSort, setRecentSort] = useState<'recent' | 'title' | 'size'>('recent');
+  const [recentVisibleCount, setRecentVisibleCount] = useState(48);
   const [feedSearch, setFeedSearch] = useState('');
+
+  useEffect(() => {
+    setRecentVisibleCount(48);
+  }, [recentSearch, recentSort, tab]);
   const [feedChannelFilter, setFeedChannelFilter] = useState<string>('all');
   const [shortsFeedSearch, setShortsFeedSearch] = useState('');
   const [shortsChannelFilter, setShortsChannelFilter] = useState<string>('all');
@@ -1138,8 +1143,9 @@ export const YouTubeView: React.FC<YouTubeViewProps> = ({
                   No downloaded YouTube videos match &ldquo;{recentSearch}&rdquo;.
                 </div>
               ) : (
+                <>
                 <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
-                  {recentDownloadedVideos.map((item) => {
+                  {recentDownloadedVideos.slice(0, recentVisibleCount).map((item) => {
                     const resolvedCh = resolveVideoChannel(item);
                     const hasManualOverride = Boolean(videoChannelOverrides[item.id]);
                     const isSelected = selectedVideoIds.includes(item.id);
@@ -1147,7 +1153,7 @@ export const YouTubeView: React.FC<YouTubeViewProps> = ({
                       ? similarChannelIds.has(resolvedCh.channelId)
                       : false;
                     return (
-                      <div key={item.id} className="group flex flex-col justify-between text-left">
+                      <div key={item.id} className="cv-auto group flex flex-col justify-between text-left">
                         <button
                           type="button"
                           onClick={() =>
@@ -1239,6 +1245,18 @@ export const YouTubeView: React.FC<YouTubeViewProps> = ({
                     );
                   })}
                 </div>
+                {recentDownloadedVideos.length > recentVisibleCount && (
+                  <div className="flex justify-center pt-2">
+                    <button
+                      type="button"
+                      onClick={() => setRecentVisibleCount((n) => n + 48)}
+                      className="rounded-xl border border-[#1E293B] bg-[#111622] px-5 py-2.5 text-xs font-semibold text-[#F1F5F9] hover:border-[#EF4444]/60 hover:bg-[#161D2D]"
+                    >
+                      Show More ({recentDownloadedVideos.length - recentVisibleCount} remaining)
+                    </button>
+                  </div>
+                )}
+                </>
               )}
             </div>
           )}
@@ -3066,7 +3084,7 @@ export const YouTubeView: React.FC<YouTubeViewProps> = ({
       })()}
     </div>
   );
-};
+});
 
 interface ChannelProfileCardProps {
   channel: YouTubeChannel;

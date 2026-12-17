@@ -6921,11 +6921,17 @@ async function startServer() {
     };
   }
 
+  let activeCatalogScanPromise: Promise<any> | null = null;
+
   async function scanAllServerLibraries(config: ServerDirectoryConfig) {
-    serverFileIndex.clear();
-    siblingCoverDirCache.clear();
-    musicDirSiblingsIndex.clear();
-    musicAlbumSiblingsIndex.clear();
+    if (activeCatalogScanPromise) {
+      return activeCatalogScanPromise;
+    }
+    const runScan = async () => {
+      serverFileIndex.clear();
+      siblingCoverDirCache.clear();
+      musicDirSiblingsIndex.clear();
+      musicAlbumSiblingsIndex.clear();
     const getDirs = (
       single: string,
       multi?: string[]
@@ -7062,8 +7068,14 @@ async function startServer() {
       },
       errors,
     };
-    persistServerMediaSnapshot(catalogResult);
-    return catalogResult;
+      persistServerMediaSnapshot(catalogResult);
+      return catalogResult;
+    };
+
+    activeCatalogScanPromise = runScan().finally(() => {
+      activeCatalogScanPromise = null;
+    });
+    return activeCatalogScanPromise;
   }
 
   async function ensureServerIndexPopulated() {

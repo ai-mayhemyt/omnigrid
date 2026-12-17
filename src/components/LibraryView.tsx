@@ -84,7 +84,7 @@ interface EpubNoteEntry {
 
 const EPUB_NOTES_KEY = 'omnigrid_epub_notes_v1';
 
-export const LibraryView: React.FC<LibraryViewProps> = ({
+export const LibraryView: React.FC<LibraryViewProps> = React.memo(({
   initialFilter = 'all',
   books,
   audiobooks,
@@ -107,10 +107,15 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
   const [readStatusFilter, setReadStatusFilter] = useState<'all' | 'reading' | 'unstarted'>('all');
   const [sortBy, setSortBy] = useState<'default' | 'title' | 'recent' | 'size'>('default');
   const [search, setSearch] = useState('');
+  const [visibleCount, setVisibleCount] = useState(60);
 
   useEffect(() => {
     setFilter(initialFilter);
   }, [initialFilter]);
+
+  useEffect(() => {
+    setVisibleCount(60);
+  }, [filter, readStatusFilter, sortBy, search]);
 
   // Reader modal states
   const [activeEpub, setActiveEpub] = useState<MediaItem | null>(null);
@@ -700,8 +705,9 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
           </button>
         </div>
       ) : (
+        <>
         <div className="grid grid-cols-2 gap-5 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5">
-          {filtered.map((item) => {
+          {filtered.slice(0, visibleCount).map((item) => {
             const isAudio = item.kind === 'audiobook' || item.extension.toLowerCase() === '.m4b';
             const isCurrentAudio = isAudio && activeAudiobook?.id === item.id;
             const audioProg = progressMap[item.id];
@@ -715,7 +721,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
             const pinning = offlineDownloadingIds?.has(item.id) || false;
 
             return (
-              <div key={item.id} className="group relative flex flex-col text-left">
+              <div key={item.id} className="cv-auto group relative flex flex-col text-left">
                 {onToggleOffline && !item.isLocal && (
                   <button
                     type="button"
@@ -726,10 +732,10 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                     }}
                     title={pinned ? 'Pinned Offline (Click to Remove)' : 'Save Offline in Browser'}
                     aria-label={pinned ? `Remove ${item.title} from Offline Cache` : `Save ${item.title} Offline`}
-                    className={`absolute top-2.5 right-2.5 z-10 flex h-7 w-7 items-center justify-center rounded-full border backdrop-blur-md transition-colors ${
+                    className={`absolute top-2.5 right-2.5 z-10 flex h-7 w-7 items-center justify-center rounded-full border transition-colors ${
                       pinned
-                        ? 'border-emerald-400/50 bg-emerald-500/80 text-white'
-                        : 'border-white/15 bg-black/60 text-[#CBD5E1] opacity-0 group-hover:opacity-100 hover:text-white'
+                        ? 'border-emerald-400/50 bg-emerald-500/90 text-white'
+                        : 'border-white/15 bg-black/80 text-[#CBD5E1] opacity-0 group-hover:opacity-100 hover:text-white'
                     }`}
                   >
                     {pinning ? (
@@ -818,6 +824,18 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
             );
           })}
         </div>
+        {filtered.length > visibleCount && (
+          <div className="mt-6 flex justify-center">
+            <button
+              type="button"
+              onClick={() => setVisibleCount((n) => n + 60)}
+              className="rounded-xl border border-[#1E293B] bg-[#111622] px-5 py-2.5 text-xs font-semibold text-[#F1F5F9] hover:border-[#8B5CF6]/60 hover:bg-[#161D2D]"
+            >
+              Show More ({filtered.length - visibleCount} remaining)
+            </button>
+          </div>
+        )}
+        </>
       )}
 
       {/* EPUB Reader Modal */}
@@ -2010,4 +2028,4 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
       )}
     </div>
   );
-};
+});

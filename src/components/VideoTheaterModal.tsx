@@ -265,6 +265,8 @@ export const VideoTheaterModal: React.FC<VideoTheaterModalProps> = ({
   const [showShortcutsHelp, setShowShortcutsHelp] = useState(false);
   const [hotkeyToast, setHotkeyToast] = useState<string | null>(null);
   const autoCreditsTriggeredForIdRef = useRef<string | null>(null);
+  const lastProgressSavedAtRef = useRef<number>(0);
+  const lastProgressSavedItemIdRef = useRef<string | null>(null);
 
   // Mega-Suite: Bias Lighting, Clip/GIF/PNG Exporter & Watch Party Chat
   const [localBiasGlow, setLocalBiasGlow] = useState(biasLighting);
@@ -1185,16 +1187,24 @@ export const VideoTheaterModal: React.FC<VideoTheaterModalProps> = ({
       setUpNextCountdown(10);
     }
 
-    onSaveProgress({
-      itemId: activeVideo.id,
-      kind: 'cinema',
-      title: getCleanMediaTitle(activeVideo),
-      subtitle: activeVideo.seriesName || activeVideo.artist || '',
-      artworkUrl: activeVideo.thumbUrl || activeVideo.artworkUrl,
-      positionSec: absPos,
-      durationSec: totalDur,
-      updatedAt: Date.now(),
-    });
+    const nowMs = Date.now();
+    if (
+      lastProgressSavedItemIdRef.current !== activeVideo.id ||
+      nowMs - lastProgressSavedAtRef.current >= 3000
+    ) {
+      lastProgressSavedAtRef.current = nowMs;
+      lastProgressSavedItemIdRef.current = activeVideo.id;
+      onSaveProgress({
+        itemId: activeVideo.id,
+        kind: 'cinema',
+        title: getCleanMediaTitle(activeVideo),
+        subtitle: activeVideo.seriesName || activeVideo.artist || '',
+        artworkUrl: activeVideo.thumbUrl || activeVideo.artworkUrl,
+        positionSec: absPos,
+        durationSec: totalDur,
+        updatedAt: nowMs,
+      });
+    }
   };
 
   const handleVideoError = () => {
@@ -2778,14 +2788,45 @@ export const VideoTheaterModal: React.FC<VideoTheaterModalProps> = ({
               }}
               onPause={() => {
                 setIsPaused(true);
+                const el = videoRef.current;
+                if (el && Number.isFinite(el.duration) && el.duration > 0) {
+                  const absPos = isTranscoding ? seekOffsetSec + el.currentTime : el.currentTime;
+                  lastProgressSavedAtRef.current = Date.now();
+                  lastProgressSavedItemIdRef.current = activeVideo.id;
+                  onSaveProgress({
+                    itemId: activeVideo.id,
+                    kind: 'cinema',
+                    title: getCleanMediaTitle(activeVideo),
+                    subtitle: activeVideo.seriesName || activeVideo.artist || '',
+                    artworkUrl: activeVideo.thumbUrl || activeVideo.artworkUrl,
+                    positionSec: absPos,
+                    durationSec: probeInfo?.durationSec || el.duration,
+                    updatedAt: Date.now(),
+                  });
+                }
                 if (watchPartyRoom && !isWatchPartyRemoteRef?.current) {
-                  onSyncWatchParty?.({ paused: true, positionSec: videoRef.current?.currentTime || 0 });
+                  onSyncWatchParty?.({ paused: true, positionSec: el?.currentTime || 0 });
                 }
               }}
               onSeeked={() => {
                 const el = videoRef.current;
                 if (el && el.readyState >= 3) {
                   setLoaderPhase('ready');
+                }
+                if (el && Number.isFinite(el.duration) && el.duration > 0) {
+                  const absPos = isTranscoding ? seekOffsetSec + el.currentTime : el.currentTime;
+                  lastProgressSavedAtRef.current = Date.now();
+                  lastProgressSavedItemIdRef.current = activeVideo.id;
+                  onSaveProgress({
+                    itemId: activeVideo.id,
+                    kind: 'cinema',
+                    title: getCleanMediaTitle(activeVideo),
+                    subtitle: activeVideo.seriesName || activeVideo.artist || '',
+                    artworkUrl: activeVideo.thumbUrl || activeVideo.artworkUrl,
+                    positionSec: absPos,
+                    durationSec: probeInfo?.durationSec || el.duration,
+                    updatedAt: Date.now(),
+                  });
                 }
                 if (watchPartyRoom && !isWatchPartyRemoteRef?.current) {
                   onSyncWatchParty?.({ positionSec: el?.currentTime || 0 });

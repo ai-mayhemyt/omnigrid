@@ -102,6 +102,12 @@
   scrollbar-width: none;
 }
 
+/* Skip layout and paint work for offscreen media cards and rows */
+.cv-auto {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 280px;
+}
+
 /* Custom sleek dark scrollbar */
 ::-webkit-scrollbar {
   width: 6px;

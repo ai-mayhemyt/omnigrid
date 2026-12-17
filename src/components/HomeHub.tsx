@@ -1336,7 +1336,7 @@ export const HomeHub: React.FC<HomeHubProps> = React.memo(({
                       aspectClass="aspect-[2/3]"
                       className="transition-transform duration-300 group-hover:scale-105"
                     />
-                    <span className="absolute top-2 right-2 rounded bg-black/75 px-1.5 py-0.5 font-mono-data text-[10px] font-semibold text-[#38BDF8] backdrop-blur-sm">
+                    <span className="absolute top-2 right-2 rounded bg-black/85 px-1.5 py-0.5 font-mono-data text-[10px] font-semibold text-[#38BDF8]">
                       {series.episodes.length} eps
                     </span>
                     <div className="absolute inset-0 flex items-center justify-center bg-black/0 transition-colors group-hover:bg-black/45">
@@ -1633,7 +1633,7 @@ export const HomeHub: React.FC<HomeHubProps> = React.memo(({
                         className="transition-transform duration-300 group-hover:scale-105"
                       />
                       {albumGroup.releaseType !== 'album' && (
-                        <span className="absolute bottom-2 left-2 rounded bg-[#07090F]/85 px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wider text-[#67E8F9] backdrop-blur-sm">
+                        <span className="absolute bottom-2 left-2 rounded bg-[#07090F]/90 px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wider text-[#67E8F9]">
                           {getReleaseTypeLabel(albumGroup.releaseType)}
                         </span>
                       )}
