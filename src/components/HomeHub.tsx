@@ -77,6 +77,8 @@ interface HomeHubProps {
   onOpenBook: (item: MediaItem) => void;
   onOpenDetail?: (item: MediaItem) => void;
   onOpenLocalFiles: () => void;
+  hiddenSections?: Record<string, boolean>;
+  onChangeHiddenSections?: (next: Record<string, boolean>) => void;
 }
 
 const HOME_SECTIONS_STORAGE_KEY = 'omnigrid_home_sections_v1';
@@ -123,8 +125,10 @@ export const HomeHub: React.FC<HomeHubProps> = React.memo(({
   onOpenBook,
   onOpenDetail,
   onOpenLocalFiles,
+  hiddenSections: externalHiddenSections,
+  onChangeHiddenSections,
 }) => {
-  const [hiddenSections, setHiddenSections] = useState<Record<string, boolean>>(() => {
+  const [localHiddenSections, setLocalHiddenSections] = useState<Record<string, boolean>>(() => {
     try {
       const raw = localStorage.getItem(HOME_SECTIONS_STORAGE_KEY);
       if (!raw) return {};
@@ -137,6 +141,8 @@ export const HomeHub: React.FC<HomeHubProps> = React.memo(({
   const [showHubCustomizer, setShowHubCustomizer] = useState(false);
   const [showStorageSummary, setShowStorageSummary] = useState(false);
 
+  const hiddenSections = externalHiddenSections ?? localHiddenSections;
+
   useEffect(() => {
     try {
       localStorage.setItem(HOME_SECTIONS_STORAGE_KEY, JSON.stringify(hiddenSections));
@@ -147,10 +153,12 @@ export const HomeHub: React.FC<HomeHubProps> = React.memo(({
 
   const isHubSectionVisible = (sectionId: string) => hiddenSections[sectionId] !== true;
   const toggleHubSection = (sectionId: string) => {
-    setHiddenSections((prev) => ({
-      ...prev,
-      [sectionId]: prev[sectionId] ? false : true,
-    }));
+    const next = {
+      ...hiddenSections,
+      [sectionId]: hiddenSections[sectionId] ? false : true,
+    };
+    setLocalHiddenSections(next);
+    onChangeHiddenSections?.(next);
   };
   const { movies, tvShows, youtubeVideos } = useMemo(
     () => splitCinemaCategories(cinemaItems, youtubeFolderHint),
@@ -902,7 +910,10 @@ export const HomeHub: React.FC<HomeHubProps> = React.memo(({
               </p>
               <button
                 type="button"
-                onClick={() => setHiddenSections({})}
+                onClick={() => {
+                  setLocalHiddenSections({});
+                  onChangeHiddenSections?.({});
+                }}
                 className="inline-flex items-center gap-1 rounded-lg border border-[#1E293B] bg-[#111622] px-2.5 py-1 text-[11px] font-medium text-[#CBD5E1] hover:text-white"
               >
                 <RotateCcw size={11} />

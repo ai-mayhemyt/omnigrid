@@ -1305,7 +1305,7 @@ export function groupTvShowsBySeries(items: MediaItem[]): TvSeriesGroup[] {
 export interface ShortsCreatorInfo {
   name: string;
   handle: string;
-  platform: 'youtube' | 'tiktok' | 'instagram' | 'gallery';
+  platform: 'youtube' | 'tiktok' | 'instagram' | 'reddit' | 'vimeo' | 'rss' | 'gallery';
   channelId?: string;
   channelUrl?: string;
   youtubeQuery?: string;
@@ -1339,6 +1339,20 @@ export function extractShortsCreatorInfo(item: MediaItem): ShortsCreatorInfo {
     pathLower.includes('reels')
   ) {
     platform = 'instagram';
+  } else if (
+    item.creatorPlatform === 'reddit' ||
+    urlLower.includes('reddit.com') ||
+    pathLower.includes('reddit')
+  ) {
+    platform = 'reddit';
+  } else if (
+    item.creatorPlatform === 'vimeo' ||
+    urlLower.includes('vimeo.com') ||
+    pathLower.includes('vimeo')
+  ) {
+    platform = 'vimeo';
+  } else if (item.creatorPlatform === 'rss') {
+    platform = 'rss';
   }
 
   // Determine creator display name from explicit fields or folder hierarchy

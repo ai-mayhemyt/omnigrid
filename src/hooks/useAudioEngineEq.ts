@@ -363,6 +363,31 @@ export function useAudioEngineEq(
     }));
   }, []);
 
+  const hydrateEqSettings = useCallback((incoming?: Partial<AudioEqSettings> | null) => {
+    if (!incoming || typeof incoming !== 'object') return;
+    setEqSettings((prev) => ({
+      ...prev,
+      enabled: typeof incoming.enabled === 'boolean' ? incoming.enabled : prev.enabled,
+      preset: incoming.preset || prev.preset,
+      gains:
+        Array.isArray(incoming.gains) && incoming.gains.length === 10
+          ? incoming.gains.map((g) => Math.max(-12, Math.min(12, Number(g) || 0)))
+          : prev.gains,
+      crossfadeSec:
+        typeof incoming.crossfadeSec === 'number'
+          ? Math.max(0, Math.min(8, incoming.crossfadeSec))
+          : prev.crossfadeSec,
+      loudnessNormalize:
+        typeof incoming.loudnessNormalize === 'boolean'
+          ? incoming.loudnessNormalize
+          : prev.loudnessNormalize,
+      vocalReducer:
+        typeof incoming.vocalReducer === 'boolean' ? incoming.vocalReducer : prev.vocalReducer,
+      silenceSkip:
+        typeof incoming.silenceSkip === 'boolean' ? incoming.silenceSkip : prev.silenceSkip,
+    }));
+  }, []);
+
   const clearDeckFade = useCallback((el: HTMLAudioElement | null) => {
     if (!el) return;
     const prevTimer = fadeTimersRef.current.get(el);
@@ -434,6 +459,7 @@ export function useAudioEngineEq(
   return {
     eqSettings,
     setEqSettings,
+    hydrateEqSettings,
     applyEqPreset,
     setBandGain,
     toggleEqEnabled,

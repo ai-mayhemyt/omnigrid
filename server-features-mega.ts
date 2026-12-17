@@ -2718,6 +2718,28 @@ export function registerOmniGridMegaRoutes(ctx: FeatureRoutesContext) {
       return;
     }
 
+    // Snapshot persistent config & secrets outside the repo before git/build operations
+    const persistentConfigPath = path.join(DATA_DIR, 'omnigrid-config.json');
+    const persistentPreUpdatePath = path.join(DATA_DIR, 'omnigrid-config.pre-update.json');
+    let preUpdateConfigSnapshot: Record<string, unknown> | null = null;
+    try {
+      if (fs.existsSync(persistentConfigPath)) {
+        const parsed = JSON.parse(fs.readFileSync(persistentConfigPath, 'utf8')) as unknown;
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          preUpdateConfigSnapshot = parsed as Record<string, unknown>;
+          writeJsonAtomic(persistentPreUpdatePath, preUpdateConfigSnapshot);
+        }
+      } else {
+        const live = loadServerConfig();
+        if (live && typeof live === 'object') {
+          preUpdateConfigSnapshot = live as Record<string, unknown>;
+          writeJsonAtomic(persistentPreUpdatePath, preUpdateConfigSnapshot);
+        }
+      }
+    } catch {
+      // Non-fatal pre-update backup read error
+    }
+
     if (body.repo) {
       const clean = String(body.repo).trim();
       if (/^[A-Za-z0-9_.-]{1,60}\/[A-Za-z0-9_.-]{1,80}$/.test(clean)) {
@@ -2829,6 +2851,41 @@ export function registerOmniGridMegaRoutes(ctx: FeatureRoutesContext) {
           ? `${buildRes.output.slice(0, 420)}\n...\n${buildRes.output.slice(-260)}`
           : buildRes.output,
     });
+
+    // Verify persistent config & MediaGrabber keys survived git/build untouched
+    if (preUpdateConfigSnapshot) {
+      try {
+        let needsRestore = !fs.existsSync(persistentConfigPath);
+        if (!needsRestore) {
+          const afterRaw = JSON.parse(fs.readFileSync(persistentConfigPath, 'utf8')) as Record<string, unknown>;
+          const prevToken = String(preUpdateConfigSnapshot.bridgeToken || '').trim();
+          const afterToken = String(afterRaw?.bridgeToken || '').trim();
+          if (prevToken && !afterToken) {
+            needsRestore = true;
+          }
+        }
+        if (needsRestore) {
+          writeJsonAtomic(persistentConfigPath, preUpdateConfigSnapshot);
+          steps.push({
+            label: 'Restore preserved config & MediaGrabber keys',
+            ok: true,
+            detail: `Restored persistent config at ${persistentConfigPath}`,
+          });
+        } else {
+          steps.push({
+            label: 'Verify persistent config & MediaGrabber keys',
+            ok: true,
+            detail: `Preserved ${persistentConfigPath}`,
+          });
+        }
+      } catch {
+        try {
+          writeJsonAtomic(persistentConfigPath, preUpdateConfigSnapshot);
+        } catch {
+          // ignore
+        }
+      }
+    }
 
     const revRes = await runShellCommand('git', ['rev-parse', '--short', 'HEAD'], 10_000);
     const newCommit = revRes.ok ? revRes.output.trim() : undefined;

@@ -1614,6 +1614,8 @@ export function registerOmniGridProRoutes(ctx: FeatureRoutesContext) {
     const body = (req.body || {}) as {
       version?: string;
       proState?: Partial<ProStateFile>;
+      serverConfig?: Record<string, unknown>;
+      extraState?: Record<string, unknown>;
     };
     if (!body || body.version !== 'omnigrid-backup-v1' || typeof body.proState !== 'object') {
       res.status(400).json({ error: 'Invalid OmniGrid backup archive format.' });
@@ -1625,6 +1627,47 @@ export function registerOmniGridProRoutes(ctx: FeatureRoutesContext) {
     if (Array.isArray(body.proState.virtualChannels)) proState.virtualChannels = body.proState.virtualChannels;
     if (Array.isArray(body.proState.watchlist)) proState.watchlist = body.proState.watchlist;
     persistProState();
+
+    if (body.extraState && typeof body.extraState === 'object' && !Array.isArray(body.extraState)) {
+      try {
+        writeJsonAtomic(EXTRA_STATE_FILE, body.extraState);
+      } catch {
+        // Non-fatal extra state restore issue
+      }
+    }
+
+    if (saveServerConfig && body.serverConfig && typeof body.serverConfig === 'object' && !Array.isArray(body.serverConfig)) {
+      const cfg = { ...body.serverConfig };
+      const rawTok = typeof cfg.bridgeToken === 'string' ? cfg.bridgeToken.trim() : '';
+      if (!rawTok || rawTok === '[REDACTED]' || /^[•*]+$/.test(rawTok)) {
+        delete cfg.bridgeToken;
+      }
+      if (cfg.bridgeSettings && typeof cfg.bridgeSettings === 'object' && !Array.isArray(cfg.bridgeSettings)) {
+        const bs = { ...(cfg.bridgeSettings as Record<string, unknown>) };
+        const bsTok = typeof bs.token === 'string' ? bs.token.trim() : '';
+        if (!bsTok || bsTok === '[REDACTED]' || /^[•*]+$/.test(bsTok)) {
+          delete bs.token;
+        }
+        cfg.bridgeSettings = bs;
+      }
+      if (Array.isArray(cfg.plugins)) {
+        cfg.plugins = cfg.plugins.map((p) => {
+          if (!p || typeof p !== 'object') return p;
+          const pl = { ...(p as Record<string, unknown>) };
+          const pk = typeof pl.apiKey === 'string' ? pl.apiKey.trim() : '';
+          if (pk === '[REDACTED]' || /^[•*]+$/.test(pk)) {
+            delete pl.apiKey;
+          }
+          return pl;
+        });
+      }
+      try {
+        saveServerConfig(cfg);
+      } catch {
+        // Ignore invalid restored config keys
+      }
+    }
+
     res.json({ ok: true, restoredAt: Date.now() });
   });
 

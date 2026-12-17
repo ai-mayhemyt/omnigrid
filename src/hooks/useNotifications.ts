@@ -151,6 +151,10 @@ export function useNotifications() {
     [requestPermission]
   );
 
+  const hydrateNotificationsEnabled = useCallback((enabled: boolean) => {
+    setNotificationsEnabled(Boolean(enabled));
+  }, []);
+
   const markAllRead = useCallback(() => {
     setNotifications((prev) => prev.map((n) => ({ ...n, read: true })));
   }, []);
@@ -225,6 +229,7 @@ export function useNotifications() {
     permissionState,
     requestPermission,
     toggleNotifications,
+    hydrateNotificationsEnabled,
     addNotification,
     markAllRead,
     clearNotifications,

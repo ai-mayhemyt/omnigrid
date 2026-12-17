@@ -796,6 +796,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     try {
       await onSaveBridgeOnly(cleared, true);
       setBridgeSaveMessage('Cleared saved MediaGrabber API key.');
+    } catch {
+      setBridgeSaveMessage('Failed to clear MediaGrabber API key.');
     } finally {
       setSavingBridgeOnly(false);
     }

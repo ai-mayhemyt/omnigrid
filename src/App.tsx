@@ -63,6 +63,7 @@ import {
   UiDensityPreset,
   UserProfile,
   YouTubeChannel,
+  YouTubeQueueEntry,
 } from './types/omnigrid';
 import {
   buildTranscodeUrl,
@@ -93,6 +94,7 @@ import {
   restoreServerRadioPresets,
   saveCollection,
   saveProfileState,
+  saveServerBridgeConfig,
   saveServerCatalogSnapshot,
   saveServerConfig,
   saveServerRadioStation,
@@ -325,6 +327,34 @@ export default function App() {
   const [ytVideoChannelOverrides, setYtVideoChannelOverrides] = useState<Record<string, string>>(
     () => loadJsonStorage(STORAGE_KEYS.YT_VIDEO_OVERRIDES, {})
   );
+  const [shortsPreferences, setShortsPreferences] = useState<
+    NonNullable<ServerDirectoryConfig['clientPreferences']>['shortsPreferences']
+  >(() => {
+    const rawOrder =
+      localStorage.getItem('omnigrid_shorts_order_v2') ||
+      localStorage.getItem('omnigrid_shorts_order_v1');
+    const orderMode: 'algorithm' | 'random' | 'latest' =
+      rawOrder === 'random' || rawOrder === 'latest' || rawOrder === 'algorithm'
+        ? rawOrder
+        : 'random';
+    const rawRate = Number(localStorage.getItem('omnigrid_shorts_rate_v1') || '1');
+    const playbackRate: 0.75 | 1 | 1.5 | 2 =
+      rawRate === 0.75 || rawRate === 1.5 || rawRate === 2 ? rawRate : 1;
+    return {
+      orderMode,
+      autoAdvance: localStorage.getItem('omnigrid_shorts_autonext_v1') !== 'false',
+      muted: localStorage.getItem('omnigrid_shorts_muted_v1') !== 'false',
+      playbackRate,
+      likedIds: loadJsonStorage<string[]>('omnigrid_shorts_liked_v1', []),
+      viewedAtMap: loadJsonStorage<Record<string, number>>('omnigrid_shorts_viewed_v1', {}),
+    };
+  });
+  const [ytWatchQueue, setYtWatchQueue] = useState<YouTubeQueueEntry[]>(() =>
+    loadJsonStorage<YouTubeQueueEntry[]>('omnigrid_yt_queue_v1', [])
+  );
+  const [homeHiddenSections, setHomeHiddenSections] = useState<Record<string, boolean>>(() =>
+    loadJsonStorage<Record<string, boolean>>('omnigrid_home_sections_v1', {})
+  );
   const shortsFeedsHydratedRef = useRef(false);
   const initialBridgeAutoSyncDoneRef = useRef(false);
   const [requestedYouTubeChannelQuery, setRequestedYouTubeChannelQuery] = useState<string | null>(
@@ -356,6 +386,7 @@ export default function App() {
     notificationsEnabled,
     permissionState,
     toggleNotifications,
+    hydrateNotificationsEnabled,
     addNotification,
     markAllRead,
     clearNotifications,
@@ -763,6 +794,7 @@ export default function App() {
       setIsSyncing(true);
       setConnectionError(null);
       try {
+        await saveServerBridgeConfig(settingsToUse.serverUrl, settingsToUse.token);
         const verify = await verifyBridge(settingsToUse);
         setConnectedServer(verify);
         const [cat, galleryList] = await Promise.all([
@@ -921,6 +953,31 @@ export default function App() {
           if (Array.isArray(cp.mobileNavMiddleTabs) && cp.mobileNavMiddleTabs.length > 0) {
             setMobileNavMiddleTabs(cp.mobileNavMiddleTabs.slice(0, 3));
           }
+          if (typeof cp.notificationsEnabled === 'boolean') {
+            hydrateNotificationsEnabled(cp.notificationsEnabled);
+          }
+          if (cp.audioEqSettings) {
+            audioDsp.hydrateEqSettings(cp.audioEqSettings);
+          }
+          if (cp.shortsPreferences && typeof cp.shortsPreferences === 'object') {
+            setShortsPreferences((prev) => ({
+              ...(prev || {}),
+              ...cp.shortsPreferences,
+              viewedAtMap: {
+                ...(prev?.viewedAtMap || {}),
+                ...(cp.shortsPreferences?.viewedAtMap || {}),
+              },
+            }));
+          }
+          if (Array.isArray(cp.ytWatchQueue) && cp.ytWatchQueue.length > 0) {
+            setYtWatchQueue(cp.ytWatchQueue);
+          }
+          if (cp.homeHiddenSections && typeof cp.homeHiddenSections === 'object') {
+            setHomeHiddenSections((prev) => ({
+              ...prev,
+              ...cp.homeHiddenSections,
+            }));
+          }
         }
 
         if (res.config.ytFolderChannelOverrides) {
@@ -941,6 +998,8 @@ export default function App() {
           if (!cancelled) setServerConfigLoaded(true);
         }, 50);
 
+        syncRadioState(mergedBridge);
+
         if (mergedBridge.liveTvM3uUrl || mergedBridge.liveTvEpgUrl) {
           syncLiveTvSources(mergedBridge.liveTvM3uUrl, mergedBridge.liveTvEpgUrl);
         }
@@ -956,21 +1015,27 @@ export default function App() {
       } catch {
         if (!cancelled && attempt < 2) {
           window.setTimeout(() => loadInitialConfig(attempt + 1), 1200);
+        } else if (!cancelled) {
+          const fallbackBridge = bridgeSettingsRef.current;
+          syncRadioState(fallbackBridge);
+          if (
+            !initialBridgeAutoSyncDoneRef.current &&
+            fallbackBridge.autoConnect &&
+            fallbackBridge.token.trim() &&
+            fallbackBridge.serverUrl.trim()
+          ) {
+            initialBridgeAutoSyncDoneRef.current = true;
+            syncBridge(fallbackBridge);
+          }
+          if (fallbackBridge.liveTvM3uUrl || fallbackBridge.liveTvEpgUrl) {
+            syncLiveTvSources(fallbackBridge.liveTvM3uUrl, fallbackBridge.liveTvEpgUrl);
+          }
         }
       }
     };
     loadInitialConfig();
 
     syncServerDirectories();
-    syncRadioState(bridgeSettings);
-
-    if (bridgeSettings.autoConnect && bridgeSettings.token.trim()) {
-      initialBridgeAutoSyncDoneRef.current = true;
-      syncBridge(bridgeSettings);
-    }
-    if (bridgeSettings.liveTvM3uUrl || bridgeSettings.liveTvEpgUrl) {
-      syncLiveTvSources(bridgeSettings.liveTvM3uUrl, bridgeSettings.liveTvEpgUrl);
-    }
     // Boot server profiles, collections, podcasts, and SSE live notifications
     fetchServerProfiles()
       .then((list) => {
@@ -1146,7 +1211,10 @@ export default function App() {
             const platformArg =
               feed.platform === 'youtube' ||
               feed.platform === 'tiktok' ||
-              feed.platform === 'instagram'
+              feed.platform === 'instagram' ||
+              feed.platform === 'reddit' ||
+              feed.platform === 'vimeo' ||
+              feed.platform === 'rss'
                 ? feed.platform
                 : undefined;
             const updated = await fetchShortsCreatorFeed(
@@ -1242,11 +1310,16 @@ export default function App() {
           screensaverMinutes,
           tvMode,
           mobileNavMiddleTabs,
+          notificationsEnabled,
+          audioEqSettings: audioDsp.eqSettings,
+          shortsPreferences,
+          ytWatchQueue,
+          homeHiddenSections,
         },
         ytFolderChannelOverrides,
         ytVideoChannelOverrides,
       }).catch(() => {});
-    }, 700);
+    }, 250);
     return () => window.clearTimeout(timer);
   }, [
     serverConfigLoaded,
@@ -1258,6 +1331,11 @@ export default function App() {
     screensaverMinutes,
     tvMode,
     mobileNavMiddleTabs,
+    notificationsEnabled,
+    audioDsp.eqSettings,
+    shortsPreferences,
+    ytWatchQueue,
+    homeHiddenSections,
     ytFolderChannelOverrides,
     ytVideoChannelOverrides,
   ]);
@@ -1390,6 +1468,25 @@ export default function App() {
           delete next[videoId];
         } else {
           next[videoId] = channelId;
+        }
+        return next;
+      });
+    },
+    []
+  );
+
+  const handleAssignManyVideosYouTubeChannel = useCallback(
+    (videoIds: string[], channelId: string | null) => {
+      if (!videoIds.length) return;
+      setYtVideoChannelOverrides((prev) => {
+        const next = { ...prev };
+        for (const videoId of videoIds) {
+          if (!videoId) continue;
+          if (!channelId) {
+            delete next[videoId];
+          } else {
+            next[videoId] = channelId;
+          }
         }
         return next;
       });
@@ -3747,6 +3844,8 @@ export default function App() {
               onPlayLiveTv={handleHomePlayLiveTv}
               onOpenBook={handleHomeOpenBook}
               onOpenLocalFiles={handleOpenLocalMediaDialog}
+              hiddenSections={homeHiddenSections}
+              onChangeHiddenSections={setHomeHiddenSections}
             />
           )}
 
@@ -3822,6 +3921,9 @@ export default function App() {
               videoChannelOverrides={ytVideoChannelOverrides}
               onAssignFolderChannel={handleAssignFolderYouTubeChannel}
               onAssignVideoChannel={handleAssignVideoYouTubeChannel}
+              onAssignManyVideoChannels={handleAssignManyVideosYouTubeChannel}
+              ytWatchQueue={ytWatchQueue}
+              onChangeYtWatchQueue={setYtWatchQueue}
               requestedChannelQuery={requestedYouTubeChannelQuery}
               onClearRequestedChannel={() => setRequestedYouTubeChannelQuery(null)}
             />
@@ -3840,6 +3942,8 @@ export default function App() {
               youtubeChannels={youtubeChannels}
               bridgeSettings={bridgeSettings}
               connectedServer={connectedServer}
+              shortsPreferences={shortsPreferences}
+              onChangeShortsPreferences={setShortsPreferences}
               isRefreshing={isSyncing}
               isOrganizing={isOrganizingShorts}
               organizeNotice={shortsOrganizeNotice}
@@ -3856,7 +3960,10 @@ export default function App() {
                   const platformArg =
                     feed.platform === 'youtube' ||
                     feed.platform === 'tiktok' ||
-                    feed.platform === 'instagram'
+                    feed.platform === 'instagram' ||
+                    feed.platform === 'reddit' ||
+                    feed.platform === 'vimeo' ||
+                    feed.platform === 'rss'
                       ? feed.platform
                       : undefined;
                   const updated = await fetchShortsCreatorFeed(
@@ -4202,6 +4309,9 @@ export default function App() {
                   videoChannelOverrides={ytVideoChannelOverrides}
                   onAssignFolderChannel={handleAssignFolderYouTubeChannel}
                   onAssignVideoChannel={handleAssignVideoYouTubeChannel}
+                  onAssignManyVideoChannels={handleAssignManyVideosYouTubeChannel}
+                  ytWatchQueue={ytWatchQueue}
+                  onChangeYtWatchQueue={setYtWatchQueue}
                   requestedChannelQuery={requestedYouTubeChannelQuery}
                   onClearRequestedChannel={() => setRequestedYouTubeChannelQuery(null)}
                 />
@@ -4217,6 +4327,8 @@ export default function App() {
                   youtubeChannels={youtubeChannels}
                   bridgeSettings={bridgeSettings}
                   connectedServer={connectedServer}
+                  shortsPreferences={shortsPreferences}
+                  onChangeShortsPreferences={setShortsPreferences}
                   isRefreshing={isSyncing}
                   onAddYouTubeChannel={handleAddYouTubeChannel}
                   onRefreshYouTubeChannel={handleRefreshYouTubeChannel}
@@ -4234,7 +4346,10 @@ export default function App() {
                       const platformArg =
                         feed.platform === 'youtube' ||
                         feed.platform === 'tiktok' ||
-                        feed.platform === 'instagram'
+                        feed.platform === 'instagram' ||
+                        feed.platform === 'reddit' ||
+                        feed.platform === 'vimeo' ||
+                        feed.platform === 'rss'
                           ? feed.platform
                           : undefined;
                       const updated = await fetchShortsCreatorFeed(

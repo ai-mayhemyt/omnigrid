@@ -28,6 +28,7 @@ import {
   ServerConfigResponse,
   ServerDirectoryConfig,
   ShortsCreatorFeed,
+  ShortsDiscoverResponse,
   ShortsFeedVideo,
   TranscodeQuality,
   TranscodeTestResponse,
@@ -35,6 +36,7 @@ import {
   UserProfile,
   WatchPartyRoom,
   YouTubeChannel,
+  YouTubeChannelSearchCandidate,
 } from '../types/omnigrid';
 
 export const DEFAULT_BRIDGE_SETTINGS: BridgeSettings = {
@@ -1470,7 +1472,7 @@ export async function searchAniList(
 export async function fetchShortsCreatorFeed(
   query: string,
   refresh = false,
-  platform?: 'youtube' | 'tiktok' | 'instagram'
+  platform?: 'youtube' | 'tiktok' | 'instagram' | 'reddit' | 'vimeo' | 'rss'
 ): Promise<ShortsCreatorFeed> {
   const params = new URLSearchParams({ q: query });
   if (refresh) params.set('refresh', '1');
@@ -1579,15 +1581,7 @@ export async function syncServerYouTubeChannels(channels: YouTubeChannel[]): Pro
   }
 }
 
-export interface YouTubeChannelSearchMatch {
-  channelId: string;
-  title: string;
-  handle: string;
-  avatarUrl: string;
-  subscriberText?: string;
-  description?: string;
-  url: string;
-}
+export type YouTubeChannelSearchMatch = YouTubeChannelSearchCandidate;
 
 export async function searchYouTubeChannels(query: string): Promise<YouTubeChannelSearchMatch[]> {
   const q = query.trim();
@@ -1598,33 +1592,44 @@ export async function searchYouTubeChannels(query: string): Promise<YouTubeChann
   return Array.isArray(data.results) ? data.results : [];
 }
 
-export interface DiscoveredShortItem {
-  videoId: string;
-  title: string;
-  publishedAt?: string;
-  thumbnailUrl: string;
-  url: string;
-  streamUrl?: string;
-  embedUrl?: string;
-  viewsText?: string;
-  platform: 'youtube' | 'tiktok' | 'instagram';
-  creatorName: string;
-  creatorHandle: string;
-  creatorAvatarUrl?: string;
-  channelId?: string;
-  channelUrl?: string;
+export async function fetchDiscoveredShorts(options: {
+  topics: string[];
+  platforms: string[];
+  q?: string;
+  refresh?: boolean;
+}): Promise<ShortsDiscoverResponse> {
+  const params = new URLSearchParams();
+  if (options.topics.length > 0) {
+    params.set('topics', options.topics.join(','));
+  }
+  if (options.platforms.length > 0) {
+    params.set('platforms', options.platforms.join(','));
+  }
+  if (options.q?.trim()) {
+    params.set('q', options.q.trim());
+  }
+  if (options.refresh) {
+    params.set('refresh', '1');
+  }
+  const res = await fetch(`/api/shorts/discover?${params.toString()}`);
+  const data = (await res.json().catch(() => ({}))) as ShortsDiscoverResponse & { error?: string };
+  if (!res.ok) {
+    throw new Error(data.error || `Could not discover Shorts (${res.status})`);
+  }
+  return data;
 }
 
 export async function fetchDiscoverShorts(
-  platform: 'all' | 'youtube' | 'tiktok' | 'instagram' = 'all',
+  platform: 'all' | 'youtube' | 'tiktok' | 'instagram' | 'reddit' = 'all',
   refresh = false
-): Promise<DiscoveredShortItem[]> {
-  const params = new URLSearchParams({ platform });
-  if (refresh) params.set('refresh', '1');
-  const res = await fetch(`/api/shorts/discover?${params.toString()}`);
-  if (!res.ok) return [];
-  const data = (await res.json()) as { items?: DiscoveredShortItem[] };
-  return Array.isArray(data.items) ? data.items : [];
+) {
+  const platforms = platform === 'all' ? ['youtube', 'tiktok', 'instagram', 'reddit'] : [platform];
+  const res = await fetchDiscoveredShorts({
+    topics: ['TV Show Clips', 'Movie Scenes'],
+    platforms,
+    refresh,
+  });
+  return Array.isArray(res.items) ? res.items : [];
 }
 
 

@@ -371,6 +371,24 @@ export interface ServerDirectoryConfig {
     notificationsEnabled?: boolean;
     mobileNavMiddleTabs?: PillarId[];
     shortsDiscoverEnabled?: boolean;
+    audioEqSettings?: AudioEqSettings;
+    shortsPreferences?: {
+      orderMode?: 'algorithm' | 'random' | 'latest';
+      autoAdvance?: boolean;
+      muted?: boolean;
+      playbackRate?: 0.75 | 1 | 1.5 | 2;
+      likedIds?: string[];
+      viewedAtMap?: Record<string, number>;
+      discoverEnabled?: boolean;
+      discoverTopics?: string[];
+      discoverPlatforms?: Array<'youtube' | 'tiktok' | 'instagram' | 'reddit'>;
+      dismissedDiscoverIds?: string[];
+      blockedCreatorKeys?: string[];
+    };
+    ytWatchQueue?: YouTubeQueueEntry[];
+    homeHiddenSections?: Record<string, boolean>;
+    skipStepSec?: 10 | 15 | 30 | 60;
+    radioFavorites?: Record<string, boolean>;
   };
   ytFolderChannelOverrides?: Record<string, string>;
   ytVideoChannelOverrides?: Record<string, string>;
@@ -596,6 +614,26 @@ export interface YouTubeChannel {
   isFollowing?: boolean;
   autoGrab?: boolean;
   updatedAt: string;
+}
+
+export interface YouTubeChannelSearchCandidate {
+  channelId: string;
+  title: string;
+  handle: string;
+  url: string;
+  avatarUrl?: string;
+  subscriberText?: string;
+  description?: string;
+}
+
+export interface YouTubeQueueEntry {
+  videoId: string;
+  title: string;
+  channelTitle: string;
+  thumbnailUrl: string;
+  url: string;
+  isShort?: boolean;
+  addedAt: number;
 }
 
 export interface LiveTvChannel {
@@ -1313,6 +1351,25 @@ export interface ShortsCreatorFeed {
   subscriberText?: string;
   description?: string;
   shorts: ShortsFeedVideo[];
+  updatedAt: string;
+}
+
+export interface DiscoveredShortItem extends ShortsFeedVideo {
+  topic: string;
+  creatorName: string;
+  creatorHandle: string;
+  creatorChannelId?: string;
+  creatorAvatarUrl?: string;
+  creatorUrl?: string;
+  isDiscovered: true;
+}
+
+export interface ShortsDiscoverResponse {
+  topics: string[];
+  platforms: string[];
+  items: DiscoveredShortItem[];
+  sourcesUsed: string[];
+  partialWarnings?: string[];
   updatedAt: string;
 }
 

@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   ArrowDown,
@@ -7,13 +7,16 @@ import {
   Check,
   ChevronLeft,
   ChevronRight,
+  Compass,
   Download,
   DownloadCloud,
   Edit3,
   ExternalLink,
+  EyeOff,
   FastForward,
   Film,
   FolderOpen,
+  Globe,
   Grid,
   Heart,
   Image as ImageIcon,
@@ -31,6 +34,7 @@ import {
   Smartphone,
   Sparkles,
   Trash2,
+  UserPlus,
   Users,
   Volume2,
   VolumeX,
@@ -42,15 +46,16 @@ import {
 import {
   BridgeSettings,
   BridgeVerifyResponse,
+  DiscoveredShortItem,
   MediaGallerySpecs,
   MediaItem,
+  ServerDirectoryConfig,
   ShortsCreatorFeed,
   ShortsFeedVideo,
   YouTubeChannel,
 } from '../types/omnigrid';
 import {
-  DiscoveredShortItem,
-  fetchDiscoverShorts,
+  fetchDiscoveredShorts,
   fetchShortsCreatorFeed,
   grabMedia,
   resolveOnlineShortUrl,
@@ -63,6 +68,20 @@ import {
   getCleanMediaTitle,
   ShortsCreatorInfo,
 } from '../utils/format';
+import {
+  detectSocialPlatformFromQuery,
+  orderShortsFeed,
+  ShortsFeedOrderMode,
+  SocialSourcePlatform,
+} from '../utils/shortsFeed';
+import {
+  DISCOVER_DEFAULT_PLATFORMS,
+  DISCOVER_DEFAULT_TOPICS,
+  DISCOVER_TOPIC_PRESETS,
+  DiscoverPlatformId,
+  filterDiscoveredShorts,
+  normalizeCreatorIdentifier,
+} from '../utils/shortsDiscovery';
 
 interface ShortsViewProps {
   items: MediaItem[];
@@ -72,6 +91,10 @@ interface ShortsViewProps {
   youtubeChannels?: YouTubeChannel[];
   bridgeSettings?: BridgeSettings;
   connectedServer?: BridgeVerifyResponse | null;
+  shortsPreferences?: NonNullable<ServerDirectoryConfig['clientPreferences']>['shortsPreferences'];
+  onChangeShortsPreferences?: (
+    next: NonNullable<ServerDirectoryConfig['clientPreferences']>['shortsPreferences']
+  ) => void;
   isRefreshing?: boolean;
   isOrganizing?: boolean;
   organizeNotice?: string | null;
@@ -92,23 +115,13 @@ interface ShortsViewProps {
 }
 
 type ShortsSectionTab = 'shorts' | 'channels' | 'photos';
-type ShortsSourceFilter = 'all' | 'online' | 'local' | 'liked';
+type ShortsSourceFilter = 'all' | 'discover' | 'online' | 'local' | 'liked';
 
 const LIKED_SHORTS_KEY = 'omnigrid_liked_shorts_v1';
 const VIEWED_SHORTS_KEY = 'omnigrid_viewed_shorts_v1';
 const SHORTS_ORDER_KEY = 'omnigrid_shorts_order_v2';
-const SHORTS_DISCOVER_KEY = 'omnigrid_shorts_discover_v1';
-
-type ShortsFeedOrderMode = 'random' | 'algorithm' | 'latest';
-
-function hashStr32(str: string): number {
-  let h = 2166136261;
-  for (let i = 0; i < str.length; i += 1) {
-    h ^= str.charCodeAt(i);
-    h = Math.imul(h, 16777619);
-  }
-  return h >>> 0;
-}
+const DISCOVER_TOPICS_KEY = 'omnigrid_shorts_discover_topics_v1';
+const DISCOVER_ENABLED_KEY = 'omnigrid_shorts_discover_enabled_v1';
 
 function normCreatorKey(val: string): string {
   return val.toLowerCase().replace(/^@/, '').replace(/[^a-z0-9]/g, '');
@@ -141,6 +154,7 @@ type UnifiedShortEntry =
       avatarUrl?: string;
       title: string;
       platform: ShortsCreatorInfo['platform'];
+      isDiscovered?: false;
     }
   | {
       uid: string;
@@ -152,6 +166,8 @@ type UnifiedShortEntry =
       avatarUrl?: string;
       title: string;
       platform: ShortsCreatorInfo['platform'];
+      isDiscovered?: boolean;
+      topic?: string;
     };
 
 export const ShortsView: React.FC<ShortsViewProps> = ({
@@ -162,6 +178,8 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
   youtubeChannels = [],
   bridgeSettings,
   connectedServer,
+  shortsPreferences,
+  onChangeShortsPreferences,
   isRefreshing = false,
   isOrganizing = false,
   organizeNotice = null,
@@ -189,9 +207,12 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
   const [aspectFilter, setAspectFilter] = useState<'all' | 'portrait' | 'landscape'>('all');
   const [sourceFilter, setSourceFilter] = useState<ShortsSourceFilter>('all');
   const [shortsSearch, setShortsSearch] = useState('');
-  const [platformFilter, setPlatformFilter] = useState<'all' | 'youtube' | 'tiktok' | 'instagram' | 'local'>('all');
+  const [platformFilter, setPlatformFilter] = useState<
+    'all' | 'youtube' | 'tiktok' | 'instagram' | 'reddit' | 'vimeo' | 'rss' | 'local'
+  >('all');
   const [creatorFilterKey, setCreatorFilterKey] = useState<string | null>(null);
   const [likedIds, setLikedIds] = useState<string[]>(() => {
+    if (Array.isArray(shortsPreferences?.likedIds)) return shortsPreferences.likedIds;
     try {
       const raw = localStorage.getItem(LIKED_SHORTS_KEY);
       return raw ? (JSON.parse(raw) as string[]) : [];
@@ -202,6 +223,7 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
 
   const [directUrlInput, setDirectUrlInput] = useState('');
   const [directUrlError, setDirectUrlError] = useState<string | null>(null);
+  const [feedNotice, setFeedNotice] = useState<string | null>(null);
   const [grabNotice, setGrabNotice] = useState<string | null>(null);
   const [grabbingIdMap, setGrabbingIdMap] = useState<Record<string, boolean>>({});
 
@@ -209,13 +231,27 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
   const [inspectSpecsItem, setInspectSpecsItem] = useState<MediaItem | null>(null);
   const [inspectLoading, setInspectLoading] = useState(false);
 
-  // Vertical Snap Player state (default muted=true so browser autoplay succeeds across YouTube, TikTok, Instagram & local clips; 1-tap unlocks audio)
+  // Vertical Snap Player state (default muted=true + autoAdvance=true so clips play and advance automatically across platforms)
   const [activeIndex, setActiveIndex] = useState(0);
-  const [muted, setMuted] = useState(true);
+  const [muted, setMuted] = useState<boolean>(() =>
+    typeof shortsPreferences?.muted === 'boolean' ? shortsPreferences.muted : true
+  );
   const [pausedByTap, setPausedByTap] = useState(false);
-  const [autoAdvance, setAutoAdvance] = useState(false);
-  const [playbackRate, setPlaybackRate] = useState<0.75 | 1 | 1.5 | 2>(1);
+  const [autoAdvance, setAutoAdvance] = useState<boolean>(() =>
+    typeof shortsPreferences?.autoAdvance === 'boolean' ? shortsPreferences.autoAdvance : true
+  );
+  const [playbackRate, setPlaybackRate] = useState<0.75 | 1 | 1.5 | 2>(() => {
+    const r = shortsPreferences?.playbackRate;
+    return r === 0.75 || r === 1 || r === 1.5 || r === 2 ? r : 1;
+  });
   const [feedOrderMode, setFeedOrderMode] = useState<ShortsFeedOrderMode>(() => {
+    if (
+      shortsPreferences?.orderMode === 'algorithm' ||
+      shortsPreferences?.orderMode === 'random' ||
+      shortsPreferences?.orderMode === 'latest'
+    ) {
+      return shortsPreferences.orderMode;
+    }
     try {
       const saved = localStorage.getItem(SHORTS_ORDER_KEY);
       if (saved === 'algorithm' || saved === 'random' || saved === 'latest') return saved;
@@ -224,18 +260,11 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
     }
     return 'random';
   });
-  const [discoverEnabled, setDiscoverEnabled] = useState<boolean>(() => {
-    try {
-      const saved = localStorage.getItem(SHORTS_DISCOVER_KEY);
-      return saved !== 'false';
-    } catch {
-      return true;
-    }
-  });
-  const [discoverShorts, setDiscoverShorts] = useState<DiscoveredShortItem[]>([]);
-  const [discoverLoading, setDiscoverLoading] = useState(false);
   const [feedSeed, setFeedSeed] = useState<number>(() => (Date.now() ^ 0x9e3779b9) >>> 0);
   const [viewedAtMap, setViewedAtMap] = useState<Record<string, number>>(() => {
+    if (shortsPreferences?.viewedAtMap && typeof shortsPreferences.viewedAtMap === 'object') {
+      return shortsPreferences.viewedAtMap;
+    }
     try {
       const raw = localStorage.getItem(VIEWED_SHORTS_KEY);
       return raw ? (JSON.parse(raw) as Record<string, number>) : {};
@@ -243,8 +272,64 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
       return {};
     }
   });
+  // Freeze viewed snapshot per session / reshuffle so watching a Short for 1.8s never jumps the feed mid-playback
+  const [viewedSnapshot, setViewedSnapshot] = useState<Record<string, number>>(() => viewedAtMap);
   const [streamFailedMap, setStreamFailedMap] = useState<Record<string, boolean>>({});
   const [resolvingDirectUrl, setResolvingDirectUrl] = useState(false);
+
+  // Unlisted Multi-Platform Discovery State ("TV Show Clips", custom topics, TikTok/YT/Reddit/IG)
+  const [discoverEnabled, setDiscoverEnabled] = useState<boolean>(() => {
+    if (typeof shortsPreferences?.discoverEnabled === 'boolean') {
+      return shortsPreferences.discoverEnabled;
+    }
+    try {
+      const saved = localStorage.getItem(DISCOVER_ENABLED_KEY);
+      if (saved === 'false') return false;
+    } catch {
+      // ignore
+    }
+    return true;
+  });
+  const [discoverTopics, setDiscoverTopics] = useState<string[]>(() => {
+    if (
+      Array.isArray(shortsPreferences?.discoverTopics) &&
+      shortsPreferences.discoverTopics.length > 0
+    ) {
+      return shortsPreferences.discoverTopics;
+    }
+    try {
+      const raw = localStorage.getItem(DISCOVER_TOPICS_KEY);
+      const parsed = raw ? (JSON.parse(raw) as unknown) : null;
+      if (Array.isArray(parsed) && parsed.length > 0) {
+        return parsed.filter((t): t is string => typeof t === 'string' && Boolean(t.trim()));
+      }
+    } catch {
+      // ignore
+    }
+    return DISCOVER_DEFAULT_TOPICS;
+  });
+  const [discoverPlatforms, setDiscoverPlatforms] = useState<DiscoverPlatformId[]>(() => {
+    if (
+      Array.isArray(shortsPreferences?.discoverPlatforms) &&
+      shortsPreferences.discoverPlatforms.length > 0
+    ) {
+      return shortsPreferences.discoverPlatforms;
+    }
+    return [...DISCOVER_DEFAULT_PLATFORMS];
+  });
+  const [dismissedDiscoverIds, setDismissedDiscoverIds] = useState<string[]>(() =>
+    Array.isArray(shortsPreferences?.dismissedDiscoverIds)
+      ? shortsPreferences.dismissedDiscoverIds
+      : []
+  );
+  const [blockedCreatorKeys, setBlockedCreatorKeys] = useState<string[]>(() =>
+    Array.isArray(shortsPreferences?.blockedCreatorKeys) ? shortsPreferences.blockedCreatorKeys : []
+  );
+  const [discoveredRaw, setDiscoveredRaw] = useState<DiscoveredShortItem[]>([]);
+  const [discoverLoading, setDiscoverLoading] = useState(false);
+  const [discoverWarnings, setDiscoverWarnings] = useState<string[]>([]);
+  const [customTopicInput, setCustomTopicInput] = useState('');
+  const [followingCreatorKeyMap, setFollowingCreatorKeyMap] = useState<Record<string, boolean>>({});
 
   // Gallery Photos Lightbox state
   const [lightboxImage, setLightboxImage] = useState<MediaItem | null>(null);
@@ -254,7 +339,7 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
 
   // Creator Feeds ("Feeds & Channels" tab) state
   const [feedQuery, setFeedQuery] = useState('');
-  const [feedPlatform, setFeedPlatform] = useState<'auto' | 'youtube' | 'tiktok' | 'instagram'>('auto');
+  const [feedPlatform, setFeedPlatform] = useState<SocialSourcePlatform>('auto');
   const [addingFeed, setAddingFeed] = useState(false);
   const [feedError, setFeedError] = useState<string | null>(null);
   const [selectedCreatorKey, setSelectedCreatorKey] = useState<string | null>(null);
@@ -273,6 +358,63 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
   const slideRefs = useRef<Array<HTMLDivElement | null>>([]);
   const videoRefs = useRef<Array<HTMLVideoElement | null>>([]);
   const touchStartYRef = useRef<number | null>(null);
+  const hydratedPrefsSigRef = useRef<string>('');
+
+  // Hydrate Shorts preferences when loaded from the server after initial mount
+  useEffect(() => {
+    if (!shortsPreferences) return;
+    const sig = JSON.stringify(shortsPreferences);
+    if (sig === hydratedPrefsSigRef.current) return;
+    hydratedPrefsSigRef.current = sig;
+    if (
+      shortsPreferences.orderMode === 'algorithm' ||
+      shortsPreferences.orderMode === 'random' ||
+      shortsPreferences.orderMode === 'latest'
+    ) {
+      setFeedOrderMode(shortsPreferences.orderMode);
+    }
+    if (typeof shortsPreferences.autoAdvance === 'boolean') {
+      setAutoAdvance(shortsPreferences.autoAdvance);
+    }
+    if (typeof shortsPreferences.muted === 'boolean') {
+      setMuted(shortsPreferences.muted);
+    }
+    if (
+      shortsPreferences.playbackRate === 0.75 ||
+      shortsPreferences.playbackRate === 1 ||
+      shortsPreferences.playbackRate === 1.5 ||
+      shortsPreferences.playbackRate === 2
+    ) {
+      setPlaybackRate(shortsPreferences.playbackRate);
+    }
+    if (Array.isArray(shortsPreferences.likedIds)) {
+      setLikedIds(shortsPreferences.likedIds);
+    }
+    if (shortsPreferences.viewedAtMap && typeof shortsPreferences.viewedAtMap === 'object') {
+      setViewedAtMap(shortsPreferences.viewedAtMap);
+    }
+    if (typeof shortsPreferences.discoverEnabled === 'boolean') {
+      setDiscoverEnabled(shortsPreferences.discoverEnabled);
+    }
+    if (
+      Array.isArray(shortsPreferences.discoverTopics) &&
+      shortsPreferences.discoverTopics.length > 0
+    ) {
+      setDiscoverTopics(shortsPreferences.discoverTopics);
+    }
+    if (
+      Array.isArray(shortsPreferences.discoverPlatforms) &&
+      shortsPreferences.discoverPlatforms.length > 0
+    ) {
+      setDiscoverPlatforms(shortsPreferences.discoverPlatforms);
+    }
+    if (Array.isArray(shortsPreferences.dismissedDiscoverIds)) {
+      setDismissedDiscoverIds(shortsPreferences.dismissedDiscoverIds);
+    }
+    if (Array.isArray(shortsPreferences.blockedCreatorKeys)) {
+      setBlockedCreatorKeys(shortsPreferences.blockedCreatorKeys);
+    }
+  }, [shortsPreferences]);
 
   useEffect(() => {
     try {
@@ -292,41 +434,91 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
 
   useEffect(() => {
     try {
-      localStorage.setItem(SHORTS_DISCOVER_KEY, discoverEnabled ? 'true' : 'false');
-    } catch {
-      // ignore storage error
-    }
-  }, [discoverEnabled]);
-
-  const loadDiscoverFeed = async (refresh = false) => {
-    setDiscoverLoading(true);
-    try {
-      const platformArg =
-        platformFilter === 'youtube' || platformFilter === 'tiktok' || platformFilter === 'instagram'
-          ? platformFilter
-          : 'all';
-      const fetched = await fetchDiscoverShorts(platformArg, refresh);
-      if (fetched.length > 0 || refresh) {
-        setDiscoverShorts(fetched);
-      }
-    } finally {
-      setDiscoverLoading(false);
-    }
-  };
-
-  useEffect(() => {
-    if (!discoverEnabled) return;
-    void loadDiscoverFeed(false);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [discoverEnabled]);
-
-  useEffect(() => {
-    try {
       localStorage.setItem(VIEWED_SHORTS_KEY, JSON.stringify(viewedAtMap));
     } catch {
       // ignore storage error
     }
   }, [viewedAtMap]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(DISCOVER_ENABLED_KEY, discoverEnabled ? 'true' : 'false');
+      localStorage.setItem(DISCOVER_TOPICS_KEY, JSON.stringify(discoverTopics));
+    } catch {
+      // ignore storage error
+    }
+  }, [discoverEnabled, discoverTopics]);
+
+  // Persist Shorts settings to parent/server clientPreferences whenever changed
+  useEffect(() => {
+    if (!onChangeShortsPreferences) return;
+    const nextPrefs: NonNullable<ServerDirectoryConfig['clientPreferences']>['shortsPreferences'] = {
+      orderMode: feedOrderMode,
+      autoAdvance,
+      muted,
+      playbackRate,
+      likedIds,
+      viewedAtMap,
+      discoverEnabled,
+      discoverTopics,
+      discoverPlatforms,
+      dismissedDiscoverIds,
+      blockedCreatorKeys,
+    };
+    const nextSig = JSON.stringify(nextPrefs);
+    if (nextSig === hydratedPrefsSigRef.current) return;
+    hydratedPrefsSigRef.current = nextSig;
+    onChangeShortsPreferences(nextPrefs);
+  }, [
+    feedOrderMode,
+    autoAdvance,
+    muted,
+    playbackRate,
+    likedIds,
+    viewedAtMap,
+    discoverEnabled,
+    discoverTopics,
+    discoverPlatforms,
+    dismissedDiscoverIds,
+    blockedCreatorKeys,
+    onChangeShortsPreferences,
+  ]);
+
+  const loadDiscoveredShorts = useCallback(
+    async (refresh = false) => {
+      if (!discoverEnabled) {
+        setDiscoveredRaw([]);
+        return;
+      }
+      setDiscoverLoading(true);
+      try {
+        const res = await fetchDiscoveredShorts({
+          topics: discoverTopics.length > 0 ? discoverTopics : DISCOVER_DEFAULT_TOPICS,
+          platforms:
+            discoverPlatforms.length > 0 ? discoverPlatforms : [...DISCOVER_DEFAULT_PLATFORMS],
+          refresh,
+        });
+        setDiscoveredRaw(Array.isArray(res.items) ? res.items : []);
+        setDiscoverWarnings(Array.isArray(res.partialWarnings) ? res.partialWarnings : []);
+      } catch {
+        setDiscoverWarnings(['Unable to reach multi-platform discovery feed right now.']);
+      } finally {
+        setDiscoverLoading(false);
+      }
+    },
+    [discoverEnabled, discoverTopics, discoverPlatforms]
+  );
+
+  useEffect(() => {
+    void loadDiscoveredShorts(false);
+  }, [loadDiscoveredShorts]);
+
+  // Reset tap-pause when entering Shorts swipe mode so playback starts immediately
+  useEffect(() => {
+    if (activeTab === 'shorts' && shortsLayout === 'feed') {
+      setPausedByTap(false);
+    }
+  }, [activeTab, shortsLayout]);
 
   useEffect(() => {
     setModalStreamFailed(false);
@@ -395,7 +587,12 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
     for (const feed of creatorFeeds) {
       const k = normCreatorKey(feed.handle || feed.title) || feed.id.toLowerCase();
       const normPlatform: ShortsCreatorInfo['platform'] =
-        feed.platform === 'youtube' || feed.platform === 'tiktok' || feed.platform === 'instagram'
+        feed.platform === 'youtube' ||
+        feed.platform === 'tiktok' ||
+        feed.platform === 'instagram' ||
+        feed.platform === 'reddit' ||
+        feed.platform === 'vimeo' ||
+        feed.platform === 'rss'
           ? feed.platform
           : 'gallery';
       map.set(k, {
@@ -510,10 +707,32 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
     [mergedCreators, selectedCreatorKey]
   );
 
-  // Unified Shorts pool: Local server/picked files + Online YouTube Shorts + Online Creator Feeds
-  const { unifiedShorts, onlineCount } = useMemo(() => {
+  const filteredDiscoveredItems = useMemo(() => {
+    if (!discoverEnabled) return [];
+    return filterDiscoveredShorts(discoveredRaw, {
+      subscribedChannels: youtubeChannels,
+      creatorFeeds,
+      dismissedIds: dismissedDiscoverIds,
+      blockedCreatorKeys,
+      allowedPlatforms: discoverPlatforms,
+      excludeSubscribed: true,
+    });
+  }, [
+    discoverEnabled,
+    discoveredRaw,
+    youtubeChannels,
+    creatorFeeds,
+    dismissedDiscoverIds,
+    blockedCreatorKeys,
+    discoverPlatforms,
+  ]);
+
+  // Unified Shorts pool: Local server/picked files + Subscribed Creator Feeds + Unlisted Multi-Platform Discovery
+  const { unifiedShorts, onlineCount, subscribedOnlineCount, discoveredCount } = useMemo(() => {
     const entries: UnifiedShortEntry[] = [];
     const seenOnlineIds = new Set<string>();
+    let subOnlineCount = 0;
+    let discCount = 0;
 
     for (const item of shortsVideos) {
       const creator = extractShortsCreatorInfo(item);
@@ -527,6 +746,7 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
         avatarUrl: resolveCreatorAvatar(creator),
         title: getCleanMediaTitle(item),
         platform: creator.platform,
+        isDiscovered: false,
       });
     }
 
@@ -540,18 +760,28 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
         seenOnlineIds.add(key);
 
         const inferredPlatform: ShortsCreatorInfo['platform'] =
-          s.platform === 'tiktok' || s.platform === 'instagram' || s.platform === 'youtube'
+          s.platform === 'tiktok' ||
+          s.platform === 'instagram' ||
+          s.platform === 'youtube' ||
+          s.platform === 'reddit' ||
+          s.platform === 'vimeo' ||
+          s.platform === 'rss'
             ? s.platform
-            : creatorEntry.platform === 'tiktok'
-              ? 'tiktok'
-              : creatorEntry.platform === 'instagram'
-                ? 'instagram'
-                : 'youtube';
+            : creatorEntry.platform === 'tiktok' ||
+                creatorEntry.platform === 'instagram' ||
+                creatorEntry.platform === 'reddit' ||
+                creatorEntry.platform === 'vimeo' ||
+                creatorEntry.platform === 'rss'
+              ? creatorEntry.platform
+              : 'youtube';
 
         const ytId =
           extractYouTubeVideoId(s.url) ||
-          (/^[A-Za-z0-9_-]{11}$/.test(s.videoId) && inferredPlatform === 'youtube' ? s.videoId : null);
+          (/^[A-Za-z0-9_-]{11}$/.test(s.videoId) && inferredPlatform === 'youtube'
+            ? s.videoId
+            : null);
 
+        subOnlineCount += 1;
         entries.push({
           uid: `online_${key}`,
           kind: 'online',
@@ -569,65 +799,71 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
           avatarUrl: creatorEntry.avatarUrl,
           title: s.title,
           platform: inferredPlatform,
+          isDiscovered: false,
         });
       }
     }
 
-    if (discoverEnabled) {
-      for (const d of discoverShorts) {
-        const key = d.videoId || d.url;
-        if (!key || seenOnlineIds.has(key)) continue;
-        seenOnlineIds.add(key);
+    for (const d of filteredDiscoveredItems) {
+      const key = d.videoId || d.url;
+      if (!key || seenOnlineIds.has(key)) continue;
+      seenOnlineIds.add(key);
 
-        const inferredPlatform: ShortsCreatorInfo['platform'] =
-          d.platform === 'tiktok' || d.platform === 'instagram' || d.platform === 'youtube'
-            ? d.platform
-            : 'youtube';
+      const dPlatform: ShortsCreatorInfo['platform'] =
+        d.platform === 'tiktok' ||
+        d.platform === 'instagram' ||
+        d.platform === 'reddit' ||
+        d.platform === 'youtube'
+          ? d.platform
+          : 'youtube';
 
-        const ytId =
-          extractYouTubeVideoId(d.url) ||
-          (/^[A-Za-z0-9_-]{11}$/.test(d.videoId) && inferredPlatform === 'youtube'
-            ? d.videoId
-            : null);
+      const ytId =
+        extractYouTubeVideoId(d.url) ||
+        (/^[A-Za-z0-9_-]{11}$/.test(d.videoId) && dPlatform === 'youtube' ? d.videoId : null);
+      const creatorKey =
+        normalizeCreatorIdentifier(d.creatorHandle || d.creatorName || d.creatorChannelId) ||
+        `discover_${dPlatform}`;
 
-        const cName = d.creatorName || 'Online Discovery';
-        const cHandle = d.creatorHandle
-          ? d.creatorHandle.startsWith('@')
-            ? d.creatorHandle
-            : `@${d.creatorHandle}`
-          : `@${cName.replace(/\s+/g, '').toLowerCase()}`;
-
-        entries.push({
-          uid: `discover_${key}`,
-          kind: 'online',
-          short: d,
-          ytId,
-          creator: {
-            name: cName,
-            handle: cHandle,
-            platform: inferredPlatform,
-            channelId: d.channelId,
-            youtubeQuery: inferredPlatform === 'youtube' ? d.channelId || cHandle : undefined,
-            channelUrl: d.channelUrl,
-          },
-          creatorKey: normCreatorKey(cHandle || cName) || 'discover',
-          avatarUrl: d.creatorAvatarUrl,
-          title: d.title,
-          platform: inferredPlatform,
-        });
-      }
+      discCount += 1;
+      entries.push({
+        uid: `online_${key}`,
+        kind: 'online',
+        short: d,
+        ytId,
+        creator: {
+          name: d.creatorName || 'Online Discovery',
+          handle: d.creatorHandle || '@discover',
+          platform: dPlatform,
+          channelId: d.creatorChannelId,
+          youtubeQuery: d.creatorChannelId || d.creatorHandle,
+          channelUrl: d.creatorUrl,
+        },
+        creatorKey,
+        avatarUrl: d.creatorAvatarUrl,
+        title: d.title,
+        platform: dPlatform,
+        isDiscovered: true,
+        topic: d.topic,
+      });
     }
 
-    return { unifiedShorts: entries, onlineCount: seenOnlineIds.size };
-  }, [shortsVideos, mergedCreators, discoverEnabled, discoverShorts]);
+    return {
+      unifiedShorts: entries,
+      onlineCount: seenOnlineIds.size,
+      subscribedOnlineCount: subOnlineCount,
+      discoveredCount: discCount,
+    };
+  }, [shortsVideos, mergedCreators, filteredDiscoveredItems]);
 
   // Filter unified Shorts by source, search, platform, aspect ratio & optional creator filter
   const filteredShorts = useMemo(() => {
     let base = unifiedShorts;
-    if (sourceFilter === 'local') {
+    if (sourceFilter === 'discover') {
+      base = base.filter((e) => e.kind === 'online' && Boolean(e.isDiscovered));
+    } else if (sourceFilter === 'local') {
       base = base.filter((e) => e.kind === 'local');
     } else if (sourceFilter === 'online') {
-      base = base.filter((e) => e.kind === 'online');
+      base = base.filter((e) => e.kind === 'online' && !e.isDiscovered);
     } else if (sourceFilter === 'liked') {
       base = base.filter((e) => likedSet.has(e.uid));
     }
@@ -660,69 +896,18 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
         return sp ? sp.aspectCategory === 'landscape' : false;
       });
     }
-    if (feedOrderMode === 'random' && base.length > 1) {
-      const shuffled = [...base];
-      let seed = feedSeed || 1;
-      for (let i = shuffled.length - 1; i > 0; i -= 1) {
-        seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
-        const j = seed % (i + 1);
-        const tmp = shuffled[i];
-        shuffled[i] = shuffled[j];
-        shuffled[j] = tmp;
-      }
-      return shuffled;
-    }
-
-    if (feedOrderMode === 'algorithm' && base.length > 1) {
-      const creatorAffinity: Record<string, number> = {};
-      const platformAffinity: Record<string, number> = {};
-      for (const entry of unifiedShorts) {
-        if (likedSet.has(entry.uid)) {
-          creatorAffinity[entry.creatorKey] = (creatorAffinity[entry.creatorKey] || 0) + 1;
-          platformAffinity[entry.platform] = (platformAffinity[entry.platform] || 0) + 1;
-        }
-      }
-
-      const scored = base.map((entry, idx) => {
-        const isWatched = Boolean(viewedAtMap[entry.uid]);
-        const cScore = Math.min(3, creatorAffinity[entry.creatorKey] || 0) * 32;
-        const pScore = Math.min(4, platformAffinity[entry.platform] || 0) * 12;
-        const freshBonus = isWatched ? -32 : 42;
-        const recencyBonus = Math.max(0, 18 - idx * 0.6);
-        const sessionJitter = hashStr32(`${entry.uid}:${feedSeed}`) % 38;
-        return {
-          entry,
-          score: freshBonus + cScore + pScore + recencyBonus + sessionJitter,
-        };
-      });
-
-      scored.sort((a, b) => b.score - a.score);
-
-      // Creator-diversity pass so clips from the same creator/channel are interleaved instead of stacked consecutively
-      const pool = scored.map((s) => s.entry);
-      const interleaved: UnifiedShortEntry[] = [];
-      let lastCreatorKey: string | null = null;
-      while (pool.length > 0) {
-        const pickIdx = pool.findIndex((item) => item.creatorKey !== lastCreatorKey);
-        const chosenIdx = pickIdx >= 0 ? pickIdx : 0;
-        const [picked] = pool.splice(chosenIdx, 1);
-        interleaved.push(picked);
-        lastCreatorKey = picked.creatorKey;
-      }
-      return interleaved;
-    }
-
-    // 'latest': chronological / recency first
-    return [...base].sort((a, b) => {
-      const timeA =
-        a.kind === 'local'
-          ? Date.parse(a.item.modifiedAt) || 0
-          : Date.parse(a.short.publishedAt || '') || 0;
-      const timeB =
-        b.kind === 'local'
-          ? Date.parse(b.item.modifiedAt) || 0
-          : Date.parse(b.short.publishedAt || '') || 0;
-      return timeB - timeA;
+    const withTimestamps = base.map((entry) => ({
+      ...entry,
+      timestampMs:
+        entry.kind === 'local'
+          ? Date.parse(entry.item.modifiedAt) || 0
+          : Date.parse(entry.short.publishedAt || '') || 0,
+    }));
+    return orderShortsFeed(withTimestamps, {
+      mode: feedOrderMode,
+      feedSeed,
+      likedIds: likedSet,
+      viewedSnapshot,
     });
   }, [
     unifiedShorts,
@@ -735,7 +920,7 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
     specsMap,
     feedOrderMode,
     feedSeed,
-    viewedAtMap,
+    viewedSnapshot,
   ]);
 
   // Filter Gallery Photos by search & aspect ratio
@@ -977,25 +1162,22 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
 
   const handleAddFeed = async (
     query: string,
-    platformHint: 'auto' | 'youtube' | 'tiktok' | 'instagram' = feedPlatform
+    platformHint: SocialSourcePlatform = feedPlatform,
+    options?: { stayInShorts?: boolean }
   ) => {
     const clean = query.trim();
     if (!clean) return;
     setAddingFeed(true);
     setFeedError(null);
+    setFeedNotice(null);
     try {
-      const lower = clean.toLowerCase();
-      const detectedSocial: 'tiktok' | 'instagram' | null =
-        platformHint === 'tiktok' || lower.includes('tiktok.com')
-          ? 'tiktok'
-          : platformHint === 'instagram' || lower.includes('instagram.com')
-            ? 'instagram'
-            : null;
+      const detectedSocial = detectSocialPlatformFromQuery(clean, platformHint);
+      const isHashtagAuto = clean.startsWith('#') && platformHint === 'auto' && !detectedSocial;
 
-      // If YouTube or auto YouTube link/handle, also sync into main YouTube channels if handler exists
+      // If YouTube or auto handle/URL (when not explicitly a non-YT social source or hashtag), sync into main YouTube channels first
       const looksYouTube =
-        !detectedSocial &&
-        (platformHint === 'youtube' || platformHint === 'auto');
+        !isHashtagAuto &&
+        (detectedSocial === 'youtube' || (!detectedSocial && platformHint === 'auto'));
 
       if (looksYouTube && onAddYouTubeChannel) {
         try {
@@ -1005,9 +1187,12 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
             onAddYouTubeChannel({ ...ch, isFollowing: true });
             const k = normCreatorKey(ch.handle || ch.title) || ch.channelId.toLowerCase();
             setFeedQuery('');
-            setSelectedCreatorKey(k);
-            setCreatorSubTab('online');
-            setActiveTab('channels');
+            setFeedNotice(`Synced ${ch.title} (${ch.shorts?.length || 0} Shorts) to your feed.`);
+            if (!options?.stayInShorts) {
+              setSelectedCreatorKey(k);
+              setCreatorSubTab('online');
+              setActiveTab('channels');
+            }
             return;
           }
         } catch {
@@ -1016,19 +1201,89 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
       }
 
       const explicitPlatform =
-        detectedSocial || (platformHint === 'auto' ? undefined : platformHint);
+        detectedSocial ||
+        (isHashtagAuto ? 'tiktok' : platformHint === 'auto' ? undefined : platformHint);
       const feed = await fetchShortsCreatorFeed(clean, true, explicitPlatform);
       onAddCreatorFeed(feed);
       setFeedQuery('');
-      const k = normCreatorKey(feed.handle || feed.title) || feed.id.toLowerCase();
-      setSelectedCreatorKey(k);
-      setCreatorSubTab('online');
-      setActiveTab('channels');
+      setFeedNotice(
+        `Added ${feed.title} (${feed.platform.toUpperCase()} · ${feed.shorts.length} clips) to Shorts.`
+      );
+      if (!options?.stayInShorts) {
+        const k = normCreatorKey(feed.handle || feed.title) || feed.id.toLowerCase();
+        setSelectedCreatorKey(k);
+        setCreatorSubTab('online');
+        setActiveTab('channels');
+      }
     } catch (err) {
       setFeedError(err instanceof Error ? err.message : 'Unable to load Shorts creator feed.');
     } finally {
       setAddingFeed(false);
     }
+  };
+
+  const handleFollowDiscoveredCreator = async (creator: ShortsCreatorInfo) => {
+    const key = normalizeCreatorIdentifier(creator.handle || creator.name || creator.channelId);
+    if (!key) return;
+    setFollowingCreatorKeyMap((prev) => ({ ...prev, [key]: true }));
+    try {
+      const targetQuery = creator.channelId || creator.channelUrl || creator.handle || creator.name;
+      const hint: SocialSourcePlatform =
+        creator.platform === 'youtube' ||
+        creator.platform === 'tiktok' ||
+        creator.platform === 'instagram' ||
+        creator.platform === 'reddit' ||
+        creator.platform === 'vimeo' ||
+        creator.platform === 'rss'
+          ? creator.platform
+          : 'auto';
+      await handleAddFeed(targetQuery, hint, { stayInShorts: true });
+    } finally {
+      setFollowingCreatorKeyMap((prev) => ({ ...prev, [key]: false }));
+    }
+  };
+
+  const handleHideDiscoveredCreator = (creator: ShortsCreatorInfo, uid: string) => {
+    const key = normalizeCreatorIdentifier(creator.handle || creator.name);
+    if (key) {
+      setBlockedCreatorKeys((prev) => (prev.includes(key) ? prev : [...prev, key]));
+    } else {
+      setDismissedDiscoverIds((prev) => (prev.includes(uid) ? prev : [...prev, uid]));
+    }
+    setFeedNotice(`Hid ${creator.name} from Unlisted Discovery.`);
+  };
+
+  const handleToggleDiscoverTopic = (topicLabel: string) => {
+    setDiscoverTopics((prev) => {
+      const exists = prev.some((t) => t.toLowerCase() === topicLabel.toLowerCase());
+      if (exists) {
+        return prev.length > 1
+          ? prev.filter((t) => t.toLowerCase() !== topicLabel.toLowerCase())
+          : prev;
+      }
+      return [...prev, topicLabel].slice(0, 6);
+    });
+  };
+
+  const handleAddCustomDiscoverTopic = (e: React.FormEvent) => {
+    e.preventDefault();
+    const clean = customTopicInput.trim();
+    if (!clean) return;
+    setDiscoverEnabled(true);
+    setDiscoverTopics((prev) => {
+      if (prev.some((t) => t.toLowerCase() === clean.toLowerCase())) return prev;
+      return [clean, ...prev].slice(0, 6);
+    });
+    setCustomTopicInput('');
+  };
+
+  const handleToggleDiscoverPlatform = (plat: DiscoverPlatformId) => {
+    setDiscoverPlatforms((prev) => {
+      if (prev.includes(plat)) {
+        return prev.length > 1 ? prev.filter((p) => p !== plat) : prev;
+      }
+      return [...prev, plat];
+    });
   };
 
   const handleSyncAllFeeds = async () => {
@@ -1048,7 +1303,7 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
     }
   };
 
-  // Pinpoint straight from any Short/TikTok/Reel clip -> its YouTube channel or Creator Feed page
+  // Pinpoint straight from any Short/TikTok/Reel/Reddit/Vimeo clip -> its YouTube channel or Creator Feed page
   const handlePinpointCreator = (info: ShortsCreatorInfo) => {
     videoRefs.current.forEach((v) => v?.pause());
     if (info.platform === 'youtube' && onOpenYouTubeChannel) {
@@ -1063,16 +1318,14 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
     if (
       !existing?.feed &&
       !existing?.youtubeChannel &&
-      (info.platform === 'tiktok' || info.platform === 'instagram' || info.platform === 'youtube')
+      (info.platform === 'tiktok' ||
+        info.platform === 'instagram' ||
+        info.platform === 'youtube' ||
+        info.platform === 'reddit' ||
+        info.platform === 'vimeo' ||
+        info.platform === 'rss')
     ) {
-      void handleAddFeed(
-        info.channelUrl || info.handle || info.name,
-        info.platform === 'tiktok'
-          ? 'tiktok'
-          : info.platform === 'instagram'
-            ? 'instagram'
-            : 'youtube'
-      );
+      void handleAddFeed(info.channelUrl || info.handle || info.name, info.platform);
     }
   };
 
@@ -1085,6 +1338,15 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
     }
     if (info.platform === 'instagram') {
       return { label: 'Reel', cls: 'bg-fuchsia-600 text-white' };
+    }
+    if (info.platform === 'reddit') {
+      return { label: 'Reddit', cls: 'bg-orange-600 text-white' };
+    }
+    if (info.platform === 'vimeo') {
+      return { label: 'Vimeo', cls: 'bg-sky-600 text-white' };
+    }
+    if (info.platform === 'rss') {
+      return { label: 'RSS Feed', cls: 'bg-amber-600 text-white' };
     }
     return { label: 'Shorts Clip', cls: 'bg-[#2563EB] text-white' };
   };
@@ -1102,14 +1364,14 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
             Shorts &amp; Gallery
           </h1>
           <p className="text-xs text-[#94A3B8]">
-            {shortsVideos.length} local clips · {onlineCount} online YouTube &amp; creator Shorts ·{' '}
+            {shortsVideos.length} local clips · {subscribedOnlineCount} subscribed · {discoveredCount} unlisted discovery ·{' '}
             {galleryPhotos.length} Gallery photos
           </p>
         </div>
 
         <div className="flex w-full max-w-full flex-col gap-2 lg:w-auto lg:items-end">
           {/* Primary Section Tabs */}
-          <div className="flex max-w-full items-center gap-1 overflow-x-auto rounded-lg border border-[#1E293B] bg-[#111622] p-1 no-scrollbar">
+          <div className="flex max-w-full flex-wrap items-center gap-1 rounded-lg border border-[#1E293B] bg-[#111622] p-1">
             <button
               type="button"
               onClick={() => setActiveTab('shorts')}
@@ -1151,8 +1413,8 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
             </button>
           </div>
 
-          {/* Secondary Filter & Playback Bar (horizontally scrollable on small phones) */}
-          <div className="flex max-w-full items-center gap-2 overflow-x-auto pb-0.5 no-scrollbar sm:flex-wrap">
+          {/* Secondary Filter & Playback Bar (wraps cleanly on all viewports) */}
+          <div className="flex max-w-full flex-wrap items-center gap-2 pb-0.5">
             {activeTab === 'shorts' && (
               <>
                 <div className="flex shrink-0 items-center gap-1 rounded-lg border border-[#1E293B] bg-[#111622] p-1">
@@ -1191,8 +1453,9 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
                   }}
                   className="h-9 shrink-0 rounded-lg border border-[#1E293B] bg-[#111622] px-2.5 text-xs font-medium text-[#F1F5F9]"
                 >
-                  <option value="all">All ({unifiedShorts.length})</option>
-                  <option value="online">Online YT ({onlineCount})</option>
+                  <option value="all">All Sources ({unifiedShorts.length})</option>
+                  <option value="discover">Unlisted Discover ({discoveredCount})</option>
+                  <option value="online">Subscribed ({subscribedOnlineCount})</option>
                   <option value="local">Local Server ({shortsVideos.length})</option>
                   <option value="liked">Liked ({likedIds.length})</option>
                 </select>
@@ -1201,6 +1464,7 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
                   <>
                     <button
                       type="button"
+                      aria-pressed={autoAdvance}
                       onClick={() => setAutoAdvance((a) => !a)}
                       title={autoAdvance ? 'Auto-Advance to next short' : 'Loop current short'}
                       className={`inline-flex h-9 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium whitespace-nowrap shrink-0 ${
@@ -1226,8 +1490,10 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
                 <div className="flex shrink-0 items-center gap-1 rounded-lg border border-[#1E293B] bg-[#111622] p-1">
                   <button
                     type="button"
+                    aria-pressed={feedOrderMode === 'random'}
                     onClick={() => {
                       setFeedOrderMode('random');
+                      setViewedSnapshot({ ...viewedAtMap });
                       setFeedSeed((Date.now() ^ Math.floor(Math.random() * 0xffffffff)) >>> 0);
                       setActiveIndex(0);
                       feedContainerRef.current?.scrollTo({ top: 0, behavior: 'smooth' });
@@ -1244,8 +1510,10 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
                   </button>
                   <button
                     type="button"
+                    aria-pressed={feedOrderMode === 'algorithm'}
                     onClick={() => {
                       setFeedOrderMode('algorithm');
+                      setViewedSnapshot({ ...viewedAtMap });
                       setActiveIndex(0);
                       feedContainerRef.current?.scrollTo({ top: 0, behavior: 'smooth' });
                     }}
@@ -1261,6 +1529,7 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
                   </button>
                   <button
                     type="button"
+                    aria-pressed={feedOrderMode === 'latest'}
                     onClick={() => {
                       setFeedOrderMode('latest');
                       setActiveIndex(0);
@@ -1277,30 +1546,17 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
                   </button>
                 </div>
 
-                <button
-                  type="button"
-                  onClick={() => setDiscoverEnabled((v) => !v)}
-                  title="Automatically stream random online YouTube Shorts, TikToks & Reels without manually adding channels"
-                  className={`inline-flex h-9 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium whitespace-nowrap shrink-0 ${
-                    discoverEnabled
-                      ? 'border-[#38BDF8]/60 bg-[#38BDF8]/15 text-[#7DD3FC]'
-                      : 'border-[#1E293B] bg-[#111622] text-[#94A3B8] hover:text-white'
-                  }`}
-                >
-                  <Sparkles size={12} />
-                  Online Mix {discoverEnabled ? 'On' : 'Off'}
-                </button>
-
                 {(unifiedShorts.length > 1 || discoverEnabled) && (
                   <button
                     type="button"
                     disabled={discoverLoading}
                     onClick={() => {
                       setFeedSeed((Date.now() ^ Math.floor(Math.random() * 0xffffffff)) >>> 0);
+                      setViewedSnapshot({ ...viewedAtMap });
                       setActiveIndex(0);
                       feedContainerRef.current?.scrollTo({ top: 0, behavior: 'smooth' });
                       if (discoverEnabled) {
-                        void loadDiscoverFeed(true);
+                        void loadDiscoveredShorts(true);
                       }
                     }}
                     title="Pull fresh online Shorts & reshuffle"
@@ -1316,7 +1572,15 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
                   value={platformFilter}
                   onChange={(e) =>
                     setPlatformFilter(
-                      e.target.value as 'all' | 'youtube' | 'tiktok' | 'instagram' | 'local'
+                      e.target.value as
+                        | 'all'
+                        | 'youtube'
+                        | 'tiktok'
+                        | 'instagram'
+                        | 'reddit'
+                        | 'vimeo'
+                        | 'rss'
+                        | 'local'
                     )
                   }
                   className="h-9 shrink-0 rounded-lg border border-[#1E293B] bg-[#111622] px-2.5 text-xs font-medium text-[#F1F5F9]"
@@ -1325,6 +1589,9 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
                   <option value="youtube">YouTube Shorts</option>
                   <option value="tiktok">TikTok</option>
                   <option value="instagram">Reels</option>
+                  <option value="reddit">Reddit Video</option>
+                  <option value="vimeo">Vimeo</option>
+                  <option value="rss">RSS Video Feeds</option>
                   <option value="local">Local Clips</option>
                 </select>
               </>
@@ -1391,71 +1658,244 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
 
       {/* Quick Online Short / TikTok / Reel Streamer & Multi-Platform Creator Sync Bar */}
       {activeTab === 'shorts' && (
-        <div className="grid grid-cols-1 gap-2.5 lg:grid-cols-2">
-          <form
-            onSubmit={(e) => void handleWatchDirectShortUrl(e)}
-            className="flex items-center gap-2 rounded-xl border border-[#1E293B] bg-[#111622] p-2.5"
-          >
-            <Link2 size={14} className="ml-1 shrink-0 text-[#EC4899]" />
-            <input
-              type="url"
-              value={directUrlInput}
-              onChange={(e) => setDirectUrlInput(e.target.value)}
-              placeholder="Watch YouTube Short, TikTok, or Reel URL..."
-              className="h-9 min-w-0 flex-1 rounded-lg border border-[#1E293B] bg-[#0A0D14] px-3 text-xs sm:text-sm text-[#F1F5F9] placeholder:text-[#94A3B8]/60"
-            />
-            <button
-              type="submit"
-              disabled={resolvingDirectUrl || !directUrlInput.trim()}
-              className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-[#EC4899] px-3.5 text-xs font-semibold text-white hover:bg-[#DB2777] disabled:opacity-50 whitespace-nowrap shrink-0"
+        <div className="space-y-2.5">
+          <div className="grid grid-cols-1 gap-2.5 lg:grid-cols-2">
+            <form
+              onSubmit={(e) => void handleWatchDirectShortUrl(e)}
+              className="flex items-center gap-2 rounded-xl border border-[#1E293B] bg-[#111622] p-2.5"
             >
-              <Play size={13} />
-              {resolvingDirectUrl ? 'Loading...' : 'Watch'}
-            </button>
-          </form>
+              <Link2 size={14} className="ml-1 shrink-0 text-[#EC4899]" />
+              <input
+                type="url"
+                value={directUrlInput}
+                onChange={(e) => setDirectUrlInput(e.target.value)}
+                placeholder="Paste Short, TikTok, or Reel URL..."
+                className="h-9 min-w-0 flex-1 rounded-lg border border-[#1E293B] bg-[#0A0D14] px-3 text-xs sm:text-sm text-[#F1F5F9] placeholder:text-[#94A3B8]/60"
+              />
+              <button
+                type="submit"
+                disabled={resolvingDirectUrl || !directUrlInput.trim()}
+                className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-[#EC4899] px-3.5 text-xs font-semibold text-white hover:bg-[#DB2777] disabled:opacity-50 whitespace-nowrap shrink-0"
+              >
+                <Play size={13} />
+                {resolvingDirectUrl ? 'Loading...' : 'Watch'}
+              </button>
+            </form>
 
-          <form
-            onSubmit={(e) => {
-              e.preventDefault();
-              void handleAddFeed(feedQuery, feedPlatform);
-            }}
-            className="flex items-center gap-2 rounded-xl border border-[#1E293B] bg-[#111622] p-2.5"
-          >
-            <select
-              aria-label="Quick Add Platform"
-              value={feedPlatform}
-              onChange={(e) =>
-                setFeedPlatform(e.target.value as 'auto' | 'youtube' | 'tiktok' | 'instagram')
-              }
-              className="h-9 shrink-0 rounded-lg border border-[#1E293B] bg-[#0A0D14] px-2 text-xs font-medium text-[#F1F5F9]"
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                void handleAddFeed(feedQuery, feedPlatform);
+              }}
+              className="flex flex-wrap items-center gap-2 rounded-xl border border-[#1E293B] bg-[#111622] p-2.5 sm:flex-nowrap"
             >
-              <option value="auto">Auto</option>
-              <option value="youtube">YouTube</option>
-              <option value="tiktok">TikTok</option>
-              <option value="instagram">Instagram</option>
-            </select>
-            <input
-              type="text"
-              value={feedQuery}
-              onChange={(e) => setFeedQuery(e.target.value)}
-              placeholder="Add YT, TikTok, or Instagram creator (@handle or URL)..."
-              className="h-9 min-w-0 flex-1 rounded-lg border border-[#1E293B] bg-[#0A0D14] px-3 text-xs sm:text-sm text-[#F1F5F9] placeholder:text-[#94A3B8]/60"
-            />
-            <button
-              type="submit"
-              disabled={addingFeed || !feedQuery.trim()}
-              className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-[#1E293B] bg-[#0A0D14] px-3.5 text-xs font-semibold text-[#F1F5F9] hover:border-[#EC4899] disabled:opacity-50 whitespace-nowrap shrink-0"
-            >
-              <Plus size={13} />
-              {addingFeed ? 'Adding...' : 'Add Source'}
-            </button>
-          </form>
+              <select
+                aria-label="Quick Add Platform"
+                value={feedPlatform}
+                onChange={(e) => setFeedPlatform(e.target.value as SocialSourcePlatform)}
+                className="h-9 shrink-0 rounded-lg border border-[#1E293B] bg-[#0A0D14] px-2.5 text-xs font-medium text-[#F1F5F9]"
+              >
+                <option value="auto">Auto</option>
+                <option value="youtube">YouTube</option>
+                <option value="tiktok">TikTok</option>
+                <option value="instagram">Instagram</option>
+                <option value="reddit">Reddit</option>
+                <option value="vimeo">Vimeo</option>
+                <option value="rss">RSS</option>
+              </select>
+              <input
+                type="text"
+                value={feedQuery}
+                onChange={(e) => setFeedQuery(e.target.value)}
+                placeholder="@handle, #tag, URL (TikTok / IG / YT / r/...)"
+                className="h-9 min-w-[160px] flex-1 rounded-lg border border-[#1E293B] bg-[#0A0D14] px-3 text-xs sm:text-sm text-[#F1F5F9] placeholder:text-[#94A3B8]/60"
+              />
+              <button
+                type="submit"
+                disabled={addingFeed || !feedQuery.trim()}
+                className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-[#1E293B] bg-[#0A0D14] px-3.5 text-xs font-semibold text-[#F1F5F9] hover:border-[#EC4899] disabled:opacity-50 whitespace-nowrap shrink-0"
+              >
+                <Plus size={13} />
+                {addingFeed ? 'Adding...' : 'Add Source'}
+              </button>
+            </form>
+          </div>
+
+          {/* Unlisted Channels & Interests Discovery Strip */}
+          <div className="flex flex-col gap-2.5 rounded-xl border border-[#1E293B] bg-[#111622] px-3 py-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  aria-pressed={discoverEnabled}
+                  onClick={() => setDiscoverEnabled((prev) => !prev)}
+                  className={`inline-flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-semibold transition-colors whitespace-nowrap ${
+                    discoverEnabled
+                      ? 'border-[#EC4899]/60 bg-[#EC4899]/20 text-pink-200'
+                      : 'border-[#1E293B] bg-[#0A0D14] text-[#94A3B8] hover:text-white'
+                  }`}
+                >
+                  <Compass size={13} />
+                  Discover Unlisted: {discoverEnabled ? 'On' : 'Off'}
+                </button>
+
+                {discoverEnabled && (
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {(['youtube', 'tiktok', 'instagram', 'reddit'] as DiscoverPlatformId[]).map(
+                      (plat) => {
+                        const active = discoverPlatforms.includes(plat);
+                        const label =
+                          plat === 'youtube'
+                            ? 'YouTube'
+                            : plat === 'tiktok'
+                              ? 'TikTok'
+                              : plat === 'instagram'
+                                ? 'Instagram'
+                                : 'Reddit';
+                        return (
+                          <button
+                            key={plat}
+                            type="button"
+                            aria-pressed={active}
+                            onClick={() => handleToggleDiscoverPlatform(plat)}
+                            className={`inline-flex h-7 items-center gap-1 rounded-md border px-2 text-[11px] font-medium transition-colors whitespace-nowrap ${
+                              active
+                                ? 'border-[#38BDF8]/50 bg-[#38BDF8]/15 text-sky-200'
+                                : 'border-[#1E293B] bg-[#0A0D14] text-[#64748B] hover:text-[#CBD5E1]'
+                            }`}
+                          >
+                            <Globe size={10} />
+                            {label}
+                          </button>
+                        );
+                      }
+                    )}
+                  </div>
+                )}
+              </div>
+
+              {discoverEnabled && (
+                <div className="flex flex-wrap items-center gap-2">
+                  <form onSubmit={handleAddCustomDiscoverTopic} className="flex items-center gap-1.5">
+                    <input
+                      type="text"
+                      value={customTopicInput}
+                      onChange={(e) => setCustomTopicInput(e.target.value)}
+                      placeholder="Add topic (e.g. Sitcoms, Marvel)..."
+                      aria-label="Custom Discovery Topic"
+                      className="h-8 w-44 sm:w-52 rounded-lg border border-[#1E293B] bg-[#0A0D14] px-2.5 text-xs text-[#F1F5F9] placeholder:text-[#94A3B8]/60"
+                    />
+                    <button
+                      type="submit"
+                      disabled={!customTopicInput.trim()}
+                      className="inline-flex h-8 items-center gap-1 rounded-lg border border-[#1E293B] bg-[#0A0D14] px-2.5 text-xs font-medium text-[#F1F5F9] hover:border-[#EC4899] disabled:opacity-45 whitespace-nowrap"
+                    >
+                      <Plus size={12} />
+                      Topic
+                    </button>
+                  </form>
+                  <button
+                    type="button"
+                    disabled={discoverLoading}
+                    onClick={() => void loadDiscoveredShorts(true)}
+                    className="inline-flex h-8 items-center gap-1 rounded-lg border border-[#1E293B] bg-[#0A0D14] px-2.5 text-xs font-medium text-[#CBD5E1] hover:border-[#EC4899]/60 hover:text-white disabled:opacity-50 whitespace-nowrap"
+                  >
+                    <RefreshCw size={12} className={discoverLoading ? 'animate-spin' : ''} />
+                    {discoverLoading ? 'Discovering...' : 'Refresh Discover'}
+                  </button>
+                </div>
+              )}
+            </div>
+
+            {discoverEnabled && (
+              <div className="flex flex-wrap items-center gap-1.5">
+                {DISCOVER_TOPIC_PRESETS.map((preset) => {
+                  const selected = discoverTopics.some(
+                    (t) => t.toLowerCase() === preset.label.toLowerCase()
+                  );
+                  return (
+                    <button
+                      key={preset.id}
+                      type="button"
+                      aria-pressed={selected}
+                      onClick={() => handleToggleDiscoverTopic(preset.label)}
+                      className={`inline-flex h-7 items-center gap-1 rounded-md border px-2.5 text-[11px] font-medium transition-colors whitespace-nowrap ${
+                        selected
+                          ? 'border-[#EC4899]/60 bg-[#EC4899] text-white'
+                          : 'border-[#1E293B] bg-[#0A0D14] text-[#94A3B8] hover:text-white'
+                      }`}
+                    >
+                      {preset.label}
+                    </button>
+                  );
+                })}
+                {discoverTopics
+                  .filter(
+                    (t) =>
+                      !DISCOVER_TOPIC_PRESETS.some(
+                        (p) => p.label.toLowerCase() === t.toLowerCase()
+                      )
+                  )
+                  .map((customTopic) => (
+                    <button
+                      key={customTopic}
+                      type="button"
+                      aria-pressed={true}
+                      onClick={() => handleToggleDiscoverTopic(customTopic)}
+                      title="Click to remove custom discovery topic"
+                      className="inline-flex h-7 items-center gap-1 rounded-md border border-[#EC4899]/60 bg-[#EC4899] px-2.5 text-[11px] font-medium text-white whitespace-nowrap"
+                    >
+                      {customTopic}
+                      <X size={11} />
+                    </button>
+                  ))}
+                {discoverWarnings.length > 0 && (
+                  <span className="ml-auto text-[11px] text-[#94A3B8]">
+                    {discoverWarnings[0]}
+                  </span>
+                )}
+              </div>
+            )}
+          </div>
         </div>
       )}
 
       {directUrlError && (
-        <div className="rounded-xl border border-red-500/30 bg-red-950/25 px-4 py-2.5 text-xs text-red-200">
-          {directUrlError}
+        <div className="flex items-center justify-between gap-2 rounded-xl border border-red-500/30 bg-red-950/25 px-4 py-2.5 text-xs text-red-200">
+          <span>{directUrlError}</span>
+          <button
+            type="button"
+            onClick={() => setDirectUrlError(null)}
+            className="shrink-0 font-medium text-red-300 hover:text-white"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
+
+      {activeTab === 'shorts' && feedError && (
+        <div className="flex items-center justify-between gap-2 rounded-xl border border-red-500/30 bg-red-950/25 px-4 py-2.5 text-xs text-red-200">
+          <span>{feedError}</span>
+          <button
+            type="button"
+            onClick={() => setFeedError(null)}
+            className="shrink-0 font-medium text-red-300 hover:text-white"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
+
+      {feedNotice && (
+        <div className="flex items-center justify-between gap-2 rounded-xl border border-emerald-500/30 bg-emerald-950/20 px-4 py-2.5 text-xs text-emerald-200">
+          <span>{feedNotice}</span>
+          <button
+            type="button"
+            onClick={() => setFeedNotice(null)}
+            className="shrink-0 font-medium text-emerald-300 hover:text-white"
+          >
+            Dismiss
+          </button>
         </div>
       )}
 
@@ -1568,7 +2008,7 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
                     setPlatformFilter('all');
                     setCreatorFilterKey(null);
                     setShortsSearch('');
-                    void loadDiscoverFeed(true);
+                    void loadDiscoveredShorts(true);
                   }}
                   className="inline-flex min-h-[40px] items-center gap-2 rounded-lg bg-[#EC4899] px-4 py-2 text-xs font-semibold text-white hover:bg-[#DB2777] disabled:opacity-50"
                 >
@@ -1639,7 +2079,7 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
                           {isActive && ytId ? (
                             <iframe
                               key={`${ytId}_${muted ? 'm' : 'u'}`}
-                              src={`https://www.youtube-nocookie.com/embed/${ytId}?autoplay=1&loop=1&playlist=${ytId}&playsinline=1&rel=0&mute=${muted ? 1 : 0}`}
+                              src={`https://www.youtube-nocookie.com/embed/${ytId}?autoplay=1&loop=1&playlist=${ytId}&playsinline=1&rel=0&enablejsapi=1&mute=${muted ? 1 : 0}`}
                               title={entry.title}
                               allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; fullscreen"
                               allowFullScreen
@@ -1656,6 +2096,16 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
                               playsInline
                               loop={!autoAdvance}
                               muted={muted}
+                              onCanPlay={(e) => {
+                                if (idx === activeIndex && !pausedByTap) {
+                                  e.currentTarget.play().catch(() => {});
+                                }
+                              }}
+                              onLoadedData={(e) => {
+                                if (idx === activeIndex && !pausedByTap) {
+                                  e.currentTarget.play().catch(() => {});
+                                }
+                              }}
                               onError={() =>
                                 setStreamFailedMap((prev) => ({ ...prev, [entry.uid]: true }))
                               }
@@ -1739,41 +2189,84 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
 
                           {/* Bottom Attribution Gradient (compact when active iframe plays so YT controls stay unobstructed) */}
                           <div className="pointer-events-none absolute right-0 bottom-0 left-0 bg-gradient-to-t from-black/95 via-black/55 to-transparent p-3.5 pr-16 sm:p-4 sm:pr-16">
-                            <button
-                              type="button"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                handlePinpointCreator(creator);
-                              }}
-                              className="pointer-events-auto group/ch mb-1.5 inline-flex min-h-[44px] max-w-full items-center gap-2 rounded-xl pr-2 text-left transition-colors hover:bg-white/10"
-                            >
-                              {avatarUrl ? (
-                                <img
-                                  src={avatarUrl}
-                                  alt={creator.name}
-                                  referrerPolicy="no-referrer"
-                                  className="h-8 w-8 sm:h-9 sm:w-9 shrink-0 rounded-full border border-white/25 object-cover"
-                                />
-                              ) : (
-                                <div className="flex h-8 w-8 sm:h-9 sm:w-9 shrink-0 items-center justify-center rounded-full border border-white/25 bg-[#EF4444]/85 font-display text-xs font-bold text-white">
-                                  {creator.name.charAt(0).toUpperCase()}
+                            <div className="mb-1.5 flex flex-wrap items-center gap-2">
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  handlePinpointCreator(creator);
+                                }}
+                                className="pointer-events-auto group/ch inline-flex min-h-[44px] max-w-full items-center gap-2 rounded-xl pr-2 text-left transition-colors hover:bg-white/10"
+                              >
+                                {avatarUrl ? (
+                                  <img
+                                    src={avatarUrl}
+                                    alt={creator.name}
+                                    referrerPolicy="no-referrer"
+                                    className="h-8 w-8 sm:h-9 sm:w-9 shrink-0 rounded-full border border-white/25 object-cover"
+                                  />
+                                ) : (
+                                  <div className="flex h-8 w-8 sm:h-9 sm:w-9 shrink-0 items-center justify-center rounded-full border border-white/25 bg-[#EF4444]/85 font-display text-xs font-bold text-white">
+                                    {creator.name.charAt(0).toUpperCase()}
+                                  </div>
+                                )}
+                                <div className="min-w-0">
+                                  <div className="flex flex-wrap items-center gap-1.5">
+                                    <span className="truncate font-display text-xs sm:text-sm font-bold text-white group-hover/ch:text-[#38BDF8]">
+                                      {creator.name}
+                                    </span>
+                                    <span className={`rounded px-1.5 py-0.5 text-[10px] font-bold ${badge.cls}`}>
+                                      {badge.label}
+                                    </span>
+                                    {entry.isDiscovered && (
+                                      <span className="rounded border border-sky-400/40 bg-sky-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-sky-200">
+                                        Unlisted
+                                      </span>
+                                    )}
+                                  </div>
+                                  <p className="truncate font-mono-data text-[10px] sm:text-[11px] text-[#CBD5E1] group-hover/ch:underline">
+                                    {creator.handle} ·{' '}
+                                    {creator.platform === 'youtube' ? 'View Channel →' : 'View Creator →'}
+                                  </p>
+                                </div>
+                              </button>
+
+                              {entry.isDiscovered && (
+                                <div className="pointer-events-auto flex items-center gap-1.5">
+                                  <button
+                                    type="button"
+                                    disabled={Boolean(
+                                      followingCreatorKeyMap[
+                                        normalizeCreatorIdentifier(
+                                          creator.handle || creator.name || creator.channelId
+                                        )
+                                      ]
+                                    )}
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      void handleFollowDiscoveredCreator(creator);
+                                    }}
+                                    className="inline-flex min-h-[32px] items-center gap-1 rounded-lg bg-[#EC4899] px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-[#DB2777] disabled:opacity-50"
+                                  >
+                                    <UserPlus size={12} />
+                                    Follow
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      handleHideDiscoveredCreator(creator, entry.uid);
+                                    }}
+                                    title="Hide this creator from Unlisted Discovery"
+                                    aria-label={`Hide creator ${creator.name}`}
+                                    className="inline-flex min-h-[32px] items-center gap-1 rounded-lg border border-white/20 bg-black/70 px-2 py-1 text-[11px] font-medium text-[#CBD5E1] hover:bg-black/90 hover:text-white"
+                                  >
+                                    <EyeOff size={12} />
+                                    Hide
+                                  </button>
                                 </div>
                               )}
-                              <div className="min-w-0">
-                                <div className="flex items-center gap-1.5">
-                                  <span className="truncate font-display text-xs sm:text-sm font-bold text-white group-hover/ch:text-[#38BDF8]">
-                                    {creator.name}
-                                  </span>
-                                  <span className={`rounded px-1.5 py-0.5 text-[10px] font-bold ${badge.cls}`}>
-                                    Online {badge.label}
-                                  </span>
-                                </div>
-                                <p className="truncate font-mono-data text-[10px] sm:text-[11px] text-[#CBD5E1] group-hover/ch:underline">
-                                  {creator.handle} ·{' '}
-                                  {creator.platform === 'youtube' ? 'View Channel →' : 'View Creator →'}
-                                </p>
-                              </div>
-                            </button>
+                            </div>
 
                             <p className="line-clamp-2 font-display text-xs sm:text-sm font-semibold text-white drop-shadow">
                               {entry.title}
@@ -2143,18 +2636,25 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
                         className="w-full text-left"
                       >
                         <div className="relative aspect-[9/16] overflow-hidden rounded-xl border border-[#1E293B] bg-[#111622]">
-                          <img
-                            src={entry.short.thumbnailUrl}
-                            alt={entry.title}
-                            loading="lazy"
-                            referrerPolicy="no-referrer"
-                            className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-105"
-                          />
+                          {entry.short.thumbnailUrl ? (
+                            <img
+                              src={entry.short.thumbnailUrl}
+                              alt={entry.title}
+                              loading="lazy"
+                              referrerPolicy="no-referrer"
+                              className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-105"
+                            />
+                          ) : (
+                            <div className="flex h-full w-full flex-col items-center justify-center gap-2 bg-[#090D16] text-[#94A3B8]">
+                              <Film size={26} />
+                              <span className="font-mono-data text-[10px]">{badge.label}</span>
+                            </div>
+                          )}
                           <span
                             className={`absolute top-2 left-2 inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-semibold backdrop-blur-sm ${badge.cls}`}
                           >
                             <Play size={10} fill="currentColor" />
-                            {badge.label}
+                            {entry.isDiscovered ? `Unlisted · ${badge.label}` : badge.label}
                           </span>
                         </div>
                         <p className="mt-2 line-clamp-2 text-xs sm:text-sm font-medium text-[#F1F5F9]">
@@ -2170,19 +2670,42 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
                         >
                           {creator.handle}
                         </button>
-                        <button
-                          type="button"
-                          aria-label="Grab Short to Gallery"
-                          onClick={() =>
-                            void handleGrabShortInPlace(entry.short.url, grabKey, entry.title)
-                          }
-                          className={`inline-flex shrink-0 items-center gap-1 text-[11px] font-medium ${
-                            isGrabbed ? 'text-emerald-400' : 'text-[#94A3B8] hover:text-[#38BDF8]'
-                          }`}
-                        >
-                          {isGrabbed ? <Check size={12} /> : <DownloadCloud size={12} />}
-                          {isGrabbed ? 'Sent' : 'Grab'}
-                        </button>
+                        <div className="flex shrink-0 items-center gap-2">
+                          {entry.isDiscovered && (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => void handleFollowDiscoveredCreator(creator)}
+                                className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#EC4899] hover:text-pink-300"
+                              >
+                                <UserPlus size={11} />
+                                Follow
+                              </button>
+                              <button
+                                type="button"
+                                aria-label={`Hide creator ${creator.name}`}
+                                onClick={() => handleHideDiscoveredCreator(creator, entry.uid)}
+                                className="inline-flex items-center gap-1 text-[11px] font-medium text-[#94A3B8] hover:text-white"
+                              >
+                                <EyeOff size={11} />
+                                Hide
+                              </button>
+                            </>
+                          )}
+                          <button
+                            type="button"
+                            aria-label="Grab Short to Gallery"
+                            onClick={() =>
+                              void handleGrabShortInPlace(entry.short.url, grabKey, entry.title)
+                            }
+                            className={`inline-flex shrink-0 items-center gap-1 text-[11px] font-medium ${
+                              isGrabbed ? 'text-emerald-400' : 'text-[#94A3B8] hover:text-[#38BDF8]'
+                            }`}
+                          >
+                            {isGrabbed ? <Check size={12} /> : <DownloadCloud size={12} />}
+                            {isGrabbed ? 'Sent' : 'Grab'}
+                          </button>
+                        </div>
                       </div>
 
                       <button
@@ -2310,21 +2833,22 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
                 <select
                   aria-label="Creator Platform"
                   value={feedPlatform}
-                  onChange={(e) =>
-                    setFeedPlatform(e.target.value as 'auto' | 'youtube' | 'tiktok' | 'instagram')
-                  }
+                  onChange={(e) => setFeedPlatform(e.target.value as SocialSourcePlatform)}
                   className="h-9 rounded-lg border border-[#1E293B] bg-[#0A0D14] px-3 text-xs font-medium text-[#F1F5F9]"
                 >
-                  <option value="auto">Auto (YouTube / TikTok / Instagram)</option>
+                  <option value="auto">Auto (YouTube / TikTok / Instagram / Reddit / Vimeo / RSS)</option>
                   <option value="youtube">YouTube Shorts</option>
                   <option value="tiktok">TikTok Creator</option>
                   <option value="instagram">Instagram Reels</option>
+                  <option value="reddit">Reddit (r/sub or u/user)</option>
+                  <option value="vimeo">Vimeo Creator / Channel</option>
+                  <option value="rss">Video RSS / Atom Feed</option>
                 </select>
                 <input
                   type="text"
                   value={feedQuery}
                   onChange={(e) => setFeedQuery(e.target.value)}
-                  placeholder="Add YT, TikTok, or Instagram feed (@handle, tiktok.com/@name, instagram.com/name)"
+                  placeholder="Add TikTok, Instagram, YT, Reddit (r/...), Vimeo, or RSS feed..."
                   className="h-9 min-w-0 flex-1 rounded-lg border border-[#1E293B] bg-[#0A0D14] px-3 text-sm text-[#F1F5F9] placeholder:text-[#94A3B8]/60"
                 />
                 <button
@@ -2338,8 +2862,15 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
               </form>
 
               {feedError && (
-                <div className="rounded-xl border border-red-500/30 bg-red-950/25 px-4 py-3 text-xs text-red-200">
-                  {feedError}
+                <div className="flex items-center justify-between gap-2 rounded-xl border border-red-500/30 bg-red-950/25 px-4 py-3 text-xs text-red-200">
+                  <span>{feedError}</span>
+                  <button
+                    type="button"
+                    onClick={() => setFeedError(null)}
+                    className="shrink-0 font-medium text-red-300 hover:text-white"
+                  >
+                    Dismiss
+                  </button>
                 </div>
               )}
 
@@ -2368,9 +2899,9 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
                     No Shorts Creator Feeds Added Yet
                   </h2>
                   <p className="mx-auto mt-1.5 max-w-lg text-sm text-[#94A3B8]">
-                    Add any YouTube Shorts channel or TikTok creator above using their{' '}
-                    <span className="font-mono-data text-[#CBD5E1]">@handle</span> or profile URL, or
-                    organize downloaded clips into creator subfolders.
+                    Add any TikTok, Instagram, YouTube Shorts, Reddit subreddit, Vimeo, or video RSS feed above using a{' '}
+                    <span className="font-mono-data text-[#CBD5E1]">@handle</span>,{' '}
+                    <span className="font-mono-data text-[#CBD5E1]">r/subreddit</span>, or profile URL.
                   </p>
                 </div>
               ) : (
@@ -2425,7 +2956,13 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
                                     ? 'bg-[#EC4899] text-white'
                                     : creator.platform === 'instagram'
                                       ? 'bg-fuchsia-600 text-white'
-                                      : 'bg-[#2563EB] text-white'
+                                      : creator.platform === 'reddit'
+                                        ? 'bg-orange-600 text-white'
+                                        : creator.platform === 'vimeo'
+                                          ? 'bg-sky-600 text-white'
+                                          : creator.platform === 'rss'
+                                            ? 'bg-amber-600 text-white'
+                                            : 'bg-[#2563EB] text-white'
                               }`}
                             >
                               {isYouTube
@@ -2434,7 +2971,13 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
                                   ? 'TikTok'
                                   : creator.platform === 'instagram'
                                     ? 'Instagram Reels'
-                                    : 'Folder Creator'}
+                                    : creator.platform === 'reddit'
+                                      ? 'Reddit Video'
+                                      : creator.platform === 'vimeo'
+                                        ? 'Vimeo'
+                                        : creator.platform === 'rss'
+                                          ? 'RSS Feed'
+                                          : 'Folder Creator'}
                             </span>
                           </div>
 
@@ -2505,11 +3048,13 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
                                 onClick={() =>
                                   void handleAddFeed(
                                     creator.youtubeQuery || creator.handle,
-                                    creator.platform === 'tiktok'
-                                      ? 'tiktok'
-                                      : creator.platform === 'instagram'
-                                        ? 'instagram'
-                                        : 'youtube'
+                                    creator.platform === 'tiktok' ||
+                                      creator.platform === 'instagram' ||
+                                      creator.platform === 'reddit' ||
+                                      creator.platform === 'vimeo' ||
+                                      creator.platform === 'rss'
+                                      ? creator.platform
+                                      : 'youtube'
                                   )
                                 }
                                 className="inline-flex min-h-[32px] items-center gap-1.5 text-xs font-medium text-[#EC4899] hover:underline"
@@ -2610,11 +3155,13 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
                       onClick={() =>
                         void handleAddFeed(
                           selectedCreator.youtubeQuery || selectedCreator.handle,
-                          selectedCreator.platform === 'tiktok'
-                            ? 'tiktok'
-                            : selectedCreator.platform === 'instagram'
-                              ? 'instagram'
-                              : 'youtube'
+                          selectedCreator.platform === 'tiktok' ||
+                            selectedCreator.platform === 'instagram' ||
+                            selectedCreator.platform === 'reddit' ||
+                            selectedCreator.platform === 'vimeo' ||
+                            selectedCreator.platform === 'rss'
+                            ? selectedCreator.platform
+                            : 'youtube'
                         )
                       }
                       className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg bg-[#EC4899] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[#DB2777]"
@@ -2938,7 +3485,7 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
         const streamSrc = activeOnlineShort.video.streamUrl;
         const embedSrc =
           activeOnlineShort.video.embedUrl ||
-          (ytId ? `https://www.youtube-nocookie.com/embed/${ytId}?autoplay=1&playsinline=1&rel=0` : '');
+          (ytId ? `https://www.youtube-nocookie.com/embed/${ytId}?autoplay=1&playsinline=1&rel=0&enablejsapi=1` : '');
         return (
           <div
             className="fixed inset-0 z-50 flex flex-col bg-[#05070B]/95 backdrop-blur-md pb-safe"
