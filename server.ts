@@ -598,7 +598,7 @@ async function startServer() {
     const query = rawQuery.trim();
     if (!query) return [];
     try {
-      const searchUrl = `https://www.youtube.com/results?search_query=${encodeURIComponent(query)}&sp=EgIQAg%253D%253D`;
+      const searchUrl = `https://www.youtube.com/results?search_query=${encodeURIComponent(query)}&sp=EgIQAg%253D%253D&gl=US&hl=en&persist_gl=1&persist_hl=1`;
       const res = await fetch(searchUrl, { headers: ytHeaders, signal: AbortSignal.timeout(7000) });
       if (!res.ok) return [];
       const html = await res.text();
@@ -1160,6 +1160,86 @@ async function startServer() {
   }
 
   const shortsStreamUrlCache = new Map<string, { directUrl: string; expiresAt: number }>();
+  const shortsStreamWarmInFlight = new Map<string, Promise<string>>();
+  const ytOembedCheckCache = new Map<
+    string,
+    { ok: boolean; status: number; creatorName?: string; creatorUrl?: string; expiresAt: number }
+  >();
+
+  async function resolveDirectStreamUrl(rawUrl: string): Promise<string> {
+    const cached = shortsStreamUrlCache.get(rawUrl);
+    if (cached && cached.expiresAt > Date.now()) {
+      return cached.directUrl;
+    }
+    const existing = shortsStreamWarmInFlight.get(rawUrl);
+    if (existing) return existing;
+
+    const job = (async () => {
+      let directUrl = '';
+      const ytDlp = await resolveShortsYtDlp();
+      if (ytDlp.bin) {
+        try {
+          const { stdout } = await execFileAsync(
+            ytDlp.bin,
+            [
+              ...ytDlp.prefixArgs,
+              '--no-warnings',
+              '--no-playlist',
+              '-f',
+              'best[ext=mp4][vcodec!=none][acodec!=none]/best[ext=mp4]/best',
+              '-g',
+              rawUrl,
+            ],
+            15000
+          );
+          const firstLine = stdout
+            .split(/\r?\n/)
+            .map((l) => l.trim())
+            .find((l) => isSafePublicHttpUrl(l));
+          if (firstLine) directUrl = firstLine;
+        } catch {
+          // Try direct HTML extractor below
+        }
+      }
+      if (!directUrl) {
+        directUrl = await extractDirectSocialVideoUrl(rawUrl);
+      }
+      if (directUrl) {
+        shortsStreamUrlCache.set(rawUrl, {
+          directUrl,
+          expiresAt: Date.now() + 8 * 60 * 1000,
+        });
+      }
+      return directUrl;
+    })().finally(() => {
+      shortsStreamWarmInFlight.delete(rawUrl);
+    });
+
+    shortsStreamWarmInFlight.set(rawUrl, job);
+    return job;
+  }
+
+  app.get('/api/shorts/capabilities', async (_req: Request, res: Response) => {
+    const ytDlp = await resolveShortsYtDlp();
+    res.json({ ytDlpAvailable: Boolean(ytDlp.bin) });
+  });
+
+  app.get('/api/shorts/warm-stream', async (req: Request, res: Response) => {
+    const rawUrl = String(req.query.url || '').trim();
+    if (!rawUrl || !isSafePublicHttpUrl(rawUrl)) {
+      res.status(400).json({ error: 'Valid public http(s) URL is required.' });
+      return;
+    }
+    try {
+      const directUrl = await resolveDirectStreamUrl(rawUrl);
+      res.json({
+        ready: Boolean(directUrl),
+        streamUrl: directUrl ? `/api/shorts/stream?url=${encodeURIComponent(rawUrl)}` : undefined,
+      });
+    } catch {
+      res.json({ ready: false });
+    }
+  });
 
   app.get('/api/shorts/stream', async (req: Request, res: Response) => {
     const rawUrl = String(req.query.url || '').trim();
@@ -1169,47 +1249,10 @@ async function startServer() {
     }
 
     try {
-      let directUrl = '';
-      const cached = shortsStreamUrlCache.get(rawUrl);
-      if (cached && cached.expiresAt > Date.now()) {
-        directUrl = cached.directUrl;
-      } else {
-        const ytDlp = await resolveShortsYtDlp();
-        if (ytDlp.bin) {
-          try {
-            const { stdout } = await execFileAsync(
-              ytDlp.bin,
-              [
-                ...ytDlp.prefixArgs,
-                '--no-warnings',
-                '--no-playlist',
-                '-f',
-                'best[ext=mp4][vcodec!=none][acodec!=none]/best[ext=mp4]/best',
-                '-g',
-                rawUrl,
-              ],
-              15000
-            );
-            const firstLine = stdout
-              .split(/\r?\n/)
-              .map((l) => l.trim())
-              .find((l) => isSafePublicHttpUrl(l));
-            if (firstLine) directUrl = firstLine;
-          } catch {
-            // Try direct HTML extractor below
-          }
-        }
-        if (!directUrl) {
-          directUrl = await extractDirectSocialVideoUrl(rawUrl);
-        }
-        if (!directUrl) {
-          res.status(404).json({ error: 'Direct stream unavailable; use embed fallback', fallbackEmbed: true });
-          return;
-        }
-        shortsStreamUrlCache.set(rawUrl, {
-          directUrl,
-          expiresAt: Date.now() + 8 * 60 * 1000,
-        });
+      const directUrl = await resolveDirectStreamUrl(rawUrl);
+      if (!directUrl) {
+        res.status(404).json({ error: 'Direct stream unavailable; use embed fallback', fallbackEmbed: true });
+        return;
       }
 
       const headers: Record<string, string> = {
@@ -2398,7 +2441,7 @@ async function startServer() {
       .split(',')
       .map((t) => t.trim())
       .filter(Boolean)
-      .slice(0, 4);
+      .slice(0, 6);
     const activeTopics = topics.length > 0 ? topics : ['TV Show Clips'];
     const platforms = rawPlatforms
       .split(',')
@@ -2407,7 +2450,7 @@ async function startServer() {
     const activePlatforms =
       platforms.length > 0 ? platforms : ['youtube', 'tiktok', 'instagram', 'reddit'];
 
-    const cacheKey = `shorts_discover::${activeTopics.join('|').toLowerCase()}::${activePlatforms.sort().join(',')}`;
+    const cacheKey = `shorts_discover_us_v2::${activeTopics.join('|').toLowerCase()}::${activePlatforms.sort().join(',')}`;
     const cached = ytChannelCache.get(cacheKey);
     if (!forceRefresh && cached && cached.expiresAt > Date.now()) {
       res.json(cached.payload);
@@ -2418,7 +2461,7 @@ async function startServer() {
       'User-Agent':
         'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
       'Accept-Language': 'en-US,en;q=0.9',
-      Cookie: 'CONSENT=YES+cb.20210328-17-p0.en+FX+678',
+      Cookie: 'CONSENT=YES+cb.20210328-17-p0.en+FX+678; PREF=hl=en&gl=US',
     };
 
     interface DiscoveredShortServerItem {
@@ -2464,14 +2507,35 @@ async function startServer() {
 
     const tasks: Array<Promise<void>> = [];
 
-    for (const topic of activeTopics) {
+    const shouldSkipForeignShortsResult = (titleText: string, creatorName: string, topicStr: string): boolean => {
+      // Only filter regional uploads when user explicitly queried an English/Latin topic without regional keywords
+      if (/[^\x00-\x7F]/.test(topicStr)) return false;
+      if (/\b(india|indian|hindi|bollywood|tamil|telugu|bhojpuri|punjabi|marathi|desi|urdu)\b/i.test(topicStr)) {
+        return false;
+      }
+      const combined = `${titleText} ${creatorName}`;
+      if (/[\u0900-\u0DFF\u0600-\u06FF]/.test(combined)) return true;
+      if (/#?(hindi\s*shorts?|bollywood|bhojpuri|tamil\s*shorts?|telugu\s*shorts?|malayalam|kannada|punjabi|desi\s*shorts?|india\s*shorts?|south\s*movie|hindi\s*dubbed|hindi\s*explain)/i.test(combined)) {
+        return true;
+      }
+      return false;
+    };
+
+    const ytSuffixes = ['#shorts', 'youtube shorts', 'shorts clips', 'best shorts'];
+    let tiktokListFallbackAttempted = false;
+
+    for (let topicIdx = 0; topicIdx < activeTopics.length; topicIdx += 1) {
+      const topic = activeTopics[topicIdx];
       if (activePlatforms.includes('youtube')) {
         tasks.push(
           (async () => {
             try {
+              const suffix = forceRefresh
+                ? ytSuffixes[Math.floor(Math.random() * ytSuffixes.length)]
+                : ytSuffixes[topicIdx % ytSuffixes.length];
               const searchUrl = `https://www.youtube.com/results?search_query=${encodeURIComponent(
-                `${topic} #shorts`
-              )}&sp=EgIQAQ%3D%3D`;
+                `${topic} ${suffix}`
+              )}&sp=EgIQAQ%3D%3D&gl=US&hl=en&persist_gl=1&persist_hl=1`;
               const ytRes = await fetch(searchUrl, {
                 headers: ytHeaders,
                 signal: AbortSignal.timeout(7000),
@@ -2488,7 +2552,7 @@ async function startServer() {
 
               let ytTopicCount = 0;
               const walkYt = (node: unknown) => {
-                if (!node || typeof node !== 'object' || ytTopicCount >= 18) return;
+                if (!node || typeof node !== 'object' || ytTopicCount >= 24) return;
                 if (Array.isArray(node)) {
                   for (const el of node) walkYt(el);
                   return;
@@ -2515,6 +2579,7 @@ async function startServer() {
                   if (vidId && isShortCandidate) {
                     const ownerRun = v?.ownerText?.runs?.[0] || v?.longBylineText?.runs?.[0];
                     const creatorName = String(ownerRun?.text || 'YouTube Creator').trim();
+                    if (shouldSkipForeignShortsResult(titleText, creatorName, topic)) return;
                     const browseId = String(
                       ownerRun?.navigationEndpoint?.browseEndpoint?.browseId || ''
                     ).trim();
@@ -2572,12 +2637,13 @@ async function startServer() {
                       vm?.accessibilityText?.split(',')[0] ||
                       `${topic} Short`
                   ).trim();
+                  if (shouldSkipForeignShortsResult(shortTitle, '', topic)) return;
                   const viewsText = vm?.overlayMetadata?.secondaryText?.content || undefined;
                   const thumbList = vm?.thumbnail?.sources || [];
                   const thumb =
                     (Array.isArray(thumbList) && thumbList[thumbList.length - 1]?.url) ||
                     (vidId ? `https://i.ytimg.com/vi/${vidId}/oar2.jpg` : '');
-                  if (vidId && ytTopicCount < 18) {
+                  if (vidId && ytTopicCount < 24) {
                     const slug = shortTitle.replace(/[^a-zA-Z0-9]+/g, '').slice(0, 14) || 'clips';
                     pushItem({
                       videoId: vidId,
@@ -2612,34 +2678,58 @@ async function startServer() {
           (async () => {
             try {
               const wmRes = await fetch(
-                `https://www.tikwm.com/api/feed/search?keywords=${encodeURIComponent(topic)}&count=15`,
+                `https://www.tikwm.com/api/feed/search?keywords=${encodeURIComponent(topic)}&count=15&region=US`,
                 {
                   headers: { 'User-Agent': ytHeaders['User-Agent'] },
                   signal: AbortSignal.timeout(7500),
                 }
               );
-              if (!wmRes.ok) {
-                partialWarnings.push(
-                  'TikTok search rate-limited from this network (add @handles or URLs directly)'
+              let videosPayload: Array<{
+                video_id?: string;
+                title?: string;
+                cover?: string;
+                origin_cover?: string;
+                play?: string;
+                hdplay?: string;
+                play_count?: number;
+                create_time?: number;
+                author?: { nickname?: string; avatar?: string; unique_id?: string };
+              }> = [];
+              if (wmRes.ok) {
+                const wmJson = (await wmRes.json()) as {
+                  data?: { videos?: typeof videosPayload };
+                };
+                videosPayload = wmJson?.data?.videos || [];
+              }
+              if (videosPayload.length === 0 && !tiktokListFallbackAttempted) {
+                tiktokListFallbackAttempted = true;
+                const listRes = await fetch(
+                  'https://www.tikwm.com/api/feed/list?region=US&count=20',
+                  {
+                    headers: { 'User-Agent': ytHeaders['User-Agent'] },
+                    signal: AbortSignal.timeout(6500),
+                  }
                 );
+                if (listRes.ok) {
+                  const listJson = (await listRes.json()) as {
+                    data?: typeof videosPayload | { videos?: typeof videosPayload };
+                  };
+                  if (Array.isArray(listJson?.data)) {
+                    videosPayload = listJson.data;
+                  } else if (listJson?.data && Array.isArray(listJson.data.videos)) {
+                    videosPayload = listJson.data.videos;
+                  }
+                }
+              }
+              if (videosPayload.length === 0) {
+                if (!wmRes.ok) {
+                  partialWarnings.push(
+                    'TikTok search rate-limited from this network (add @handles or URLs directly)'
+                  );
+                }
                 return;
               }
-              const wmJson = (await wmRes.json()) as {
-                data?: {
-                  videos?: Array<{
-                    video_id?: string;
-                    title?: string;
-                    cover?: string;
-                    origin_cover?: string;
-                    play?: string;
-                    hdplay?: string;
-                    play_count?: number;
-                    create_time?: number;
-                    author?: { nickname?: string; avatar?: string; unique_id?: string };
-                  }>;
-                };
-              };
-              for (const v of wmJson?.data?.videos || []) {
+              for (const v of videosPayload) {
                 const vidId = String(v?.video_id || '').trim();
                 if (!vidId) continue;
                 const uniqueId = String(v.author?.unique_id || 'tiktokcreator').trim();
@@ -2809,25 +2899,75 @@ async function startServer() {
 
     await Promise.allSettled(tasks);
 
-    // Enrich any YouTube shortsLockupViewModel items lacking channelId with real author_name / author_url via fast oEmbed
-    const needsYtAuthor = collected
-      .filter((it) => it.platform === 'youtube' && !it.creatorChannelId && !it.creatorUrl)
-      .slice(0, 12);
-    if (needsYtAuthor.length > 0) {
+    // Verify embeddability & enrich creator attribution via YouTube oEmbed (filters owner-disabled/unavailable clips)
+    const ytDlpCap = await resolveShortsYtDlp();
+    const ytDlpAvailable = Boolean(ytDlpCap.bin);
+    const ytItemsToVerify = collected
+      .filter((it) => it.platform === 'youtube')
+      .slice(0, 50);
+    const blockedYtIds = new Set<string>();
+    if (ytItemsToVerify.length > 0) {
       await Promise.allSettled(
-        needsYtAuthor.map(async (item) => {
+        ytItemsToVerify.map(async (item) => {
+          const cached = ytOembedCheckCache.get(item.videoId);
+          if (cached && cached.expiresAt > Date.now()) {
+            if (!cached.ok && (cached.status === 401 || cached.status === 403 || cached.status === 404)) {
+              if (ytDlpAvailable) {
+                item.streamUrl = `/api/shorts/stream?url=${encodeURIComponent(item.url)}`;
+              } else {
+                blockedYtIds.add(item.videoId);
+              }
+              return;
+            }
+            if (cached.creatorName && !item.creatorChannelId && !item.creatorUrl) {
+              item.creatorName = cached.creatorName;
+            }
+            if (cached.creatorUrl && !item.creatorUrl) {
+              item.creatorUrl = cached.creatorUrl;
+              const atIdx = cached.creatorUrl.indexOf('@');
+              if (atIdx >= 0) {
+                item.creatorHandle = cached.creatorUrl.slice(atIdx);
+              } else if (cached.creatorName) {
+                item.creatorHandle = `@${cached.creatorName.replace(/\s+/g, '')}`;
+              }
+            }
+            return;
+          }
           try {
             const oeRes = await fetch(
               `https://www.youtube.com/oembed?url=${encodeURIComponent(item.url)}&format=json`,
-              { signal: AbortSignal.timeout(2500) }
+              { signal: AbortSignal.timeout(2200) }
             );
-            if (!oeRes.ok) return;
+            if (!oeRes.ok) {
+              ytOembedCheckCache.set(item.videoId, {
+                ok: false,
+                status: oeRes.status,
+                expiresAt: Date.now() + 60 * 60 * 1000,
+              });
+              if (oeRes.status === 401 || oeRes.status === 403 || oeRes.status === 404) {
+                if (ytDlpAvailable) {
+                  item.streamUrl = `/api/shorts/stream?url=${encodeURIComponent(item.url)}`;
+                } else {
+                  blockedYtIds.add(item.videoId);
+                }
+              }
+              return;
+            }
             const oe = (await oeRes.json()) as {
               author_name?: string;
               author_url?: string;
             };
-            if (oe.author_name) item.creatorName = oe.author_name;
-            if (oe.author_url) {
+            ytOembedCheckCache.set(item.videoId, {
+              ok: true,
+              status: oeRes.status,
+              creatorName: oe.author_name,
+              creatorUrl: oe.author_url,
+              expiresAt: Date.now() + 60 * 60 * 1000,
+            });
+            if (oe.author_name && !item.creatorChannelId && !item.creatorUrl) {
+              item.creatorName = oe.author_name;
+            }
+            if (oe.author_url && !item.creatorUrl) {
               item.creatorUrl = oe.author_url;
               const atIdx = oe.author_url.indexOf('@');
               if (atIdx >= 0) {
@@ -2837,26 +2977,40 @@ async function startServer() {
               }
             }
           } catch {
-            // Keep existing attribution if oEmbed times out
+            // Keep item if oEmbed times out transiently
           }
         })
       );
     }
 
-    // Interleave across platforms so YT, TikTok, Reddit, and Instagram blend smoothly
+    const playableCollected =
+      blockedYtIds.size > 0
+        ? collected.filter((it) => !(it.platform === 'youtube' && blockedYtIds.has(it.videoId)))
+        : collected;
+
+    // Shuffle within each platform so discovery mixes topics and creators randomly, then interleave up to 120 clips
     const byPlatform = new Map<string, DiscoveredShortServerItem[]>();
-    for (const item of collected) {
+    for (const item of playableCollected) {
       const list = byPlatform.get(item.platform) || [];
       list.push(item);
       byPlatform.set(item.platform, list);
     }
     const interleaved: DiscoveredShortServerItem[] = [];
-    const queues = Array.from(byPlatform.values());
-    while (interleaved.length < 64 && queues.some((q) => q.length > 0)) {
+    const queues = Array.from(byPlatform.values()).map((list) => {
+      const arr = [...list];
+      for (let i = arr.length - 1; i > 0; i -= 1) {
+        const j = Math.floor(Math.random() * (i + 1));
+        const tmp = arr[i];
+        arr[i] = arr[j];
+        arr[j] = tmp;
+      }
+      return arr;
+    });
+    while (interleaved.length < 120 && queues.some((q) => q.length > 0)) {
       for (const q of queues) {
         const next = q.shift();
         if (next) interleaved.push(next);
-        if (interleaved.length >= 64) break;
+        if (interleaved.length >= 120) break;
       }
     }
 
@@ -2867,6 +3021,7 @@ async function startServer() {
       items: interleaved,
       sourcesUsed: Array.from(sourcesUsedSet),
       partialWarnings: Array.from(new Set(partialWarnings)),
+      ytDlpAvailable,
       updatedAt: new Date().toISOString(),
     };
 

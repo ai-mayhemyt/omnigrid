@@ -84,3 +84,35 @@ test('detectSocialPlatformFromQuery detects TikTok, Instagram, Reddit, Vimeo, Yo
   assert.equal(detectSocialPlatformFromQuery('@khaby.lame', 'tiktok'), 'tiktok');
   assert.equal(detectSocialPlatformFromQuery('@mkbhd', 'auto'), null);
 });
+
+test('orderShortsFeed random mode balances discovery clips and diverse creators over large channel libraries', () => {
+  const largeChannel = Array.from({ length: 40 }, (_, i) => ({
+    uid: `ch_${i}`,
+    creatorKey: 'giantchannel',
+    platform: 'youtube',
+    isDiscovered: false,
+    kind: 'online' as const,
+  }));
+  const discoveryClips = Array.from({ length: 12 }, (_, i) => ({
+    uid: `disc_${i}`,
+    creatorKey: `creator_${i}`,
+    platform: i % 2 === 0 ? 'youtube' : 'reddit',
+    isDiscovered: true,
+    kind: 'online' as const,
+  }));
+
+  const mixed = orderShortsFeed([...largeChannel, ...discoveryClips], {
+    mode: 'random',
+    feedSeed: 777111,
+    likedIds: [],
+    viewedSnapshot: {},
+  });
+
+  const topTen = mixed.slice(0, 10);
+  const discoveryInTopTen = topTen.filter((item) => item.isDiscovered).length;
+  const giantChannelInTopTen = topTen.filter((item) => item.creatorKey === 'giantchannel').length;
+
+  assert.ok(discoveryInTopTen >= 5, `expected >= 5 discovery items in top 10, got ${discoveryInTopTen}`);
+  assert.ok(giantChannelInTopTen <= 4, `expected giant channel capped in top 10, got ${giantChannelInTopTen}`);
+});
+

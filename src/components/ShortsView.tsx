@@ -58,8 +58,10 @@ import {
 import {
   fetchDiscoveredShorts,
   fetchShortsCreatorFeed,
+  fetchShortsStreamCapabilities,
   grabMedia,
   resolveOnlineShortUrl,
+  warmShortDirectStream,
 } from '../services/bridge';
 import { fetchGallerySpecs } from '../services/bridge-mega';
 import {
@@ -123,6 +125,8 @@ const VIEWED_SHORTS_KEY = 'omnigrid_viewed_shorts_v1';
 const SHORTS_ORDER_KEY = 'omnigrid_shorts_order_v2';
 const DISCOVER_TOPICS_KEY = 'omnigrid_shorts_discover_topics_v1';
 const DISCOVER_ENABLED_KEY = 'omnigrid_shorts_discover_enabled_v1';
+const SHORTS_MUTED_KEY = 'omnigrid_shorts_muted_v1';
+const SHORTS_MUTED_USER_KEY = 'omnigrid_shorts_muted_user_v1';
 
 function normCreatorKey(val: string): string {
   return val.toLowerCase().replace(/^@/, '').replace(/[^a-z0-9]/g, '');
@@ -277,11 +281,33 @@ export const ShortsView: React.FC<ShortsViewProps> = React.memo(({
   const [inspectSpecsItem, setInspectSpecsItem] = useState<MediaItem | null>(null);
   const [inspectLoading, setInspectLoading] = useState(false);
 
-  // Vertical Snap Player state (default muted=true + autoAdvance=true so clips play and advance automatically across platforms)
+  // Vertical Snap Player state (default sound ON + autoAdvance=true; transient autoplayMuted handles browser pre-gesture blocks cleanly)
   const [activeIndex, setActiveIndex] = useState(0);
-  const [muted, setMuted] = useState<boolean>(() =>
-    typeof shortsPreferences?.muted === 'boolean' ? shortsPreferences.muted : true
-  );
+  const [soundPrefSetByUser, setSoundPrefSetByUser] = useState<boolean>(() => {
+    if (typeof shortsPreferences?.soundPrefSetByUser === 'boolean') {
+      return shortsPreferences.soundPrefSetByUser;
+    }
+    try {
+      return localStorage.getItem(SHORTS_MUTED_USER_KEY) === 'true';
+    } catch {
+      return false;
+    }
+  });
+  const [muted, setMuted] = useState<boolean>(() => {
+    if (shortsPreferences?.soundPrefSetByUser === true && typeof shortsPreferences.muted === 'boolean') {
+      return shortsPreferences.muted;
+    }
+    try {
+      return (
+        localStorage.getItem(SHORTS_MUTED_KEY) === 'true' &&
+        localStorage.getItem(SHORTS_MUTED_USER_KEY) === 'true'
+      );
+    } catch {
+      return false;
+    }
+  });
+  const [autoplayMuted, setAutoplayMuted] = useState(false);
+  const effectiveMuted = muted || autoplayMuted;
   const [pausedByTap, setPausedByTap] = useState(false);
   const [autoAdvance, setAutoAdvance] = useState<boolean>(() =>
     typeof shortsPreferences?.autoAdvance === 'boolean' ? shortsPreferences.autoAdvance : true
@@ -403,17 +429,33 @@ export const ShortsView: React.FC<ShortsViewProps> = React.memo(({
   const [resolvedMediaMap, setResolvedMediaMap] = useState<
     Record<string, { streamUrl?: string; embedUrl?: string; thumbnailUrl?: string; resolved?: boolean }>
   >({});
+  const [ytDlpAvailable, setYtDlpAvailable] = useState(false);
+  const [ytPlayingUid, setYtPlayingUid] = useState<string | null>(null);
+  const [ytUnavailableMap, setYtUnavailableMap] = useState<Record<string, boolean>>({});
+  const isMobileAutoplayRestricted = useMemo(
+    () =>
+      typeof window !== 'undefined' &&
+      (Boolean(window.matchMedia?.('(pointer: coarse)').matches) ||
+        /iPhone|iPad|iPod|Android/i.test(navigator.userAgent || '')),
+    []
+  );
 
   const feedContainerRef = useRef<HTMLDivElement | null>(null);
   const slideRefs = useRef<Array<HTMLDivElement | null>>([]);
   const videoRefs = useRef<Array<HTMLVideoElement | null>>([]);
   const ytIframeRef = useRef<HTMLIFrameElement | null>(null);
   const ytAutoplayTimerRef = useRef<number | null>(null);
+  const ytAutoSkipTimerRef = useRef<number | null>(null);
   const ytStateRef = useRef<number | null>(null);
   const scrollSyncTimerRef = useRef<number | null>(null);
   const resolvingUidsRef = useRef<Set<string>>(new Set());
+  const warmingUidsRef = useRef<Set<string>>(new Set());
   const mutedRef = useRef(muted);
   mutedRef.current = muted;
+  const effectiveMutedRef = useRef(effectiveMuted);
+  effectiveMutedRef.current = effectiveMuted;
+  const ytDlpAvailableRef = useRef(ytDlpAvailable);
+  ytDlpAvailableRef.current = ytDlpAvailable;
   const pausedByTapRef = useRef(pausedByTap);
   pausedByTapRef.current = pausedByTap;
   const autoAdvanceRef = useRef(autoAdvance);
@@ -436,8 +478,14 @@ export const ShortsView: React.FC<ShortsViewProps> = React.memo(({
     if (typeof shortsPreferences.autoAdvance === 'boolean') {
       setAutoAdvance(shortsPreferences.autoAdvance);
     }
-    if (typeof shortsPreferences.muted === 'boolean') {
-      setMuted(shortsPreferences.muted);
+    if (shortsPreferences.soundPrefSetByUser === true) {
+      setSoundPrefSetByUser(true);
+      if (typeof shortsPreferences.muted === 'boolean') {
+        setMuted(shortsPreferences.muted);
+      }
+    } else if (shortsPreferences.soundPrefSetByUser === false) {
+      setSoundPrefSetByUser(false);
+      setMuted(false);
     }
     if (
       shortsPreferences.playbackRate === 0.75 ||
@@ -516,6 +564,7 @@ export const ShortsView: React.FC<ShortsViewProps> = React.memo(({
       orderMode: feedOrderMode,
       autoAdvance,
       muted,
+      soundPrefSetByUser,
       playbackRate,
       likedIds,
       viewedAtMap,
@@ -533,6 +582,7 @@ export const ShortsView: React.FC<ShortsViewProps> = React.memo(({
     feedOrderMode,
     autoAdvance,
     muted,
+    soundPrefSetByUser,
     playbackRate,
     likedIds,
     viewedAtMap,
@@ -543,6 +593,53 @@ export const ShortsView: React.FC<ShortsViewProps> = React.memo(({
     blockedCreatorKeys,
     onChangeShortsPreferences,
   ]);
+
+  const persistSoundChoice = useCallback((nextMuted: boolean) => {
+    setSoundPrefSetByUser(true);
+    setMuted(nextMuted);
+    setAutoplayMuted(false);
+    try {
+      localStorage.setItem(SHORTS_MUTED_KEY, nextMuted ? 'true' : 'false');
+      localStorage.setItem(SHORTS_MUTED_USER_KEY, 'true');
+    } catch {
+      // ignore storage error
+    }
+  }, []);
+
+  const toggleMuted = useCallback(() => {
+    const nextMuted = !effectiveMutedRef.current;
+    persistSoundChoice(nextMuted);
+  }, [persistSoundChoice]);
+
+  const unmuteShorts = useCallback(() => {
+    persistSoundChoice(false);
+    const activeVideo = videoRefs.current[activeIndex];
+    if (activeVideo) {
+      activeVideo.muted = false;
+      activeVideo.play().catch(() => {});
+    }
+    const ytWin = ytIframeRef.current?.contentWindow;
+    if (ytWin) {
+      try {
+        ytWin.postMessage(JSON.stringify({ event: 'command', func: 'unMute', args: [] }), '*');
+        ytWin.postMessage(JSON.stringify({ event: 'command', func: 'playVideo', args: [] }), '*');
+      } catch {
+        // ignore cross-origin postMessage failures
+      }
+    }
+  }, [activeIndex, persistSoundChoice]);
+
+  useEffect(() => {
+    let cancelled = false;
+    void fetchShortsStreamCapabilities().then((caps) => {
+      if (!cancelled && caps.ytDlpAvailable) {
+        setYtDlpAvailable(true);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   const loadDiscoveredShorts = useCallback(
     async (refresh = false) => {
@@ -560,6 +657,9 @@ export const ShortsView: React.FC<ShortsViewProps> = React.memo(({
         });
         setDiscoveredRaw(Array.isArray(res.items) ? res.items : []);
         setDiscoverWarnings(Array.isArray(res.partialWarnings) ? res.partialWarnings : []);
+        if (typeof res.ytDlpAvailable === 'boolean') {
+          setYtDlpAvailable(res.ytDlpAvailable);
+        }
       } catch {
         setDiscoverWarnings(['Unable to reach multi-platform discovery feed right now.']);
       } finally {
@@ -1014,11 +1114,33 @@ export const ShortsView: React.FC<ShortsViewProps> = React.memo(({
     }
   }, [filteredShorts.length, activeIndex]);
 
+  // On touch/mobile browsers, YouTube iframes block unmuted autoplay at mount time; start iframes muted so video autoplays immediately
   const ytInitialMute = useMemo(
-    () => mutedRef.current,
+    () => mutedRef.current || isMobileAutoplayRestricted,
     // Keep iframe src stable across mute toggles on the active slide
-    [activeIndex, activeTab, shortsLayout, autoAdvance]
+    [activeIndex, activeTab, shortsLayout, autoAdvance, isMobileAutoplayRestricted]
   );
+
+  useEffect(() => {
+    if (activeTab !== 'shorts' || shortsLayout !== 'feed' || !isMobileAutoplayRestricted) return;
+    const activeEntry = filteredShorts[activeIndex];
+    if (!activeEntry || activeEntry.kind !== 'online' || !activeEntry.ytId) return;
+    const resolved = resolvedMediaMap[activeEntry.uid];
+    const hasNativeStream = Boolean(
+      (activeEntry.short.streamUrl || resolved?.streamUrl) && !streamFailedMap[activeEntry.uid]
+    );
+    if (!hasNativeStream && !mutedRef.current) {
+      setAutoplayMuted(true);
+    }
+  }, [
+    activeTab,
+    shortsLayout,
+    activeIndex,
+    filteredShorts,
+    resolvedMediaMap,
+    streamFailedMap,
+    isMobileAutoplayRestricted,
+  ]);
 
   const sendYouTubeCommand = useCallback((func: string, args: unknown[] = []) => {
     const win = ytIframeRef.current?.contentWindow;
@@ -1033,8 +1155,14 @@ export const ShortsView: React.FC<ShortsViewProps> = React.memo(({
   const scrollToSlide = useCallback(
     (targetIdx: number) => {
       const clamped = Math.max(0, Math.min(filteredShorts.length - 1, targetIdx));
+      if (ytAutoSkipTimerRef.current) {
+        window.clearTimeout(ytAutoSkipTimerRef.current);
+        ytAutoSkipTimerRef.current = null;
+      }
       setActiveIndex(clamped);
       setPausedByTap(false);
+      setAutoplayMuted(false);
+      setYtPlayingUid(null);
       slideRefs.current[clamped]?.scrollIntoView({ behavior: 'smooth', block: 'start' });
     },
     [filteredShorts.length]
@@ -1053,9 +1181,15 @@ export const ShortsView: React.FC<ShortsViewProps> = React.memo(({
             const idxStr = entry.target.getAttribute('data-index');
             if (idxStr !== null) {
               const idx = Number(idxStr);
-              if (Number.isFinite(idx)) {
+              if (Number.isFinite(idx) && idx !== activeIndex) {
+                if (ytAutoSkipTimerRef.current) {
+                  window.clearTimeout(ytAutoSkipTimerRef.current);
+                  ytAutoSkipTimerRef.current = null;
+                }
                 setActiveIndex(idx);
                 setPausedByTap(false);
+                setAutoplayMuted(false);
+                setYtPlayingUid(null);
               }
             }
           }
@@ -1075,21 +1209,56 @@ export const ShortsView: React.FC<ShortsViewProps> = React.memo(({
     return () => {
       if (scrollSyncTimerRef.current) window.clearTimeout(scrollSyncTimerRef.current);
       if (ytAutoplayTimerRef.current) window.clearTimeout(ytAutoplayTimerRef.current);
+      if (ytAutoSkipTimerRef.current) window.clearTimeout(ytAutoSkipTimerRef.current);
     };
   }, []);
 
-  // Auto-resolve online non-YouTube Shorts (TikTok / IG / Reddit / Vimeo) for active + next slide so playback starts automatically
+  // Auto-resolve online non-YouTube Shorts & pre-warm upcoming YouTube streams when yt-dlp is available
   useEffect(() => {
     if (activeTab !== 'shorts' || shortsLayout !== 'feed' || filteredShorts.length === 0) return;
-    const candidates = [filteredShorts[activeIndex], filteredShorts[activeIndex + 1]].filter(
-      (e): e is (typeof filteredShorts)[number] => Boolean(e)
-    );
+    const candidates = [
+      filteredShorts[activeIndex],
+      filteredShorts[activeIndex + 1],
+      filteredShorts[activeIndex + 2],
+    ].filter((e): e is (typeof filteredShorts)[number] => Boolean(e));
     let cancelled = false;
-    for (const entry of candidates) {
-      if (entry.kind !== 'online' || entry.ytId) continue;
+    for (let offset = 0; offset < candidates.length; offset += 1) {
+      const entry = candidates[offset];
+      if (entry.kind !== 'online') continue;
       const resolved = resolvedMediaMap[entry.uid];
       const streamFailed = Boolean(streamFailedMap[entry.uid]);
       const hasUsableStream = Boolean((entry.short.streamUrl || resolved?.streamUrl) && !streamFailed);
+
+      if (entry.ytId) {
+        if (
+          !ytDlpAvailable ||
+          hasUsableStream ||
+          streamFailed ||
+          warmingUidsRef.current.has(entry.uid) ||
+          (offset === 0 && !isMobileAutoplayRestricted)
+        ) {
+          continue;
+        }
+        warmingUidsRef.current.add(entry.uid);
+        void warmShortDirectStream(entry.short.url)
+          .then((warm) => {
+            if (cancelled || !warm.ready || !warm.streamUrl) return;
+            setResolvedMediaMap((prev) => ({
+              ...prev,
+              [entry.uid]: {
+                ...prev[entry.uid],
+                streamUrl: warm.streamUrl,
+                resolved: true,
+              },
+            }));
+          })
+          .finally(() => {
+            warmingUidsRef.current.delete(entry.uid);
+          });
+        continue;
+      }
+
+      if (offset > 1) continue;
       const hasEmbed = Boolean(entry.short.embedUrl || resolved?.embedUrl);
       if (hasUsableStream || hasEmbed || resolved?.resolved || resolvingUidsRef.current.has(entry.uid)) {
         continue;
@@ -1125,24 +1294,106 @@ export const ShortsView: React.FC<ShortsViewProps> = React.memo(({
     return () => {
       cancelled = true;
     };
-  }, [activeTab, shortsLayout, activeIndex, filteredShorts, resolvedMediaMap, streamFailedMap]);
+  }, [
+    activeTab,
+    shortsLayout,
+    activeIndex,
+    filteredShorts,
+    resolvedMediaMap,
+    streamFailedMap,
+    ytDlpAvailable,
+    isMobileAutoplayRestricted,
+  ]);
 
-  // Listen for YouTube embed JS API events (ensure autoplay even if unmuted is blocked, and auto-advance on end)
+  // Listen for YouTube embed JS API events (ensure autoplay even if unmuted is blocked, handle unavailable errors, and auto-advance on end)
   useEffect(() => {
     if (activeTab !== 'shorts' || shortsLayout !== 'feed') return;
     ytStateRef.current = null;
+    const activeEntry = filteredShorts[activeIndex];
+    const activeUid = activeEntry?.uid || null;
+
+    const handleYtEmbedError = () => {
+      if (ytAutoplayTimerRef.current) {
+        window.clearTimeout(ytAutoplayTimerRef.current);
+        ytAutoplayTimerRef.current = null;
+      }
+      if (!activeEntry || activeEntry.kind !== 'online' || !activeEntry.ytId || !activeUid) return;
+      if (
+        ytDlpAvailableRef.current &&
+        !streamFailedMap[activeUid] &&
+        !resolvedMediaMap[activeUid]?.streamUrl
+      ) {
+        setResolvedMediaMap((prev) => ({
+          ...prev,
+          [activeUid]: {
+            ...prev[activeUid],
+            streamUrl: `/api/shorts/stream?url=${encodeURIComponent(activeEntry.short.url)}`,
+            resolved: true,
+          },
+        }));
+        return;
+      }
+      setYtUnavailableMap((prev) => ({ ...prev, [activeUid]: true }));
+      if (autoAdvanceRef.current && activeIndex < filteredShorts.length - 1) {
+        if (ytAutoSkipTimerRef.current) window.clearTimeout(ytAutoSkipTimerRef.current);
+        ytAutoSkipTimerRef.current = window.setTimeout(() => {
+          scrollToSlide(activeIndex + 1);
+        }, 1200);
+      }
+    };
+
     const onMessage = (e: MessageEvent) => {
       if (typeof e.origin === 'string' && !e.origin.includes('youtube')) return;
-      let payload: { event?: string; info?: { playerState?: number } | number } | null = null;
+      let payload: {
+        event?: string;
+        info?:
+          | {
+              playerState?: number;
+              errorCode?: string | number;
+              videoData?: { errorCode?: string | number };
+            }
+          | number;
+      } | null = null;
       try {
         payload =
           typeof e.data === 'string'
-            ? (JSON.parse(e.data) as { event?: string; info?: { playerState?: number } | number })
-            : (e.data as { event?: string; info?: { playerState?: number } | number });
+            ? (JSON.parse(e.data) as {
+                event?: string;
+                info?:
+                  | {
+                      playerState?: number;
+                      errorCode?: string | number;
+                      videoData?: { errorCode?: string | number };
+                    }
+                  | number;
+              })
+            : (e.data as {
+                event?: string;
+                info?:
+                  | {
+                      playerState?: number;
+                      errorCode?: string | number;
+                      videoData?: { errorCode?: string | number };
+                    }
+                  | number;
+              });
       } catch {
         return;
       }
       if (!payload) return;
+      if (payload.event === 'onError') {
+        handleYtEmbedError();
+        return;
+      }
+      if (
+        payload.event === 'infoDelivery' &&
+        payload.info &&
+        typeof payload.info === 'object' &&
+        (payload.info.errorCode || payload.info.videoData?.errorCode)
+      ) {
+        handleYtEmbedError();
+        return;
+      }
       if (payload.event === 'onReady' && !pausedByTapRef.current) {
         sendYouTubeCommand('playVideo');
         return;
@@ -1159,6 +1410,9 @@ export const ShortsView: React.FC<ShortsViewProps> = React.memo(({
       if (stateNum === null) return;
       ytStateRef.current = stateNum;
       if (stateNum === 1 || stateNum === 3) {
+        if (stateNum === 1 && activeUid) {
+          setYtPlayingUid(activeUid);
+        }
         if (ytAutoplayTimerRef.current) {
           window.clearTimeout(ytAutoplayTimerRef.current);
           ytAutoplayTimerRef.current = null;
@@ -1171,22 +1425,40 @@ export const ShortsView: React.FC<ShortsViewProps> = React.memo(({
           sendYouTubeCommand('playVideo');
         }
       } else if ((stateNum === -1 || stateNum === 5) && !pausedByTapRef.current) {
-        if (!mutedRef.current) {
+        if (!effectiveMutedRef.current) {
           sendYouTubeCommand('mute');
-          setMuted(true);
+          setAutoplayMuted(true);
         }
         sendYouTubeCommand('playVideo');
       }
     };
     window.addEventListener('message', onMessage);
     return () => window.removeEventListener('message', onMessage);
-  }, [activeTab, shortsLayout, activeIndex, filteredShorts.length, scrollToSlide, sendYouTubeCommand]);
+  }, [
+    activeTab,
+    shortsLayout,
+    activeIndex,
+    filteredShorts,
+    scrollToSlide,
+    sendYouTubeCommand,
+    resolvedMediaMap,
+    streamFailedMap,
+  ]);
 
-  // Sync mute & pause state to active YouTube iframe without remounting
+  // Sync mute & pause state to active YouTube iframe without remounting (skip unMute until touch gesture on mobile)
   useEffect(() => {
     if (activeTab !== 'shorts' || shortsLayout !== 'feed') return;
-    sendYouTubeCommand(muted ? 'mute' : 'unMute');
-  }, [muted, activeTab, shortsLayout, sendYouTubeCommand]);
+    if (isMobileAutoplayRestricted && !soundPrefSetByUser && !autoplayMuted) return;
+    sendYouTubeCommand(effectiveMuted ? 'mute' : 'unMute');
+  }, [
+    effectiveMuted,
+    activeTab,
+    shortsLayout,
+    sendYouTubeCommand,
+    isMobileAutoplayRestricted,
+    soundPrefSetByUser,
+    autoplayMuted,
+  ]);
 
   useEffect(() => {
     if (activeTab !== 'shorts' || shortsLayout !== 'feed') return;
@@ -1218,13 +1490,13 @@ export const ShortsView: React.FC<ShortsViewProps> = React.memo(({
       ) {
         return;
       }
-      v.muted = mutedRef.current;
+      v.muted = effectiveMutedRef.current;
       v.playbackRate = playbackRate;
       const playPromise = v.play();
       if (playPromise && typeof playPromise.catch === 'function') {
         playPromise.catch(() => {
           v.muted = true;
-          setMuted(true);
+          setAutoplayMuted(true);
           v.play().catch(() => {});
         });
       }
@@ -1240,7 +1512,7 @@ export const ShortsView: React.FC<ShortsViewProps> = React.memo(({
     }
     videoRefs.current.forEach((v, idx) => {
       if (!v) return;
-      v.muted = muted;
+      v.muted = effectiveMuted;
       v.playbackRate = playbackRate;
       if (idx === activeIndex && !pausedByTap) {
         tryAutoplayVideo(v, idx);
@@ -1250,7 +1522,7 @@ export const ShortsView: React.FC<ShortsViewProps> = React.memo(({
     });
   }, [
     activeIndex,
-    muted,
+    effectiveMuted,
     pausedByTap,
     playbackRate,
     activeTab,
@@ -1270,6 +1542,10 @@ export const ShortsView: React.FC<ShortsViewProps> = React.memo(({
             JSON.stringify({ event: 'command', func: 'addEventListener', args: ['onStateChange'] }),
             '*'
           );
+          win.postMessage(
+            JSON.stringify({ event: 'command', func: 'addEventListener', args: ['onError'] }),
+            '*'
+          );
           if (!pausedByTapRef.current) {
             win.postMessage(JSON.stringify({ event: 'command', func: 'playVideo', args: [] }), '*');
           }
@@ -1283,9 +1559,9 @@ export const ShortsView: React.FC<ShortsViewProps> = React.memo(({
       ytAutoplayTimerRef.current = window.setTimeout(() => {
         if (pausedByTapRef.current) return;
         if (ytStateRef.current !== 1 && ytStateRef.current !== 3) {
-          if (!mutedRef.current) {
+          if (!effectiveMutedRef.current) {
             sendYouTubeCommand('mute');
-            setMuted(true);
+            setAutoplayMuted(true);
           }
           sendYouTubeCommand('playVideo');
         }
@@ -2751,8 +3027,14 @@ export const ShortsView: React.FC<ShortsViewProps> = React.memo(({
                       )
                     );
                     if (nextIdx !== activeIndex) {
+                      if (ytAutoSkipTimerRef.current) {
+                        window.clearTimeout(ytAutoSkipTimerRef.current);
+                        ytAutoSkipTimerRef.current = null;
+                      }
                       setActiveIndex(nextIdx);
                       setPausedByTap(false);
+                      setAutoplayMuted(false);
+                      setYtPlayingUid(null);
                     }
                   }, 75);
                 }}
@@ -2787,6 +3069,11 @@ export const ShortsView: React.FC<ShortsViewProps> = React.memo(({
                     const effectiveEmbedUrl = entry.short.embedUrl || resolvedMedia?.embedUrl;
                     const effectiveThumbUrl = entry.short.thumbnailUrl || resolvedMedia?.thumbnailUrl;
                     const canPlayNativeStream = Boolean(effectiveStreamUrl && !streamFailedMap[entry.uid]);
+                    const isYtPlayingThis = ytPlayingUid === entry.uid;
+                    const isYtUnavailable = Boolean(ytUnavailableMap[entry.uid]);
+                    const useNativeOverYt = Boolean(
+                      canPlayNativeStream && (!ytId || !isYtPlayingThis)
+                    );
                     const isAutoResolving =
                       isActive && !ytId && !canPlayNativeStream && !effectiveEmbedUrl && !resolvedMedia?.resolved;
 
@@ -2800,40 +3087,7 @@ export const ShortsView: React.FC<ShortsViewProps> = React.memo(({
                         className="relative flex h-full w-full snap-start items-center justify-center p-0 lg:p-4"
                       >
                         <div className="relative flex h-full w-full items-center justify-center overflow-hidden rounded-none border-0 bg-black lg:aspect-[9/16] lg:max-h-full lg:w-auto lg:max-w-full lg:rounded-2xl lg:border lg:border-[#1E293B] lg:shadow-2xl">
-                          {isActive && ytId ? (
-                            <>
-                              <iframe
-                                ref={ytIframeRef}
-                                key={ytId}
-                                src={buildYouTubeEmbedUrl(ytId, autoAdvance, ytInitialMute)}
-                                onLoad={() => handleYtIframeLoad(ytId)}
-                                title={entry.title}
-                                allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; fullscreen"
-                                allowFullScreen
-                                className="h-full w-full border-0"
-                              />
-                              {/* Mobile touch-pan-y layer so swiping vertically over a YT Short scrolls natively without iframe interception, while tapping pauses/resumes */}
-                              <div
-                                role="button"
-                                tabIndex={-1}
-                                aria-label={pausedByTap ? 'Resume Short' : 'Pause Short'}
-                                onClick={() => setPausedByTap((p) => !p)}
-                                className="absolute inset-0 z-10 touch-pan-y lg:hidden"
-                              />
-                              {pausedByTap && (
-                                <button
-                                  type="button"
-                                  aria-label="Resume Short"
-                                  onClick={() => setPausedByTap(false)}
-                                  className="absolute inset-0 z-10 flex items-center justify-center bg-black/25 text-white lg:hidden"
-                                >
-                                  <div className="flex h-14 w-14 items-center justify-center rounded-full bg-black/65 backdrop-blur-md">
-                                    <Play size={26} fill="currentColor" />
-                                  </div>
-                                </button>
-                              )}
-                            </>
-                          ) : isActive && canPlayNativeStream ? (
+                          {isActive && useNativeOverYt ? (
                             <>
                               <video
                                 ref={(el) => {
@@ -2845,13 +3099,16 @@ export const ShortsView: React.FC<ShortsViewProps> = React.memo(({
                                 playsInline
                                 preload="auto"
                                 loop={!autoAdvance}
-                                muted={muted}
+                                muted={effectiveMuted}
                                 onLoadedMetadata={(e) => tryAutoplayVideo(e.currentTarget, idx)}
                                 onCanPlay={(e) => tryAutoplayVideo(e.currentTarget, idx)}
                                 onLoadedData={(e) => tryAutoplayVideo(e.currentTarget, idx)}
-                                onError={() =>
-                                  setStreamFailedMap((prev) => ({ ...prev, [entry.uid]: true }))
-                                }
+                                onError={() => {
+                                  setStreamFailedMap((prev) => ({ ...prev, [entry.uid]: true }));
+                                  if (ytId && isYtUnavailable && autoAdvance && idx < filteredShorts.length - 1) {
+                                    scrollToSlide(idx + 1);
+                                  }
+                                }}
                                 onEnded={() => {
                                   if (autoAdvance && idx < filteredShorts.length - 1) {
                                     scrollToSlide(idx + 1);
@@ -2886,11 +3143,92 @@ export const ShortsView: React.FC<ShortsViewProps> = React.memo(({
                                 </button>
                               )}
                             </>
+                          ) : isActive && ytId && isYtUnavailable ? (
+                            <div className="relative flex h-full w-full flex-col items-center justify-center overflow-hidden bg-[#090D16] p-6 text-center">
+                              {effectiveThumbUrl && (
+                                <img
+                                  src={effectiveThumbUrl}
+                                  alt={entry.title}
+                                  referrerPolicy="no-referrer"
+                                  className="absolute inset-0 h-full w-full scale-105 object-cover opacity-25 blur-lg"
+                                />
+                              )}
+                              <div className="relative z-10 flex max-w-xs flex-col items-center gap-3 rounded-2xl border border-white/15 bg-black/75 p-5 text-white backdrop-blur-md">
+                                <Film size={28} className="text-[#EC4899]" />
+                                <p className="font-display text-sm font-semibold">
+                                  Creator disabled external embed playback
+                                </p>
+                                <p className="text-xs text-[#CBD5E1]">
+                                  This YouTube Short restricts in-app embeds. Watch directly on YouTube or skip ahead.
+                                </p>
+                                <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+                                  <a
+                                    href={entry.short.url}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg bg-[#EC4899] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[#DB2777]"
+                                  >
+                                    <ExternalLink size={13} />
+                                    Watch on YouTube
+                                  </a>
+                                  {idx < filteredShorts.length - 1 && (
+                                    <button
+                                      type="button"
+                                      onClick={() => scrollToSlide(idx + 1)}
+                                      className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border border-white/20 bg-white/10 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-white/20"
+                                    >
+                                      Skip Next
+                                    </button>
+                                  )}
+                                </div>
+                              </div>
+                            </div>
+                          ) : isActive && ytId ? (
+                            <>
+                              <iframe
+                                ref={ytIframeRef}
+                                key={ytId}
+                                src={buildYouTubeEmbedUrl(ytId, autoAdvance, ytInitialMute)}
+                                onLoad={() => handleYtIframeLoad(ytId)}
+                                title={entry.title}
+                                referrerPolicy="strict-origin-when-cross-origin"
+                                allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; fullscreen; web-share"
+                                allowFullScreen
+                                className="h-full w-full border-0"
+                              />
+                              {/* While playing on mobile, full-surface touch-pan-y enables fluid vertical swipe + tap-to-pause; while unstarted, keep center tappable and edge rails swipeable */}
+                              {isYtPlayingThis ? (
+                                <div
+                                  role="button"
+                                  tabIndex={-1}
+                                  aria-label={pausedByTap ? 'Resume Short' : 'Pause Short'}
+                                  onClick={() => setPausedByTap((p) => !p)}
+                                  className="absolute inset-0 z-10 touch-pan-y lg:hidden"
+                                />
+                              ) : (
+                                <>
+                                  <div className="pointer-events-auto absolute inset-y-24 left-0 z-10 w-10 touch-pan-y lg:hidden" />
+                                  <div className="pointer-events-auto absolute inset-y-24 right-16 z-10 w-10 touch-pan-y lg:hidden" />
+                                </>
+                              )}
+                              {pausedByTap && (
+                                <button
+                                  type="button"
+                                  aria-label="Resume Short"
+                                  onClick={() => setPausedByTap(false)}
+                                  className="absolute inset-0 z-10 flex items-center justify-center bg-black/25 text-white lg:hidden"
+                                >
+                                  <div className="flex h-14 w-14 items-center justify-center rounded-full bg-black/65 backdrop-blur-md">
+                                    <Play size={26} fill="currentColor" />
+                                  </div>
+                                </button>
+                              )}
+                            </>
                           ) : isActive && effectiveEmbedUrl ? (
                             <>
                               <iframe
                                 key={`${entry.uid}_embed`}
-                                src={buildAutoplayEmbedUrl(effectiveEmbedUrl, muted)}
+                                src={buildAutoplayEmbedUrl(effectiveEmbedUrl, effectiveMuted)}
                                 title={entry.title}
                                 allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; fullscreen"
                                 allowFullScreen
@@ -2939,14 +3277,14 @@ export const ShortsView: React.FC<ShortsViewProps> = React.memo(({
                             </div>
                           )}
 
-                          {isActive && muted && (
+                          {isActive && effectiveMuted && !isYtUnavailable && (
                             <button
                               type="button"
                               onClick={(e) => {
                                 e.stopPropagation();
-                                setMuted(false);
+                                unmuteShorts();
                               }}
-                              className="absolute top-16 left-3 z-20 inline-flex min-h-[40px] items-center gap-1.5 rounded-lg border border-white/20 bg-black/75 px-3 py-1.5 text-xs font-semibold text-white backdrop-blur-md hover:bg-black/90 lg:top-3"
+                              className="absolute top-[calc(max(0.75rem,env(safe-area-inset-top))+3.5rem)] left-3 z-20 inline-flex min-h-[40px] items-center gap-1.5 rounded-lg border border-white/20 bg-black/75 px-3 py-1.5 text-xs font-semibold text-white backdrop-blur-md hover:bg-black/90 lg:top-3"
                             >
                               <VolumeX size={14} />
                               Tap for Sound
@@ -3047,11 +3385,11 @@ export const ShortsView: React.FC<ShortsViewProps> = React.memo(({
                           <div className="absolute right-2 bottom-4 z-20 flex flex-col items-center gap-2 sm:right-2.5 sm:gap-2.5">
                             <button
                               type="button"
-                              onClick={() => setMuted((m) => !m)}
-                              aria-label={muted ? 'Unmute' : 'Mute'}
+                              onClick={toggleMuted}
+                              aria-label={effectiveMuted ? 'Unmute' : 'Mute'}
                               className="flex h-11 w-11 items-center justify-center rounded-full border border-white/15 bg-black/65 text-white backdrop-blur-md hover:bg-black/85"
                             >
-                              {muted ? <VolumeX size={18} /> : <Volume2 size={18} />}
+                              {effectiveMuted ? <VolumeX size={18} /> : <Volume2 size={18} />}
                             </button>
 
                             <button
@@ -3155,7 +3493,7 @@ export const ShortsView: React.FC<ShortsViewProps> = React.memo(({
                               scrollToSlide(idx + 1);
                             }
                           }}
-                          muted={muted}
+                          muted={effectiveMuted}
                           preload={Math.abs(idx - activeIndex) <= 1 ? 'auto' : 'metadata'}
                           onClick={() => {
                             const v = videoRefs.current[idx];
@@ -3171,14 +3509,14 @@ export const ShortsView: React.FC<ShortsViewProps> = React.memo(({
                           className="h-full w-full cursor-pointer object-cover"
                         />
 
-                        {isActive && muted && (
+                        {isActive && effectiveMuted && (
                           <button
                             type="button"
                             onClick={(e) => {
                               e.stopPropagation();
-                              setMuted(false);
+                              unmuteShorts();
                             }}
-                            className="absolute top-16 left-3 z-20 inline-flex min-h-[40px] items-center gap-1.5 rounded-lg border border-white/20 bg-black/75 px-3 py-1.5 text-xs font-semibold text-white backdrop-blur-md hover:bg-black/90 lg:top-3"
+                            className="absolute top-[calc(max(0.75rem,env(safe-area-inset-top))+3.5rem)] left-3 z-20 inline-flex min-h-[40px] items-center gap-1.5 rounded-lg border border-white/20 bg-black/75 px-3 py-1.5 text-xs font-semibold text-white backdrop-blur-md hover:bg-black/90 lg:top-3"
                           >
                             <VolumeX size={14} />
                             Tap for Sound
@@ -3257,11 +3595,11 @@ export const ShortsView: React.FC<ShortsViewProps> = React.memo(({
                         <div className="absolute right-2 bottom-4 z-20 flex flex-col items-center gap-2 sm:right-2.5 sm:gap-2.5">
                           <button
                             type="button"
-                            onClick={() => setMuted((m) => !m)}
-                            aria-label={muted ? 'Unmute' : 'Mute'}
+                            onClick={toggleMuted}
+                            aria-label={effectiveMuted ? 'Unmute' : 'Mute'}
                             className="flex h-11 w-11 items-center justify-center rounded-full border border-white/15 bg-black/60 text-white backdrop-blur-md hover:bg-black/80"
                           >
-                            {muted ? <VolumeX size={18} /> : <Volume2 size={18} />}
+                            {effectiveMuted ? <VolumeX size={18} /> : <Volume2 size={18} />}
                           </button>
 
                           <button
@@ -4283,11 +4621,11 @@ export const ShortsView: React.FC<ShortsViewProps> = React.memo(({
         const rawEmbedSrc =
           activeOnlineShort.video.embedUrl ||
           resolvedModal?.embedUrl ||
-          (ytId ? buildYouTubeEmbedUrl(ytId, false, muted) : '');
+          (ytId ? buildYouTubeEmbedUrl(ytId, false, effectiveMuted) : '');
         const embedSrc = rawEmbedSrc
           ? ytId
             ? rawEmbedSrc
-            : buildAutoplayEmbedUrl(rawEmbedSrc, muted)
+            : buildAutoplayEmbedUrl(rawEmbedSrc, effectiveMuted)
           : '';
         return (
           <div
@@ -4350,7 +4688,7 @@ export const ShortsView: React.FC<ShortsViewProps> = React.memo(({
                   autoPlay
                   playsInline
                   loop
-                  muted={muted}
+                  muted={effectiveMuted}
                   onLoadedMetadata={(e) => {
                     const v = e.currentTarget;
                     v.play().catch(() => {

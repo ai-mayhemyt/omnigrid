@@ -343,7 +343,10 @@ export default function App() {
     return {
       orderMode,
       autoAdvance: localStorage.getItem('omnigrid_shorts_autonext_v1') !== 'false',
-      muted: localStorage.getItem('omnigrid_shorts_muted_v1') !== 'false',
+      muted:
+        localStorage.getItem('omnigrid_shorts_muted_v1') === 'true' &&
+        localStorage.getItem('omnigrid_shorts_muted_user_v1') === 'true',
+      soundPrefSetByUser: localStorage.getItem('omnigrid_shorts_muted_user_v1') === 'true',
       playbackRate,
       likedIds: loadJsonStorage<string[]>('omnigrid_shorts_liked_v1', []),
       viewedAtMap: loadJsonStorage<Record<string, number>>('omnigrid_shorts_viewed_v1', {}),

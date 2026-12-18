@@ -376,6 +376,7 @@ export interface ServerDirectoryConfig {
       orderMode?: 'algorithm' | 'random' | 'latest';
       autoAdvance?: boolean;
       muted?: boolean;
+      soundPrefSetByUser?: boolean;
       playbackRate?: 0.75 | 1 | 1.5 | 2;
       likedIds?: string[];
       viewedAtMap?: Record<string, number>;
@@ -1370,6 +1371,7 @@ export interface ShortsDiscoverResponse {
   items: DiscoveredShortItem[];
   sourcesUsed: string[];
   partialWarnings?: string[];
+  ytDlpAvailable?: boolean;
   updatedAt: string;
 }
 

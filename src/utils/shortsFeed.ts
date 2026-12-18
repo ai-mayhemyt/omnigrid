@@ -5,6 +5,8 @@ export interface OrderableShortEntry {
   creatorKey: string;
   platform: string;
   timestampMs?: number;
+  isDiscovered?: boolean;
+  kind?: 'local' | 'online';
 }
 
 export function hashStr32(str: string): number {
@@ -16,14 +18,66 @@ export function hashStr32(str: string): number {
   return h >>> 0;
 }
 
+function nextSeededInt(seedRef: { s: number }, maxExclusive: number): number {
+  seedRef.s = (Math.imul(seedRef.s, 1664525) + 1013904223) >>> 0;
+  return maxExclusive > 0 ? seedRef.s % maxExclusive : 0;
+}
+
+function shuffleSeeded<T>(arr: T[], seedRef: { s: number }): T[] {
+  const out = [...arr];
+  for (let i = out.length - 1; i > 0; i -= 1) {
+    const j = nextSeededInt(seedRef, i + 1);
+    const tmp = out[i];
+    out[i] = out[j];
+    out[j] = tmp;
+  }
+  return out;
+}
+
+/**
+ * Randomly shuffles a pool while preventing any single subscribed channel with dozens of videos
+ * from stacking multiple clips in a row or drowning out smaller creators.
+ */
+function creatorInterleavedRandom<T extends OrderableShortEntry>(
+  list: T[],
+  seedRef: { s: number }
+): T[] {
+  if (list.length <= 1) return [...list];
+  const byCreator = new Map<string, T[]>();
+  for (const item of list) {
+    const k = item.creatorKey || item.uid;
+    const bucket = byCreator.get(k);
+    if (bucket) bucket.push(item);
+    else byCreator.set(k, [item]);
+  }
+  const queues = shuffleSeeded(
+    Array.from(byCreator.values()).map((q) => shuffleSeeded(q, seedRef)),
+    seedRef
+  );
+
+  const out: T[] = [];
+  let remaining = queues.filter((q) => q.length > 0);
+  while (remaining.length > 0) {
+    const passOrder = shuffleSeeded(remaining, seedRef);
+    const nextRemaining: T[][] = [];
+    for (const q of passOrder) {
+      const next = q.shift();
+      if (next) out.push(next);
+      if (q.length > 0) nextRemaining.push(q);
+    }
+    remaining = nextRemaining;
+  }
+  return out;
+}
+
 /**
  * Pure Shorts feed ordering function:
  * - Uses `viewedSnapshot` (captured on session start / reshuffle) rather than live mutations so clips
  *   NEVER jump out from under the user while playing.
  * - `'algorithm'` ("For You"): scores unwatched freshness, creator & platform like affinity, recency, and seeded jitter,
  *   then interleaves creators so the same channel doesn't repeat consecutively.
- * - `'random'`: deterministic Fisher-Yates shuffle seeded by `feedSeed`, rotating away from the unshuffled first item
- *   when possible so switching to Random immediately shows variety.
+ * - `'random'`: creator-diverse, source-balanced Fisher-Yates shuffle seeded by `feedSeed` so unlisted
+ *   discovery clips and local videos aren't drowned out by large added channel playlists.
  * - `'latest'`: newest first by `timestampMs`.
  */
 export function orderShortsFeed<T extends OrderableShortEntry>(
@@ -40,16 +94,70 @@ export function orderShortsFeed<T extends OrderableShortEntry>(
   const likedSet = options.likedIds instanceof Set ? options.likedIds : new Set(options.likedIds);
 
   if (options.mode === 'random') {
-    const shuffled = [...entries];
-    let seed = (options.feedSeed >>> 0) || 1;
-    for (let i = shuffled.length - 1; i > 0; i -= 1) {
-      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
-      const j = seed % (i + 1);
-      const tmp = shuffled[i];
-      shuffled[i] = shuffled[j];
-      shuffled[j] = tmp;
+    const seedRef = { s: (options.feedSeed >>> 0) || 1 };
+    const hasSourceInfo = entries.some(
+      (e) => typeof e.isDiscovered === 'boolean' || e.kind !== undefined
+    );
+    if (!hasSourceInfo) {
+      return creatorInterleavedRandom(entries, seedRef);
     }
-    return shuffled;
+
+    const discoverBucket: T[] = [];
+    const localBucket: T[] = [];
+    const channelBucket: T[] = [];
+    for (const entry of entries) {
+      if (entry.isDiscovered) discoverBucket.push(entry);
+      else if (entry.kind === 'local') localBucket.push(entry);
+      else channelBucket.push(entry);
+    }
+
+    const discoverShuffled = creatorInterleavedRandom(discoverBucket, seedRef);
+    const localShuffled = creatorInterleavedRandom(localBucket, seedRef);
+    const channelShuffled = creatorInterleavedRandom(channelBucket, seedRef);
+
+    // Weighted randomized pool cadence: keep Unlisted Discovery & Local mixed prominently (~65% of slots)
+    // alongside subscribed channels so large added channels never monopolize the Shorts feed.
+    const out: T[] = [];
+    while (
+      discoverShuffled.length > 0 ||
+      localShuffled.length > 0 ||
+      channelShuffled.length > 0
+    ) {
+      const slotOrder: Array<'discover' | 'local' | 'channel'> = shuffleSeeded(
+        ['discover', 'discover', 'discover', 'local', 'channel', 'channel'],
+        seedRef
+      );
+      for (const slot of slotOrder) {
+        if (slot === 'discover' && discoverShuffled.length > 0) {
+          out.push(discoverShuffled.shift()!);
+        } else if (slot === 'local' && localShuffled.length > 0) {
+          out.push(localShuffled.shift()!);
+        } else if (slot === 'channel' && channelShuffled.length > 0) {
+          out.push(channelShuffled.shift()!);
+        }
+      }
+      // Drain remaining items smoothly if only one bucket still has entries
+      if (
+        discoverShuffled.length === 0 &&
+        localShuffled.length === 0 &&
+        channelShuffled.length > 0
+      ) {
+        out.push(...channelShuffled.splice(0, channelShuffled.length));
+      } else if (
+        channelShuffled.length === 0 &&
+        localShuffled.length === 0 &&
+        discoverShuffled.length > 0
+      ) {
+        out.push(...discoverShuffled.splice(0, discoverShuffled.length));
+      } else if (
+        discoverShuffled.length === 0 &&
+        channelShuffled.length === 0 &&
+        localShuffled.length > 0
+      ) {
+        out.push(...localShuffled.splice(0, localShuffled.length));
+      }
+    }
+    return out;
   }
 
   if (options.mode === 'algorithm') {

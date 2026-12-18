@@ -1632,4 +1632,30 @@ export async function fetchDiscoverShorts(
   return Array.isArray(res.items) ? res.items : [];
 }
 
+export async function fetchShortsStreamCapabilities(): Promise<{ ytDlpAvailable: boolean }> {
+  try {
+    const res = await fetch('/api/shorts/capabilities');
+    if (!res.ok) return { ytDlpAvailable: false };
+    const data = (await res.json()) as { ytDlpAvailable?: boolean };
+    return { ytDlpAvailable: Boolean(data.ytDlpAvailable) };
+  } catch {
+    return { ytDlpAvailable: false };
+  }
+}
+
+export async function warmShortDirectStream(
+  url: string
+): Promise<{ ready: boolean; streamUrl?: string }> {
+  try {
+    const res = await fetch(`/api/shorts/warm-stream?url=${encodeURIComponent(url.trim())}`);
+    if (!res.ok) return { ready: false };
+    const data = (await res.json()) as { ready?: boolean; streamUrl?: string };
+    return {
+      ready: Boolean(data.ready),
+      streamUrl: data.ready ? data.streamUrl : undefined,
+    };
+  } catch {
+    return { ready: false };
+  }
+}
 
