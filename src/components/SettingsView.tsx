@@ -64,7 +64,6 @@ import {
 import { fetchWebhookConfig, saveWebhookConfig, testWebhookConfig } from '../services/bridge-pro';
 import { fetchScrobbleConfig, importWatchHistory, saveScrobbleConfig } from '../services/bridge-mega';
 import { PWAInstallButton } from './PWAInstallButton';
-import { UpdateAndInstallCard } from './UpdateAndInstallCard';
 
 export type SettingsSectionFilter = 'all' | 'libraries' | 'integrations' | 'appearance';
 
@@ -2154,9 +2153,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           </div>
         </div>
       </section>
-
-      {/* 10. Updates (Full Release & Nightly) & Install Instructions */}
-      <UpdateAndInstallCard />
       </>
       )}
 

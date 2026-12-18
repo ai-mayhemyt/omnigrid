@@ -66,6 +66,7 @@ import {
 } from '../services/bridge-mega';
 import { formatBytes, formatDuration } from '../utils/format';
 import { SettingsView, SettingsViewProps } from './SettingsView';
+import { UpdateAndInstallCard } from './UpdateAndInstallCard';
 
 export type AdminTab =
   | 'overview'
@@ -601,6 +602,9 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
               </span>
             </div>
           </section>
+
+          {/* Updates (Full Release & Nightly) & Install Instructions */}
+          <UpdateAndInstallCard />
 
           {/* Active Streams Table */}
           <section className="overflow-hidden rounded-xl border border-[#1E293B] bg-[#111622]">
