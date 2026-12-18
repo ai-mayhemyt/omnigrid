@@ -386,13 +386,75 @@ export function registerOmniGridProRoutes(ctx: FeatureRoutesContext) {
     if (cachedYtDlp && Date.now() - cachedYtDlp.checkedAt < 60_000) {
       return cachedYtDlp;
     }
-    const candidates: Array<{ bin: string; prefixArgs: string[]; label: string }> = [
-      { bin: 'yt-dlp', prefixArgs: [], label: 'yt-dlp' },
-      { bin: '/usr/local/bin/yt-dlp', prefixArgs: [], label: '/usr/local/bin/yt-dlp' },
-      { bin: '/usr/bin/yt-dlp', prefixArgs: [], label: '/usr/bin/yt-dlp' },
-      { bin: path.join(os.homedir(), '.local/bin/yt-dlp'), prefixArgs: [], label: '~/.local/bin/yt-dlp' },
-      { bin: 'python3', prefixArgs: ['-m', 'yt_dlp'], label: 'python3 -m yt_dlp' },
+    const envBin = String(process.env.YTDLP_PATH || '').trim();
+    const candidates: Array<{ bin: string; prefixArgs: string[]; label: string }> = [];
+    const seen = new Set<string>();
+    const add = (bin: string, prefixArgs: string[] = [], label?: string) => {
+      const k = `${bin}::${prefixArgs.join(' ')}`;
+      if (!bin || seen.has(k)) return;
+      seen.add(k);
+      candidates.push({ bin, prefixArgs, label: label || [bin, ...prefixArgs].join(' ') });
+    };
+
+    if (envBin) add(envBin);
+    add('yt-dlp');
+    add('/usr/local/bin/yt-dlp');
+    add('/usr/bin/yt-dlp');
+    add('/bin/yt-dlp');
+    add('/snap/bin/yt-dlp');
+    add('/opt/homebrew/bin/yt-dlp');
+
+    const homeBases = new Set<string>([os.homedir(), '/root']);
+    try {
+      if (fs.existsSync('/home')) {
+        for (const entry of fs.readdirSync('/home', { withFileTypes: true })) {
+          if (entry.isDirectory()) homeBases.add(path.join('/home', entry.name));
+        }
+      }
+    } catch {
+      // ignore
+    }
+
+    for (const h of homeBases) {
+      add(path.join(h, '.local/bin/yt-dlp'));
+      add(path.join(h, '.local/pipx/venvs/yt-dlp/bin/yt-dlp'));
+      add(path.join(h, '.local/share/pipx/venvs/yt-dlp/bin/yt-dlp'));
+    }
+
+    const appRoots = new Set<string>([process.cwd(), path.dirname(process.cwd()), '/opt', '/srv', '/app', ...homeBases]);
+    const relVenvs = [
+      'venv/bin/yt-dlp',
+      '.venv/bin/yt-dlp',
+      'mediagrabber/venv/bin/yt-dlp',
+      'mediagrabber/.venv/bin/yt-dlp',
+      'MediaGrabber/venv/bin/yt-dlp',
+      'MediaGrabber/.venv/bin/yt-dlp',
     ];
+    for (const rootDir of appRoots) {
+      for (const rel of relVenvs) add(path.join(rootDir, rel));
+      try {
+        if (fs.existsSync(rootDir)) {
+          for (const entry of fs.readdirSync(rootDir, { withFileTypes: true })) {
+            if (!entry.isDirectory()) continue;
+            const n = entry.name.toLowerCase();
+            if (n.includes('mediagrab') || n.includes('yt-dlp') || n.includes('ytdlp') || n === 'venv' || n === '.venv') {
+              const base = path.join(rootDir, entry.name);
+              add(path.join(base, 'bin/yt-dlp'));
+              add(path.join(base, 'venv/bin/yt-dlp'));
+              add(path.join(base, '.venv/bin/yt-dlp'));
+              add(path.join(base, 'bin/python3'), ['-m', 'yt_dlp']);
+              add(path.join(base, 'venv/bin/python3'), ['-m', 'yt_dlp']);
+            }
+          }
+        }
+      } catch {
+        // ignore
+      }
+    }
+
+    add('python3', ['-m', 'yt_dlp']);
+    add('/usr/bin/python3', ['-m', 'yt_dlp']);
+
     for (const c of candidates) {
       if (c.bin.startsWith('/') && !fs.existsSync(c.bin)) continue;
       const res = await runProcessCapture(c.bin, [...c.prefixArgs, '--version'], 4000);

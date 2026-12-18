@@ -1336,8 +1336,9 @@ export interface ShortsFeedVideo {
   url: string;
   streamUrl?: string;
   embedUrl?: string;
+  embedDisabled?: boolean;
   viewsText?: string;
-  platform: 'youtube' | 'tiktok' | 'instagram' | string;
+  platform: 'youtube' | 'tiktok' | 'instagram' | 'reddit' | string;
 }
 
 export interface ShortsCreatorFeed {

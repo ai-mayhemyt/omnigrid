@@ -209,8 +209,9 @@ function buildYouTubeEmbedUrl(ytId: string, autoAdvance: boolean, initialMuted: 
   }
   if (origin) {
     params.set('origin', origin);
+    params.set('widget_referrer', origin);
   }
-  return `https://www.youtube-nocookie.com/embed/${ytId}?${params.toString()}`;
+  return `https://www.youtube.com/embed/${ytId}?${params.toString()}`;
 }
 
 export const ShortsView: React.FC<ShortsViewProps> = React.memo(({
@@ -270,6 +271,8 @@ export const ShortsView: React.FC<ShortsViewProps> = React.memo(({
       return [];
     }
   });
+  // Freeze likedIds snapshot for active feed ordering so tapping Heart never re-sorts or mutes the playing Short
+  const [likedSnapshot, setLikedSnapshot] = useState<string[]>(() => likedIds);
 
   const [directUrlInput, setDirectUrlInput] = useState('');
   const [directUrlError, setDirectUrlError] = useState<string | null>(null);
@@ -446,10 +449,22 @@ export const ShortsView: React.FC<ShortsViewProps> = React.memo(({
   const ytIframeRef = useRef<HTMLIFrameElement | null>(null);
   const ytAutoplayTimerRef = useRef<number | null>(null);
   const ytAutoSkipTimerRef = useRef<number | null>(null);
+  const ytUnmuteTimerRef = useRef<number | null>(null);
+  const ytHandshakeTimersRef = useRef<number[]>([]);
+  const ytWidgetReadyRef = useRef<boolean>(false);
   const ytStateRef = useRef<number | null>(null);
+  const ytPlayerMutedRef = useRef<boolean | null>(null);
+  const ytAutoUnmuteTriedRef = useRef<string | null>(null);
+  const programmaticScrollUntilRef = useRef<number>(0);
   const scrollSyncTimerRef = useRef<number | null>(null);
   const resolvingUidsRef = useRef<Set<string>>(new Set());
   const warmingUidsRef = useRef<Set<string>>(new Set());
+  const activeIndexRef = useRef(activeIndex);
+  activeIndexRef.current = activeIndex;
+  const resolvedMediaMapRef = useRef(resolvedMediaMap);
+  resolvedMediaMapRef.current = resolvedMediaMap;
+  const streamFailedMapRef = useRef(streamFailedMap);
+  streamFailedMapRef.current = streamFailedMap;
   const mutedRef = useRef(muted);
   mutedRef.current = muted;
   const effectiveMutedRef = useRef(effectiveMuted);
@@ -685,6 +700,13 @@ export const ShortsView: React.FC<ShortsViewProps> = React.memo(({
   }, [activeOnlineShort]);
 
   const likedSet = useMemo(() => new Set(likedIds), [likedIds]);
+  const likedSnapshotSet = useMemo(() => new Set(likedSnapshot), [likedSnapshot]);
+
+  useEffect(() => {
+    if (sourceFilter === 'liked') {
+      setLikedSnapshot(likedIds);
+    }
+  }, [sourceFilter, likedIds]);
 
   const toggleLikeShort = (uid: string) => {
     setLikedIds((prev) =>
@@ -1025,7 +1047,7 @@ export const ShortsView: React.FC<ShortsViewProps> = React.memo(({
     } else if (sourceFilter === 'online') {
       base = base.filter((e) => e.kind === 'online' && !e.isDiscovered);
     } else if (sourceFilter === 'liked') {
-      base = base.filter((e) => likedSet.has(e.uid));
+      base = base.filter((e) => likedSnapshotSet.has(e.uid));
     }
     if (creatorFilterKey) {
       base = base.filter((e) => e.creatorKey === creatorFilterKey);
@@ -1066,13 +1088,13 @@ export const ShortsView: React.FC<ShortsViewProps> = React.memo(({
     return orderShortsFeed(withTimestamps, {
       mode: feedOrderMode,
       feedSeed,
-      likedIds: likedSet,
+      likedIds: likedSnapshotSet,
       viewedSnapshot,
     });
   }, [
     unifiedShorts,
     sourceFilter,
-    likedSet,
+    likedSnapshotSet,
     creatorFilterKey,
     platformFilter,
     shortsSearch,
@@ -1082,6 +1104,9 @@ export const ShortsView: React.FC<ShortsViewProps> = React.memo(({
     feedSeed,
     viewedSnapshot,
   ]);
+  const filteredShortsRef = useRef(filteredShorts);
+  filteredShortsRef.current = filteredShorts;
+  const activeEntryUid = filteredShorts[activeIndex]?.uid || null;
 
   // Filter Gallery Photos by search & aspect ratio
   const filteredPhotos = useMemo(() => {
@@ -1114,7 +1139,7 @@ export const ShortsView: React.FC<ShortsViewProps> = React.memo(({
     }
   }, [filteredShorts.length, activeIndex]);
 
-  // On touch/mobile browsers, YouTube iframes block unmuted autoplay at mount time; start iframes muted so video autoplays immediately
+  // On touch/mobile browsers, YouTube iframes block unmuted autoplay at mount time; start iframes muted so video autoplays immediately, then test auto-unmute once playing
   const ytInitialMute = useMemo(
     () => mutedRef.current || isMobileAutoplayRestricted,
     // Keep iframe src stable across mute toggles on the active slide
@@ -1123,11 +1148,12 @@ export const ShortsView: React.FC<ShortsViewProps> = React.memo(({
 
   useEffect(() => {
     if (activeTab !== 'shorts' || shortsLayout !== 'feed' || !isMobileAutoplayRestricted) return;
-    const activeEntry = filteredShorts[activeIndex];
+    const activeEntry = filteredShortsRef.current[activeIndex];
     if (!activeEntry || activeEntry.kind !== 'online' || !activeEntry.ytId) return;
-    const resolved = resolvedMediaMap[activeEntry.uid];
+    if (ytPlayerMutedRef.current === false) return;
+    const resolved = resolvedMediaMapRef.current[activeEntry.uid];
     const hasNativeStream = Boolean(
-      (activeEntry.short.streamUrl || resolved?.streamUrl) && !streamFailedMap[activeEntry.uid]
+      (activeEntry.short.streamUrl || resolved?.streamUrl) && !streamFailedMapRef.current[activeEntry.uid]
     );
     if (!hasNativeStream && !mutedRef.current) {
       setAutoplayMuted(true);
@@ -1136,9 +1162,7 @@ export const ShortsView: React.FC<ShortsViewProps> = React.memo(({
     activeTab,
     shortsLayout,
     activeIndex,
-    filteredShorts,
-    resolvedMediaMap,
-    streamFailedMap,
+    activeEntryUid,
     isMobileAutoplayRestricted,
   ]);
 
@@ -1154,19 +1178,38 @@ export const ShortsView: React.FC<ShortsViewProps> = React.memo(({
 
   const scrollToSlide = useCallback(
     (targetIdx: number) => {
-      const clamped = Math.max(0, Math.min(filteredShorts.length - 1, targetIdx));
+      const list = filteredShortsRef.current;
+      const clamped = Math.max(0, Math.min(list.length - 1, targetIdx));
       if (ytAutoSkipTimerRef.current) {
         window.clearTimeout(ytAutoSkipTimerRef.current);
         ytAutoSkipTimerRef.current = null;
       }
+      if (ytUnmuteTimerRef.current) {
+        window.clearTimeout(ytUnmuteTimerRef.current);
+        ytUnmuteTimerRef.current = null;
+      }
+      ytHandshakeTimersRef.current.forEach((id) => window.clearTimeout(id));
+      ytHandshakeTimersRef.current = [];
+      ytWidgetReadyRef.current = false;
+      programmaticScrollUntilRef.current = Date.now() + 700;
+      const targetEntry = list[clamped];
+      const willUseMobileYtIframe = Boolean(
+        isMobileAutoplayRestricted &&
+          targetEntry?.kind === 'online' &&
+          targetEntry.ytId &&
+          !(targetEntry.short.streamUrl || resolvedMediaMapRef.current[targetEntry.uid]?.streamUrl)
+      );
       setActiveIndex(clamped);
       setPausedByTap(false);
-      setAutoplayMuted(false);
+      setAutoplayMuted(willUseMobileYtIframe && !mutedRef.current);
       setYtPlayingUid(null);
+      ytAutoUnmuteTriedRef.current = null;
       slideRefs.current[clamped]?.scrollIntoView({ behavior: 'smooth', block: 'start' });
     },
-    [filteredShorts.length]
+    [isMobileAutoplayRestricted]
   );
+  const scrollToSlideRef = useRef(scrollToSlide);
+  scrollToSlideRef.current = scrollToSlide;
 
   // Snap-scroll IntersectionObserver for Shorts auto-play
   useEffect(() => {
@@ -1176,20 +1219,39 @@ export const ShortsView: React.FC<ShortsViewProps> = React.memo(({
 
     const observer = new IntersectionObserver(
       (entries) => {
+        if (Date.now() < programmaticScrollUntilRef.current) return;
         for (const entry of entries) {
           if (entry.isIntersecting && entry.intersectionRatio >= 0.6) {
             const idxStr = entry.target.getAttribute('data-index');
             if (idxStr !== null) {
               const idx = Number(idxStr);
-              if (Number.isFinite(idx) && idx !== activeIndex) {
+              if (Number.isFinite(idx) && idx !== activeIndexRef.current) {
                 if (ytAutoSkipTimerRef.current) {
                   window.clearTimeout(ytAutoSkipTimerRef.current);
                   ytAutoSkipTimerRef.current = null;
                 }
+                if (ytUnmuteTimerRef.current) {
+                  window.clearTimeout(ytUnmuteTimerRef.current);
+                  ytUnmuteTimerRef.current = null;
+                }
+                ytHandshakeTimersRef.current.forEach((id) => window.clearTimeout(id));
+                ytHandshakeTimersRef.current = [];
+                ytWidgetReadyRef.current = false;
+                const targetEntry = filteredShortsRef.current[idx];
+                const willUseMobileYtIframe = Boolean(
+                  isMobileAutoplayRestricted &&
+                    targetEntry?.kind === 'online' &&
+                    targetEntry.ytId &&
+                    !(
+                      targetEntry.short.streamUrl ||
+                      resolvedMediaMapRef.current[targetEntry.uid]?.streamUrl
+                    )
+                );
                 setActiveIndex(idx);
                 setPausedByTap(false);
-                setAutoplayMuted(false);
+                setAutoplayMuted(willUseMobileYtIframe && !mutedRef.current);
                 setYtPlayingUid(null);
+                ytAutoUnmuteTriedRef.current = null;
               }
             }
           }
@@ -1203,13 +1265,16 @@ export const ShortsView: React.FC<ShortsViewProps> = React.memo(({
     });
 
     return () => observer.disconnect();
-  }, [activeTab, shortsLayout, filteredShorts.length, activeIndex]);
+  }, [activeTab, shortsLayout, filteredShorts.length, isMobileAutoplayRestricted]);
 
   useEffect(() => {
     return () => {
       if (scrollSyncTimerRef.current) window.clearTimeout(scrollSyncTimerRef.current);
       if (ytAutoplayTimerRef.current) window.clearTimeout(ytAutoplayTimerRef.current);
       if (ytAutoSkipTimerRef.current) window.clearTimeout(ytAutoSkipTimerRef.current);
+      if (ytUnmuteTimerRef.current) window.clearTimeout(ytUnmuteTimerRef.current);
+      ytHandshakeTimersRef.current.forEach((id) => window.clearTimeout(id));
+      ytHandshakeTimersRef.current = [];
     };
   }, []);
 
@@ -1234,8 +1299,7 @@ export const ShortsView: React.FC<ShortsViewProps> = React.memo(({
           !ytDlpAvailable ||
           hasUsableStream ||
           streamFailed ||
-          warmingUidsRef.current.has(entry.uid) ||
-          (offset === 0 && !isMobileAutoplayRestricted)
+          warmingUidsRef.current.has(entry.uid)
         ) {
           continue;
         }
@@ -1305,11 +1369,14 @@ export const ShortsView: React.FC<ShortsViewProps> = React.memo(({
     isMobileAutoplayRestricted,
   ]);
 
-  // Listen for YouTube embed JS API events (ensure autoplay even if unmuted is blocked, handle unavailable errors, and auto-advance on end)
+  // Listen for YouTube embed JS API events (ensure autoplay even if unmuted is blocked, test automatic unmute once playing, handle unavailable errors, and auto-advance on end)
   useEffect(() => {
     if (activeTab !== 'shorts' || shortsLayout !== 'feed') return;
     ytStateRef.current = null;
-    const activeEntry = filteredShorts[activeIndex];
+    ytPlayerMutedRef.current = null;
+    ytAutoUnmuteTriedRef.current = null;
+    ytWidgetReadyRef.current = false;
+    const activeEntry = filteredShortsRef.current[activeIndex];
     const activeUid = activeEntry?.uid || null;
 
     const handleYtEmbedError = () => {
@@ -1317,11 +1384,15 @@ export const ShortsView: React.FC<ShortsViewProps> = React.memo(({
         window.clearTimeout(ytAutoplayTimerRef.current);
         ytAutoplayTimerRef.current = null;
       }
+      if (ytUnmuteTimerRef.current) {
+        window.clearTimeout(ytUnmuteTimerRef.current);
+        ytUnmuteTimerRef.current = null;
+      }
       if (!activeEntry || activeEntry.kind !== 'online' || !activeEntry.ytId || !activeUid) return;
       if (
         ytDlpAvailableRef.current &&
-        !streamFailedMap[activeUid] &&
-        !resolvedMediaMap[activeUid]?.streamUrl
+        !streamFailedMapRef.current[activeUid] &&
+        !resolvedMediaMapRef.current[activeUid]?.streamUrl
       ) {
         setResolvedMediaMap((prev) => ({
           ...prev,
@@ -1334,13 +1405,22 @@ export const ShortsView: React.FC<ShortsViewProps> = React.memo(({
         return;
       }
       setYtUnavailableMap((prev) => ({ ...prev, [activeUid]: true }));
-      if (autoAdvanceRef.current && activeIndex < filteredShorts.length - 1) {
+      if (autoAdvanceRef.current && activeIndex < filteredShortsRef.current.length - 1) {
         if (ytAutoSkipTimerRef.current) window.clearTimeout(ytAutoSkipTimerRef.current);
         ytAutoSkipTimerRef.current = window.setTimeout(() => {
-          scrollToSlide(activeIndex + 1);
+          scrollToSlideRef.current(activeIndex + 1);
         }, 1200);
       }
     };
+
+    if (
+      activeEntry?.kind === 'online' &&
+      activeEntry.ytId &&
+      activeEntry.short.embedDisabled &&
+      !(activeEntry.short.streamUrl || resolvedMediaMapRef.current[activeEntry.uid]?.streamUrl)
+    ) {
+      handleYtEmbedError();
+    }
 
     const onMessage = (e: MessageEvent) => {
       if (typeof e.origin === 'string' && !e.origin.includes('youtube')) return;
@@ -1349,6 +1429,7 @@ export const ShortsView: React.FC<ShortsViewProps> = React.memo(({
         info?:
           | {
               playerState?: number;
+              muted?: boolean;
               errorCode?: string | number;
               videoData?: { errorCode?: string | number };
             }
@@ -1362,6 +1443,7 @@ export const ShortsView: React.FC<ShortsViewProps> = React.memo(({
                 info?:
                   | {
                       playerState?: number;
+                      muted?: boolean;
                       errorCode?: string | number;
                       videoData?: { errorCode?: string | number };
                     }
@@ -1372,6 +1454,7 @@ export const ShortsView: React.FC<ShortsViewProps> = React.memo(({
                 info?:
                   | {
                       playerState?: number;
+                      muted?: boolean;
                       errorCode?: string | number;
                       videoData?: { errorCode?: string | number };
                     }
@@ -1381,6 +1464,15 @@ export const ShortsView: React.FC<ShortsViewProps> = React.memo(({
         return;
       }
       if (!payload) return;
+      ytWidgetReadyRef.current = true;
+      if (
+        payload.event === 'infoDelivery' &&
+        payload.info &&
+        typeof payload.info === 'object' &&
+        typeof payload.info.muted === 'boolean'
+      ) {
+        ytPlayerMutedRef.current = payload.info.muted;
+      }
       if (payload.event === 'onError') {
         handleYtEmbedError();
         return;
@@ -1412,23 +1504,43 @@ export const ShortsView: React.FC<ShortsViewProps> = React.memo(({
       if (stateNum === 1 || stateNum === 3) {
         if (stateNum === 1 && activeUid) {
           setYtPlayingUid(activeUid);
+          // On mobile/touch devices that started muted for guaranteed autoplay, automatically attempt unMute once playing if user wants sound ON
+          if (
+            isMobileAutoplayRestricted &&
+            !mutedRef.current &&
+            effectiveMutedRef.current &&
+            ytAutoUnmuteTriedRef.current !== activeUid
+          ) {
+            ytAutoUnmuteTriedRef.current = activeUid;
+            if (ytUnmuteTimerRef.current) window.clearTimeout(ytUnmuteTimerRef.current);
+            ytUnmuteTimerRef.current = window.setTimeout(() => {
+              if (pausedByTapRef.current || ytStateRef.current !== 1) return;
+              sendYouTubeCommand('unMute');
+              window.setTimeout(() => {
+                if (pausedByTapRef.current) return;
+                if (ytStateRef.current === 1 && ytPlayerMutedRef.current === false) {
+                  setAutoplayMuted(false);
+                } else {
+                  sendYouTubeCommand('mute');
+                  sendYouTubeCommand('playVideo');
+                  setAutoplayMuted(true);
+                }
+              }, 350);
+            }, 250);
+          }
         }
         if (ytAutoplayTimerRef.current) {
           window.clearTimeout(ytAutoplayTimerRef.current);
           ytAutoplayTimerRef.current = null;
         }
       } else if (stateNum === 0) {
-        if (autoAdvanceRef.current && activeIndex < filteredShorts.length - 1) {
-          scrollToSlide(activeIndex + 1);
+        if (autoAdvanceRef.current && activeIndex < filteredShortsRef.current.length - 1) {
+          scrollToSlideRef.current(activeIndex + 1);
         } else {
           sendYouTubeCommand('seekTo', [0, true]);
           sendYouTubeCommand('playVideo');
         }
       } else if ((stateNum === -1 || stateNum === 5) && !pausedByTapRef.current) {
-        if (!effectiveMutedRef.current) {
-          sendYouTubeCommand('mute');
-          setAutoplayMuted(true);
-        }
         sendYouTubeCommand('playVideo');
       }
     };
@@ -1438,26 +1550,24 @@ export const ShortsView: React.FC<ShortsViewProps> = React.memo(({
     activeTab,
     shortsLayout,
     activeIndex,
-    filteredShorts,
-    scrollToSlide,
+    activeEntryUid,
     sendYouTubeCommand,
-    resolvedMediaMap,
-    streamFailedMap,
+    isMobileAutoplayRestricted,
   ]);
 
-  // Sync mute & pause state to active YouTube iframe without remounting (skip unMute until touch gesture on mobile)
+  // Sync mute & pause state to active YouTube iframe without remounting (never unMute mobile iframe before playback starts)
   useEffect(() => {
     if (activeTab !== 'shorts' || shortsLayout !== 'feed') return;
-    if (isMobileAutoplayRestricted && !soundPrefSetByUser && !autoplayMuted) return;
+    if (isMobileAutoplayRestricted && !effectiveMuted && ytPlayingUid !== activeEntryUid) return;
     sendYouTubeCommand(effectiveMuted ? 'mute' : 'unMute');
   }, [
     effectiveMuted,
     activeTab,
     shortsLayout,
+    activeEntryUid,
+    ytPlayingUid,
     sendYouTubeCommand,
     isMobileAutoplayRestricted,
-    soundPrefSetByUser,
-    autoplayMuted,
   ]);
 
   useEffect(() => {
@@ -1468,7 +1578,7 @@ export const ShortsView: React.FC<ShortsViewProps> = React.memo(({
   // Mark active short as viewed for the "For You" recommendation engine (avoids burying watched clips as top priority)
   useEffect(() => {
     if (activeTab !== 'shorts' || shortsLayout !== 'feed') return;
-    const active = filteredShorts[activeIndex];
+    const active = filteredShortsRef.current[activeIndex];
     if (!active) return;
     const t = window.setTimeout(() => {
       setViewedAtMap((prev) => {
@@ -1477,7 +1587,7 @@ export const ShortsView: React.FC<ShortsViewProps> = React.memo(({
       });
     }, 1800);
     return () => window.clearTimeout(t);
-  }, [activeTab, shortsLayout, filteredShorts, activeIndex]);
+  }, [activeTab, shortsLayout, activeEntryUid, activeIndex]);
 
   const tryAutoplayVideo = useCallback(
     (v: HTMLVideoElement | null, idx: number) => {
@@ -1490,8 +1600,12 @@ export const ShortsView: React.FC<ShortsViewProps> = React.memo(({
       ) {
         return;
       }
-      v.muted = effectiveMutedRef.current;
       v.playbackRate = playbackRate;
+      if (!v.paused && !v.ended) {
+        v.muted = effectiveMutedRef.current;
+        return;
+      }
+      v.muted = effectiveMutedRef.current;
       const playPromise = v.play();
       if (playPromise && typeof playPromise.catch === 'function') {
         playPromise.catch(() => {
@@ -1515,29 +1629,35 @@ export const ShortsView: React.FC<ShortsViewProps> = React.memo(({
       v.muted = effectiveMuted;
       v.playbackRate = playbackRate;
       if (idx === activeIndex && !pausedByTap) {
-        tryAutoplayVideo(v, idx);
+        if (v.paused) {
+          tryAutoplayVideo(v, idx);
+        }
       } else {
         v.pause();
       }
     });
   }, [
     activeIndex,
+    activeEntryUid,
     effectiveMuted,
     pausedByTap,
     playbackRate,
     activeTab,
     shortsLayout,
-    filteredShorts,
-    resolvedMediaMap,
     tryAutoplayVideo,
   ]);
 
   const handleYtIframeLoad = useCallback(
     (ytId: string) => {
-      const win = ytIframeRef.current?.contentWindow;
-      if (win) {
+      const sendHandshake = () => {
+        const win = ytIframeRef.current?.contentWindow;
+        if (!win) return;
         try {
           win.postMessage(JSON.stringify({ event: 'listening', id: ytId }), '*');
+          win.postMessage(
+            JSON.stringify({ event: 'command', func: 'addEventListener', args: ['onReady'] }),
+            '*'
+          );
           win.postMessage(
             JSON.stringify({ event: 'command', func: 'addEventListener', args: ['onStateChange'] }),
             '*'
@@ -1546,13 +1666,28 @@ export const ShortsView: React.FC<ShortsViewProps> = React.memo(({
             JSON.stringify({ event: 'command', func: 'addEventListener', args: ['onError'] }),
             '*'
           );
-          if (!pausedByTapRef.current) {
+          if (!pausedByTapRef.current && ytStateRef.current !== 1 && ytStateRef.current !== 3) {
             win.postMessage(JSON.stringify({ event: 'command', func: 'playVideo', args: [] }), '*');
           }
         } catch {
           // ignore
         }
-      }
+      };
+
+      ytHandshakeTimersRef.current.forEach((id) => window.clearTimeout(id));
+      ytHandshakeTimersRef.current = [];
+      sendHandshake();
+      ytHandshakeTimersRef.current.push(
+        window.setTimeout(() => {
+          if (!ytWidgetReadyRef.current || ytStateRef.current === null) sendHandshake();
+        }, 260),
+        window.setTimeout(() => {
+          if (!ytWidgetReadyRef.current || (ytStateRef.current !== 1 && ytStateRef.current !== 3)) {
+            sendHandshake();
+          }
+        }, 650)
+      );
+
       if (ytAutoplayTimerRef.current) {
         window.clearTimeout(ytAutoplayTimerRef.current);
       }
@@ -1565,7 +1700,7 @@ export const ShortsView: React.FC<ShortsViewProps> = React.memo(({
           }
           sendYouTubeCommand('playVideo');
         }
-      }, 900);
+      }, 950);
     },
     [sendYouTubeCommand]
   );
@@ -2045,6 +2180,7 @@ export const ShortsView: React.FC<ShortsViewProps> = React.memo(({
                     onClick={() => {
                       setFeedOrderMode('random');
                       setViewedSnapshot({ ...viewedAtMap });
+                      setLikedSnapshot([...likedIds]);
                       setFeedSeed((Date.now() ^ Math.floor(Math.random() * 0xffffffff)) >>> 0);
                       setActiveIndex(0);
                       feedContainerRef.current?.scrollTo({ top: 0, behavior: 'smooth' });
@@ -2065,6 +2201,7 @@ export const ShortsView: React.FC<ShortsViewProps> = React.memo(({
                     onClick={() => {
                       setFeedOrderMode('algorithm');
                       setViewedSnapshot({ ...viewedAtMap });
+                      setLikedSnapshot([...likedIds]);
                       setActiveIndex(0);
                       feedContainerRef.current?.scrollTo({ top: 0, behavior: 'smooth' });
                     }}
@@ -2104,6 +2241,7 @@ export const ShortsView: React.FC<ShortsViewProps> = React.memo(({
                     onClick={() => {
                       setFeedSeed((Date.now() ^ Math.floor(Math.random() * 0xffffffff)) >>> 0);
                       setViewedSnapshot({ ...viewedAtMap });
+                      setLikedSnapshot([...likedIds]);
                       setActiveIndex(0);
                       feedContainerRef.current?.scrollTo({ top: 0, behavior: 'smooth' });
                       if (discoverEnabled) {
@@ -2753,6 +2891,7 @@ export const ShortsView: React.FC<ShortsViewProps> = React.memo(({
                         onClick={() => {
                           setFeedOrderMode('random');
                           setViewedSnapshot({ ...viewedAtMap });
+                          setLikedSnapshot([...likedIds]);
                           setFeedSeed((Date.now() ^ Math.floor(Math.random() * 0xffffffff)) >>> 0);
                           setActiveIndex(0);
                           feedContainerRef.current?.scrollTo({ top: 0, behavior: 'smooth' });
@@ -2771,6 +2910,7 @@ export const ShortsView: React.FC<ShortsViewProps> = React.memo(({
                         onClick={() => {
                           setFeedOrderMode('algorithm');
                           setViewedSnapshot({ ...viewedAtMap });
+                          setLikedSnapshot([...likedIds]);
                           setActiveIndex(0);
                           feedContainerRef.current?.scrollTo({ top: 0, behavior: 'smooth' });
                         }}
@@ -2804,6 +2944,7 @@ export const ShortsView: React.FC<ShortsViewProps> = React.memo(({
                         onClick={() => {
                           setFeedSeed((Date.now() ^ Math.floor(Math.random() * 0xffffffff)) >>> 0);
                           setViewedSnapshot({ ...viewedAtMap });
+                          setLikedSnapshot([...likedIds]);
                           setActiveIndex(0);
                           feedContainerRef.current?.scrollTo({ top: 0, behavior: 'smooth' });
                           if (discoverEnabled) void loadDiscoveredShorts(true);
@@ -3017,6 +3158,7 @@ export const ShortsView: React.FC<ShortsViewProps> = React.memo(({
                     window.clearTimeout(scrollSyncTimerRef.current);
                   }
                   scrollSyncTimerRef.current = window.setTimeout(() => {
+                    if (Date.now() < programmaticScrollUntilRef.current) return;
                     const container = feedContainerRef.current;
                     if (!container || container.clientHeight <= 0) return;
                     const nextIdx = Math.max(
@@ -3026,15 +3168,33 @@ export const ShortsView: React.FC<ShortsViewProps> = React.memo(({
                         Math.round(container.scrollTop / container.clientHeight)
                       )
                     );
-                    if (nextIdx !== activeIndex) {
+                    if (nextIdx !== activeIndexRef.current) {
                       if (ytAutoSkipTimerRef.current) {
                         window.clearTimeout(ytAutoSkipTimerRef.current);
                         ytAutoSkipTimerRef.current = null;
                       }
+                      if (ytUnmuteTimerRef.current) {
+                        window.clearTimeout(ytUnmuteTimerRef.current);
+                        ytUnmuteTimerRef.current = null;
+                      }
+                      ytHandshakeTimersRef.current.forEach((id) => window.clearTimeout(id));
+                      ytHandshakeTimersRef.current = [];
+                      ytWidgetReadyRef.current = false;
+                      const targetEntry = filteredShorts[nextIdx];
+                      const willUseMobileYtIframe = Boolean(
+                        isMobileAutoplayRestricted &&
+                          targetEntry?.kind === 'online' &&
+                          targetEntry.ytId &&
+                          !(
+                            targetEntry.short.streamUrl ||
+                            resolvedMediaMapRef.current[targetEntry.uid]?.streamUrl
+                          )
+                      );
                       setActiveIndex(nextIdx);
                       setPausedByTap(false);
-                      setAutoplayMuted(false);
+                      setAutoplayMuted(willUseMobileYtIframe && !mutedRef.current);
                       setYtPlayingUid(null);
+                      ytAutoUnmuteTriedRef.current = null;
                     }
                   }, 75);
                 }}
@@ -3070,7 +3230,10 @@ export const ShortsView: React.FC<ShortsViewProps> = React.memo(({
                     const effectiveThumbUrl = entry.short.thumbnailUrl || resolvedMedia?.thumbnailUrl;
                     const canPlayNativeStream = Boolean(effectiveStreamUrl && !streamFailedMap[entry.uid]);
                     const isYtPlayingThis = ytPlayingUid === entry.uid;
-                    const isYtUnavailable = Boolean(ytUnavailableMap[entry.uid]);
+                    const isYtUnavailable = Boolean(
+                      ytUnavailableMap[entry.uid] ||
+                        (entry.short.embedDisabled && !canPlayNativeStream)
+                    );
                     const useNativeOverYt = Boolean(
                       canPlayNativeStream && (!ytId || !isYtPlayingThis)
                     );
